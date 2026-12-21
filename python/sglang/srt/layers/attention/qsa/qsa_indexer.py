@@ -11,6 +11,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.attention.qsa.kernel import (
     average_pool_qsa_keys,
     expand_qsa_block_indices,
+    qsa_decode_topk,
     qsa_fast_topk,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
@@ -625,14 +626,7 @@ class QSAIndexer(MultiPlatformOp):
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
             # skip the generic zero-fill + subtract.
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
-
-            block_indices = fast_topk(
-                logits,
-                compressed_lengths.to(torch.int32),
-                topk=self.block_topk,
-                row_starts=None,
-            )
+            block_indices = qsa_decode_topk(logits, compressed_lengths, self.block_topk)
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(

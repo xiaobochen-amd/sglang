@@ -384,6 +384,9 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA indexer top-k on HIP: aiter's FlyDSL radix top-k (stable: smallest
+    # index among tied scores) instead of the JIT fast_topk.
+    SGLANG_QSA_HIP_RADIX_TOPK = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
