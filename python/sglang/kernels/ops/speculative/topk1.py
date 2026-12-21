@@ -5,8 +5,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fast_launch import fast_launch
+from sglang.srt.environ import envs
 
 _DRAFT_TOPK1_BLOCK = 8192
+_SKIP_SCRATCH_FILL = envs.SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS.get()
 
 
 @triton.jit
@@ -160,8 +162,9 @@ def draft_topk1_argmax_only(next_token_logits: torch.Tensor):
     """Select top-k=1 without mutating caller-owned positions."""
     # The upstream finalizer always advances positions. Draft-extend has already
     # consumed its positions, so absorb that side effect in a discarded buffer
-    # (left uninitialized: nothing reads it, and a fill is one more launch).
-    scratch_positions = torch.empty(
+    # (SGLANG_OPT_SPEC_SKIP_REDUNDANT_REFILLS leaves it uninitialized: nothing
+    # reads it, and a fill is one more launch).
+    scratch_positions = (torch.empty if _SKIP_SCRATCH_FILL else torch.zeros)(
         next_token_logits.shape[0],
         dtype=torch.long,
         device=next_token_logits.device,
