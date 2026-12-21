@@ -407,9 +407,13 @@ class Fp8LinearMethod(LinearMethodBase):
             # Rowwise FP8 checkpoints store weights in the conventional
             # (out_features, in_features) layout, while apply_fp8_linear expects
             # its column-major transposed view, pre-shuffled where it runs aiter's
-            # bpreshuffle GEMM.
+            # bpreshuffle GEMM. That GEMM serves only dynamic per-token
+            # activations; a static input_scale takes a path reading the plain
+            # layout.
             weight = layer.weight.data
-            if use_aiter_bpreshuffle_gemm(weight.shape[0]):
+            if layer.input_scale is None and use_aiter_bpreshuffle_gemm(
+                weight.shape[0]
+            ):
                 weight = shuffle_weight(weight.contiguous(), (16, 16))
             layer.weight.data = weight.t()
             return
