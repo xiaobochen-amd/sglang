@@ -682,6 +682,7 @@ class GatedResidual(nn.Module):
         elif (
             _is_hip
             and hyper_input_normed.shape[0] >= _HIP_PREFILL_MIX_MIN_ROWS
+            and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
             and hc_mix_prefill_supported(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
