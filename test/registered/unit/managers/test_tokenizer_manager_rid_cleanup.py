@@ -3467,5 +3467,25 @@ class TestReadsInputIdsLate(CustomTestCase):
                 self.assertEqual(tm.record_request_for_crash_dump.called, not released)
 
 
+class TestDumpRequestsFileName(CustomTestCase):
+    def test_workers_dumping_in_the_same_second_write_distinct_files(self):
+        """Tokenizer workers share the dump folder; same-second dumps must not overwrite each other."""
+        names = []
+        for pid in (1001, 1002):
+            tm = _make_tokenizer_manager(self)
+            tm.dump_requests_folder = "/tmp/dump"
+            tm.dump_requests_threshold = 1
+            tm.dump_requests_exclude_meta_keys = None
+            tm.dump_request_list = []
+            tm._dump_data_to_file = Mock()
+            with patch(
+                "sglang.srt.managers.tokenizer_manager.os.getpid", return_value=pid
+            ), patch("sglang.srt.managers.tokenizer_manager.datetime") as dt:
+                dt.now.return_value.strftime.return_value = "2026-12-21_15-57-55"
+                tm.dump_requests(_make_req_state(f"rid_{pid}"), {"meta_info": {}})
+            names.append(tm._dump_data_to_file.call_args.kwargs["filename"])
+        self.assertEqual(len(set(names)), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

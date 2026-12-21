@@ -4880,9 +4880,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         if len(self.dump_request_list) >= self.dump_requests_threshold:
+            # With --tokenizer-worker-num > 1 every worker dumps into the same folder: the pid keeps two workers
+            # dumping within the same second from overwriting each other's file.
             filename = os.path.join(
                 self.dump_requests_folder,
-                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pkl",
+                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + f"_{os.getpid()}.pkl",
             )
             self._dump_data_to_file(
                 data_list=self.dump_request_list,
