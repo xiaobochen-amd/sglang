@@ -180,18 +180,25 @@ def hc_mix_prefill_supported(
         and w_up.shape == (hc * hs, lowrank)
         and w_up.stride(-1) == 1
         and hs % 64 == 0
-        and lowrank % 128 == 0
+        and lowrank % 64 == 0
     )
 
 
 def hc_mix_prefill(
-    x: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor, hc: int, hs: int
+    x: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up: torch.Tensor,
+    hc: int,
+    hs: int,
+    block_m: int = 64,
+    block_j: int = 64,
+    num_warps: int = 4,
 ) -> torch.Tensor:
     """``GatedResidual._mix_compute`` for prefill-sized row counts."""
     lowrank_act = F.silu(F.linear(x, w_down).mul_(1.0 / hc))
     rows = x.shape[0]
+    lowrank = w_down.shape[0]
     out = torch.empty((rows, hs), dtype=x.dtype, device=x.device)
-    block_m, block_j = 64, 64
     _hc_mix_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         lowrank_act,
         w_up,
@@ -205,11 +212,11 @@ def hc_mix_prefill(
         1.0 / hc,
         HC=hc,
         HS=hs,
-        LOWRANK=w_down.shape[0],
+        LOWRANK=lowrank,
         BLOCK_M=block_m,
         BLOCK_J=block_j,
-        BLOCK_R=128,
-        num_warps=4,
+        BLOCK_R=128 if lowrank % 128 == 0 else 64,
+        num_warps=num_warps,
         num_stages=1,
     )
     return out
