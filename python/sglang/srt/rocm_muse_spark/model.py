@@ -71,7 +71,10 @@ from sglang.srt.configs.muse_spark import (
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.environ import envs
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStatePacker,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -2019,6 +2022,10 @@ class MuseSpark1xModel(nn.Module):
         # DFLASH draft context: the residual stream after each listed layer, read
         # in operator dtype (bf16) like the CUDA model does.
         aux_hidden_states: list[torch.Tensor] = []
+        pack_captures = (
+            bool(self.layers_to_capture)
+            and not forward_batch.forward_mode.is_target_verify()
+        )
         if self._ffn_boundaries is not None and stream.shape[0] > 0:
             if sp is not None and input_embeds is not None:
                 stream = sp_shard(stream, sp)
@@ -2033,9 +2040,11 @@ class MuseSpark1xModel(nn.Module):
                 and not sp.verify
                 else contextlib.nullcontext()
             )
-            # Sequence-parallel prefill: the captures go into one packed [shard rows, captures x hidden]
-            # BF16 block (AuxHiddenStatePacker), each cast straight into its slot, gathered once after the
-            # last layer. Sequence-parallel verify keeps the per-capture push-plane gathers.
+            # Outside target verify the captures go into one packed [rows, captures x hidden] BF16 block
+            # (AuxHiddenStatePacker), each cast straight into its slot; sequence-parallel prefill gathers
+            # it once after the last layer. Packing without SP too keeps the prefill output structure the
+            # same on both sides of the SP threshold, which the breakable prefill CUDA graphs' shared
+            # output buffer requires. Target verify keeps the per-capture list (push-plane gathers under SP).
             sp_pack = (
                 AuxHiddenStatePacker(
                     len(self.layers_to_capture),
@@ -2045,7 +2054,7 @@ class MuseSpark1xModel(nn.Module):
                         dtype=torch.bfloat16,
                     ),
                 )
-                if sp is not None and not sp.verify and self.layers_to_capture
+                if pack_captures
                 else None
             )
             with tuned:
@@ -2088,11 +2097,15 @@ class MuseSpark1xModel(nn.Module):
                         sp_gather(a, sp.num_tokens, push=sp.verify)
                         for a in aux_hidden_states
                     ]
+            elif sp_pack is not None:
+                aux_hidden_states = sp_pack.finalize()
         else:
             for i, layer in enumerate(self.layers):
                 stream = layer(positions, stream, forward_batch)
                 if i in self.layers_to_capture:
                     aux_hidden_states.append(stream.to(torch.bfloat16))
+            if pack_captures:
+                aux_hidden_states = pack_aux_hidden_states(aux_hidden_states)
             norm_input = stream.to(torch.bfloat16)
             hidden_states = self.norm(norm_input).to(torch.bfloat16)
         if self.layers_to_capture:
