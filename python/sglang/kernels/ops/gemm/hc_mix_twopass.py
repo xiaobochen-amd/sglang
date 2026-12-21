@@ -260,11 +260,16 @@ def _hc_inject_kernel(
 
 
 _counters_cache: dict = {}
+# Captured CUDA graphs keep the address of the buffer they were captured with, so a
+# buffer outgrown later must stay allocated.
+_retired_counters: list = []
 
 
 def _get_counters(device: torch.device, n: int) -> torch.Tensor:
     buf = _counters_cache.get(device)
     if buf is None or buf.numel() < n:
+        if buf is not None:
+            _retired_counters.append(buf)
         buf = torch.zeros(max(n, 256), dtype=torch.int32, device=device)
         _counters_cache[device] = buf
     return buf
