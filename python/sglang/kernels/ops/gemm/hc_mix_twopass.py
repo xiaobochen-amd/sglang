@@ -62,6 +62,7 @@ def _hc_down_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    TAIL_M: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     nb = tl.program_id(1)
@@ -112,47 +113,52 @@ def _hc_down_kernel(
     counter = counters_ptr + pid_m * NB + nb
     ticket = tl.atomic_add(counter, 1, sem="acq_rel", scope="gpu")
     if ticket == SPLIT - 1:
-        # All partials in one load, so the tail pays one memory latency.
+        # All partials in one load, so the tail pays one memory latency. Only the
+        # first TAIL_M rows of the tile can be live: a full tile would cost
+        # registers and code that a cold instruction cache pays for.
+        offs_t = tl.arange(0, TAIL_M)
+        rows_t = pid_m * BLOCK_M + offs_t
+        mask_t = rows_t < num_rows
         offs_s = tl.arange(0, SPLIT_P2)
         mask_s = offs_s < SPLIT
         p = tl.load(
             part_ptr
             + (tile + offs_s)[:, None, None] * (BLOCK_M * BLOCK_N)
-            + offs_m[None, :, None] * BLOCK_N
+            + offs_t[None, :, None] * BLOCK_N
             + offs_n[None, None, :],
-            mask=mask_s[:, None, None] & mask_m[None, :, None],
+            mask=mask_s[:, None, None] & mask_t[None, :, None],
             other=0.0,
             volatile=True,
         )
         if NORM:
             sq = tl.load(
-                ss_ptr + (tile + offs_s)[:, None] * BLOCK_M + offs_m[None, :],
-                mask=mask_s[:, None] & mask_m[None, :],
+                ss_ptr + (tile + offs_s)[:, None] * BLOCK_M + offs_t[None, :],
+                mask=mask_s[:, None] & mask_t[None, :],
                 other=0.0,
                 volatile=True,
             )
             branch = offs_s // (SPLIT // HC)
-            scale = tl.zeros((SPLIT_P2, BLOCK_M), dtype=tl.float32)
+            scale = tl.zeros((SPLIT_P2, TAIL_M), dtype=tl.float32)
             for b in tl.static_range(HC):
                 in_b = (branch == b)[:, None]
                 rstd = tl.rsqrt(tl.sum(tl.where(in_b, sq, 0.0), axis=0) / HS + eps)
                 scale = tl.where(in_b, rstd[None, :], scale)
                 if nb == 0:
-                    tl.store(rstd_ptr + rows * HC + b, rstd, mask=mask_m)
+                    tl.store(rstd_ptr + rows_t * HC + b, rstd, mask=mask_t)
             p = p * scale[:, :, None]
         total = tl.sum(p, axis=0)
         if nb < NB_DOWN:
             a = total * inv_hc
             tl.store(
-                t_ptr + rows[:, None] * R + n[None, :],
+                t_ptr + rows_t[:, None] * R + n[None, :],
                 (a * tl.sigmoid(a)).to(t_ptr.dtype.element_ty),
-                mask=mask_m[:, None] & mask_n[None, :],
+                mask=mask_t[:, None] & mask_n[None, :],
             )
         else:
             tl.store(
-                g_ptr + rows[:, None] * NI + n[None, :],
+                g_ptr + rows_t[:, None] * NI + n[None, :],
                 total,
-                mask=mask_m[:, None] & mask_n[None, :],
+                mask=mask_t[:, None] & mask_n[None, :],
             )
         tl.atomic_xchg(counter, 0, sem="relaxed", scope="gpu")
 
@@ -398,6 +404,7 @@ def hc_mix_twopass(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=min(c["BLOCK_K"], ks),
+        TAIL_M=min(block_m, triton.next_power_of_2(m)),
         num_warps=c["DOWN_WARPS"],
     )
     _hc_up_kernel[(mb, hs // block_j)](
