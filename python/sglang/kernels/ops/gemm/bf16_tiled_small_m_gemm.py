@@ -115,17 +115,22 @@ ROW_MAJOR_ROT = {
 # gfx1250 (wave32): row-major launches tuned at the Muse TP8 decode / verify shapes (M 8 / 32 / 64 / 128).
 _GFX1250_ROW_MAJOR = {
     (8192, 4096, 16): (64, 256, 1, 4, 3),
-    (8192, 4096, 32): (64, 256, 1, 4, 3),
-    (8192, 4096, 64): (128, 256, 1, 4, 3),
-    (8192, 4096, 128): (128, 128, 1, 4, 3),
+    # TP4 decode / verify on MI455X (AgentX c24 sweeps, HBM-resident weights): the unpooler split two ways for the
+    # FFN boundary kernel to sum at 17..32 rows (7.1 vs 11.8 us) and 33..64 rows (8.6 vs 12.2 us FlyDSL),
+    (8192, 4096, 32): (32, 256, 2, 4, 3),
+    (8192, 4096, 64): (64, 256, 2, 4, 3),
+    # 65..128 rows (12.1 vs 24.3 us); the joint pooler + router at 17..32 / 33..64 / 65..128 rows (7.6 vs 10.4,
+    # 9.6 vs 12.2, 16.4 vs 22.3 us, unrotated); the TP4 O projection [8192, 2048] at 17..32 rows (6.4 us).
+    (8192, 4096, 128): (64, 256, 2, 4, 3),
     (4096, 8192, 16): (64, 128, 4, 4, 3),
     (4096, 8192, 32): (64, 128, 4, 4, 3),
     (4096, 8192, 64): (64, 128, 4, 4, 3),
     (4096, 8192, 128): (64, 128, 4, 4, 2),
     (4608, 8192, 16): (64, 128, 4, 4, 3),
-    (4608, 8192, 32): (64, 128, 4, 4, 3),
-    (4608, 8192, 64): (64, 128, 4, 4, 3),
-    (4608, 8192, 128): (64, 128, 4, 4, 2),
+    (4608, 8192, 32): (32, 256, 4, 4, 3),
+    (4608, 8192, 64): (64, 128, 8, 4, 3),
+    (4608, 8192, 128): (64, 128, 4, 4, 3),
+    (8192, 2048, 32): (32, 256, 1, 4, 3),
     (8192, 1024, 16): (128, 256, 1, 8, 3),
     (8192, 1024, 32): (128, 256, 1, 4, 3),
     (8192, 1024, 64): (128, 256, 1, 4, 3),
@@ -154,9 +159,19 @@ _GFX1250_ROW_MAJOR = {
     (1024, 40960, 32): (64, 128, 16, 4, 3),
     (1024, 40960, 64): (64, 128, 16, 4, 3),
 }
+# gfx1250 K-start rotations over the shared table (0: in-order K loop).
+_GFX1250_ROW_MAJOR_ROT = {
+    (8192, 4096, 32): 7,
+    (8192, 4096, 64): 5,
+    (8192, 4096, 128): 3,
+    (8192, 2048, 32): 5,
+    (4608, 8192, 32): 0,
+    (4608, 8192, 64): 0,
+    (4608, 8192, 128): 0,
+}
 # gfx1250: aiter's FlyDSL a16w16 GEMM (TDM pipeline, split-K summed in-kernel in a fixed order) where it beats the
 # incumbent, (N, K, BM) -> (out dtype, launch): the joint router / pooler [4608, 8192] with an FP32 output at 16 rows
-# (one split for the epilogue to sum instead of eight), the unpooler [8192, 4096] at 16 and 64 rows, and the DFlash
+# (one split for the epilogue to sum instead of eight), the unpooler [8192, 4096] at 16 rows, and the DFlash
 # draft gate/up [7168, 8192] and down [8192, 3584] at 65..128 rows (vs aiter tgemm).
 FLYDSL: dict = {}
 _GFX1250_FLYDSL = {
@@ -167,18 +182,6 @@ _GFX1250_FLYDSL = {
     (8192, 4096, 16): (
         torch.bfloat16,
         dict(tile_m=16, tile_n=64, tile_k=128, m_warp=1, n_warp=4, num_buffers=6),
-    ),
-    (8192, 4096, 64): (
-        torch.bfloat16,
-        dict(
-            tile_m=64,
-            tile_n=64,
-            tile_k=128,
-            m_warp=2,
-            n_warp=2,
-            num_buffers=3,
-            split_k=2,
-        ),
     ),
     (7168, 8192, 128): (
         torch.bfloat16,
@@ -203,6 +206,10 @@ try:
         and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
     ):
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
+        ROW_MAJOR_ROT.update(_GFX1250_ROW_MAJOR_ROT)
+        # The TP4 attention O projection [8192, 2048] at 65..128 rows runs faster on aiter's tgemm (6.1-7.3 us)
+        # than on this kernel (9.8 us at its best launch, 11.5 us at the MI355X one), so that bucket leaves the table.
+        ROW_MAJOR.pop((8192, 2048, 128), None)
         FLYDSL.update(_GFX1250_FLYDSL)
 except Exception:
     pass

@@ -185,6 +185,17 @@ from sglang.srt.utils import get_bool_env_var
 
 logger = logging.getLogger(__name__)
 
+# gfx1250 TP4 (4 KV heads per rank) full-layer verify launches of the KV-head-pair kernel, measured on the AgentX
+# c24 long-context mix (~150K keys per request): (min_seqs, max_seqs) -> (splits, bn, warps, stages); 128-key tiles
+# beat the default 64-key / 2-stage launch by 5-30% (partials + reduce, FP8 cache, random pages).
+_GFX1250_VV2_TP4 = (
+    ((1, 2), (128, 128, 4, 2)),
+    ((3, 4), (64, 128, 4, 3)),
+    ((5, 8), (32, 128, 4, 3)),
+    ((9, 14), (32, 128, 4, 3)),
+    ((15, 24), (64, 128, 4, 3)),
+)
+
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
 
@@ -514,6 +525,13 @@ def _muse_verify_attention(
         return True
     if "full_v2" in kernels and num_kv_heads in (2, 4) and k.stride() == v.stride():
         splits = pick_splits_v2(num_seqs, pairs=num_kv_heads // 2)
+        v2_launch = {}
+        if num_kv_heads == 4 and _is_gfx1250_device():
+            for (lo, hi), (splits_, bn, warps, stages) in _GFX1250_VV2_TP4:
+                if lo <= num_seqs <= hi:
+                    splits = splits_
+                    v2_launch = dict(bn=bn, num_warps=warps, num_stages=stages)
+                    break
         if num_seqs not in _muse_verify_v2_logged:
             _muse_verify_v2_logged.add(num_seqs)
             logger.info(
@@ -526,7 +544,7 @@ def _muse_verify_attention(
             gqa_verify_splitkv_2kv(
                 q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
                 splits=splits, defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested,
-                fp8="full_v2_fp8" in kernels,
+                fp8="full_v2_fp8" in kernels, **v2_launch,
             ),
             v_descale,
         )  # fmt: skip
