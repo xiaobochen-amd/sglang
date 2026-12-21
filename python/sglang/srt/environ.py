@@ -1203,7 +1203,9 @@ class Envs:
     # than the BF16 path it replaces and, under torch.compile, fails to lower
     # torch._scaled_mm at all. That is the part the code cannot tell you: this
     # is a diagnostic switch, not a supported off-ramp -- to actually stop
-    # serving FP8, drop --quantization fp8.
+    # serving FP8, drop --quantization fp8. It also takes aiter's per-token x
+    # per-channel FP8 GEMM out, which serves Quark per-channel FP8 checkpoints
+    # dequantized to BF16 instead.
     SGLANG_DISABLE_GFX1250_FP8_GEMM = EnvBool(False)
     # Kill-switch for the gfx115x kernels (Quark int4 W4A16 GEMMs and row pad, target-verify
     # attention, GDN prefill); each also falls back to the generic path where it does not apply.
