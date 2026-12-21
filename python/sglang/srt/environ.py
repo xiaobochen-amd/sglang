@@ -1238,6 +1238,11 @@ class Envs:
     # default: it saves two launches per site, but in the served model the decode
     # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
     SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
+    # Qwen4-Exp MTP input fusion on gfx1250: run fc_embedding / fc_hidden (plain
+    # bf16 nn.Linear) through the unquantized-linear AITER dispatch instead of
+    # hipBLASLt, which has no tuned gfx1250 kernel (27-34 us per call at decode
+    # rows vs ~4 us). ~1 bf16 ulp from the BLAS result; 0 restores F.linear.
+    SGLANG_ROCM_QWEN4_MTP_FC_AITER = EnvBool(True)
     # HC mix sites with >= 2048 rows on HIP: a BLAS down projection and a Triton up
     # projection with the gate in its epilogue, instead of torch.compile.
     SGLANG_HIP_HC_MIX_PREFILL = EnvBool(True)

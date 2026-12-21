@@ -109,16 +109,59 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self._init_pre_fc_norms(config)
         return self._fuse_residual_linear_shared
 
+    def _fusion_linear(self, layer: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+        """``layer(x)`` for the bias-free bf16 fusion linears. On gfx1250 under AITER
+        they take the unquantized-linear GEMM dispatch (SGLANG_ROCM_QWEN4_MTP_FC_AITER):
+        hipBLASLt has no tuned gfx1250 kernel for them."""
+        method = self._fusion_linear_method()
+        if (
+            method is None
+            or layer.bias is not None
+            or not x.is_cuda
+            or x.dtype != torch.bfloat16
+            or layer.weight.dtype != torch.bfloat16
+            or not x.is_contiguous()
+        ):
+            return layer(x)
+        out = method.apply(layer, x.view(-1, x.shape[-1]))
+        return out.view(*x.shape[:-1], out.shape[-1])
+
+    def _fusion_linear_method(self):
+        # Resolved at the first forward: the device and AITER are not known to
+        # every constructor path (e.g. CPU-side config checks).
+        method = getattr(self, "_fusion_linear_method_cache", False)
+        if method is False:
+            method = None
+            if envs.SGLANG_ROCM_QWEN4_MTP_FC_AITER.get():
+                from sglang.srt.utils import is_gfx1250_supported, is_hip
+                from sglang.srt.utils.aiter import use_aiter
+
+                if is_hip() and use_aiter() and is_gfx1250_supported():
+                    from sglang.srt.layers.quantization.unquant import (
+                        UnquantizedLinearMethod,
+                    )
+
+                    method = UnquantizedLinearMethod()
+                    logger.info(
+                        "Qwen4-Exp MTP: fc_embedding / fc_hidden run on the AITER "
+                        "bf16 GEMM dispatch"
+                    )
+            # object.__setattr__: not a submodule / parameter.
+            object.__setattr__(self, "_fusion_linear_method_cache", method)
+        return method
+
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        input_embeds = self._fusion_linear(
+            self.fc_embedding, self.pre_fc_norm_embedding(input_embeds)
+        )
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = self._fusion_linear(self.fc_hidden, decoder_view)
         return (input_embeds.unsqueeze(-2) + encoder_inputs).view(orig_shape)
 
     def _fuse_standard(
