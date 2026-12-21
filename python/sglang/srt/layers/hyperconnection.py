@@ -46,6 +46,9 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+# Past this the unfused norm, two-pass mix and combine beat the fused two-pass
+# mix on MI455 (25 vs 29 us at 64 rows).
+_TWOPASS_FUSED_MAX_ROWS = 32
 
 
 class _SM120Gate(NamedTuple):
@@ -426,6 +429,8 @@ class GatedResidual(nn.Module):
 
     def _twopass_fused_mix(self, hyper_input: torch.Tensor):
         """Norm + mix (+ inject logits) on the raw residual; None when it does not fit."""
+        if hyper_input.shape[0] > _TWOPASS_FUSED_MAX_ROWS:
+            return None
         down = self.input_mix_weight_down.weight
         up = self.input_mix_weight_up.weight
         norm_weight = self.hc_norm.weight
