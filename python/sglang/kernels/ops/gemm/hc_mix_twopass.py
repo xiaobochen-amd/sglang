@@ -32,7 +32,8 @@ MAX_ROWS = 64
 _INJECT_BLOCK = 1024
 
 
-@triton.jit
+# The row count varies per call; specializing it (== 1) only adds compiles.
+@triton.jit(do_not_specialize=["num_rows"])
 def _hc_down_kernel(
     x_ptr,
     w_down_ptr,
@@ -156,7 +157,7 @@ def _hc_down_kernel(
         tl.atomic_xchg(counter, 0, sem="relaxed", scope="gpu")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _hc_up_kernel(
     t_ptr,
     w_up_ptr,
