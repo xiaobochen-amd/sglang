@@ -1226,8 +1226,10 @@ class Envs:
     # the grid-barrier persistent kernel (same numerics).
     SGLANG_ROCM_HC_MIX_TWOPASS = EnvBool(True)
     # On top of that, fold the per-branch norm and the combine's inject GEMV into
-    # the two-pass mix (hc_per_branch_norm sites); ~1 bf16 ulp from unfused.
-    SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(True)
+    # the two-pass mix (hc_per_branch_norm sites); ~1 bf16 ulp from unfused. Off by
+    # default: it saves two launches per site, but in the served model the decode
+    # step got slower (TPOT 7.05 vs 6.80 ms at 100K C=1 on MI455).
+    SGLANG_ROCM_HC_MIX_TWOPASS_FUSED = EnvBool(False)
     # Fuse MiniMax-M3 main/index QK norm + RoPE with main KV and index-K cache
     # insertion. Requires an AITER build with the fp8_e4m3_unit cache contract.
     # Enabled by default for supported configurations; set to 0 to disable.
