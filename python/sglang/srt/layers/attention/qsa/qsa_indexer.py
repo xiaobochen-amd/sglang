@@ -19,7 +19,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
 )
 from sglang.srt.layers.attention.qsa.mqa import (
-    HAS_TILELANG,
+    has_fast_qsa_mqa,
     qsa_mqa_decode,
     qsa_mqa_prefill,
     qsa_mqa_prefill_relative,
@@ -494,8 +494,7 @@ class QSAIndexer(MultiPlatformOp):
             not _is_npu
             and max_row_keys is not None
             and max_row_keys > 0
-            and q.is_cuda
-            and HAS_TILELANG
+            and has_fast_qsa_mqa(q)
         )
         row_chunk_size = _qsa_prefill_row_chunk_size(
             rows,
