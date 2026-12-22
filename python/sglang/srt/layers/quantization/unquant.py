@@ -146,8 +146,22 @@ if _rowmajor_ok:
 # default of aiter's tgemm on QKV [2304, 8192], attention O [8192, 1024], DFlash draft QKV
 # [1280, 8192], conv [2048, 8192], gate/up [7168, 8192] and down [8192, 3584].
 # At 128 rows tgemm is as fast or faster.
+# Muse Spark TP4 (AgentX c64 verify / draft widths of 208..448 rows, HBM-resident weights): the
+# attention O [8192, 2048] (12.8 vs 16.4 us at 320 rows), DFlash draft gate/up [14336, 8192]
+# (68.6 vs 88.6 us) and down [8192, 7168] (30.8 vs 46.4 us); the TP4 QKV [2560, 8192] stays on
+# tgemm (21.6 vs 24.6 us).
 _GFX1250_HIPBLASLT_WEIGHTS = frozenset(
-    {(2304, 8192), (8192, 1024), (1280, 8192), (2048, 8192), (7168, 8192), (8192, 3584)}
+    {
+        (2304, 8192),
+        (8192, 1024),
+        (1280, 8192),
+        (2048, 8192),
+        (7168, 8192),
+        (8192, 3584),
+        (8192, 2048),
+        (14336, 8192),
+        (8192, 7168),
+    }
 )
 _GFX1250_HIPBLASLT_ROWS = range(129, 513)
 try:

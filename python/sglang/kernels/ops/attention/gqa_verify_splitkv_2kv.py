@@ -143,8 +143,16 @@ def _vv2_partials(
     QSPLIT: tl.constexpr,
     TPF: tl.constexpr,
     WINDOW: tl.constexpr,
+    PAIRS: tl.constexpr,
+    PAIR_FAST: tl.constexpr,
 ):
-    slot, pair = tl.program_id(0), tl.program_id(1)
+    if PAIR_FAST:
+        # 1-D grid, pair fastest: the KV-head pairs of one (request, split) run next to each other and read the two
+        # halves of the same key rows together
+        slot = tl.program_id(0) // PAIRS
+        pair = tl.program_id(0) % PAIRS
+    else:
+        slot, pair = tl.program_id(0), tl.program_id(1)
     seq = slot // SPLITS
     split = slot % SPLITS
     K += pair * 128
@@ -371,10 +379,13 @@ def gqa_verify_splitkv_2kv(
     defer_reduce=False,
     fp8=False,
     window=0,
+    pair_fast=False,
 ):
     """Full-attention verify, 8 tokens x 16 Q heads x 2 KV heads per (request, split, pair) program, BF16 QK / PV;
     ``fp8`` = per-row FP8 Q on the FP8 K straight from the cache and FP8 P for P.V (faster than the BF16 form).
-    ``window`` > 0: sliding layer, query i sees keys (i - window, i]."""
+    ``window`` > 0: sliding layer, query i sees keys (i - window, i].
+    ``pair_fast``: launch the KV-head pairs of a (request, split) next to each other (same results; at 4 KV heads per
+    rank they read the two halves of each 256-byte key row together, 10-16% faster on gfx1250)."""
     num_seqs = seqused_k.numel()
     heads, kv_heads = q.shape[1], k.shape[2]
     pairs = kv_heads // 2
@@ -392,7 +403,8 @@ def gqa_verify_splitkv_2kv(
     partial = torch.empty((*state_shape, HD), dtype=torch.float32, device=q.device)
     maximum = torch.empty(state_shape, dtype=torch.float32, device=q.device)
     denom = torch.empty(state_shape, dtype=torch.float32, device=q.device)
-    _vv2_partials[(num_seqs * splits, pairs)](
+    grid = (num_seqs * splits * pairs,) if pair_fast else (num_seqs * splits, pairs)
+    _vv2_partials[grid](
         q,
         k,
         v,
@@ -418,6 +430,8 @@ def gqa_verify_splitkv_2kv(
         False,
         fp8,
         int(window),
+        pairs,
+        bool(pair_fast),
         num_warps=num_warps,
         num_stages=num_stages,
         matrix_instr_nonkdim=16,
