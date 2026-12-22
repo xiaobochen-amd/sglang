@@ -187,23 +187,23 @@ logger = logging.getLogger(__name__)
 
 # gfx1250 TP4 (4 KV heads per rank) full-layer verify launches of the KV-head-pair kernel, measured on the AgentX
 # c24 long-context mix (~150K keys per request): (min_seqs, max_seqs) -> (splits, bn, warps, stages); 128-key tiles
-# beat the default 64-key / 2-stage launch by 5-30% (partials + reduce, FP8 cache, random pages). Above 24 requests
-# (AgentX c64, 26..72 requests of ~145K keys) 32 splits of 128-key tiles in 3 stages win at every measured batch
-# size by 17-27% (bs 40: 603 -> 446 us).
+# beat the default 64-key / 2-stage launch by 5-30% (partials + reduce, FP8 cache, random pages). From 9 requests
+# (AgentX c64 steady state: 21..32 requests P10..P90 at InferenceX's synthetic AL 4.05, P50 35 at the real one;
+# ~90-150K keys) 32 splits of 128-key tiles in 3 stages win at every measured batch size: 17-27% at 25..48 requests
+# (bs 40: 603 -> 446 us) and, with pair_fast, 14-26% over the former 64-split launch at 15..24 (bs 16: 147 -> 108 us).
 _GFX1250_VV2_TP4 = (
     ((1, 2), (128, 128, 4, 2)),
     ((3, 4), (64, 128, 4, 3)),
     ((5, 8), (32, 128, 4, 3)),
-    ((9, 14), (32, 128, 4, 3)),
-    ((15, 24), (64, 128, 4, 3)),
-    ((25, 128), (32, 128, 4, 3)),
+    ((9, 128), (32, 128, 4, 3)),
 )
 # From this many requests the pairs of a (request, split) launch next to each other (pair_fast; same results): they
-# read the two 128-byte halves of each 256-byte key row together, 10-16% faster at 32..48 requests (444 -> 399 us).
-_GFX1250_VV2_TP4_PAIR_FAST_MIN_SEQS = 25
-# gfx1250 TP4 sliding-layer verify on the KV-head-pair kernel (exact BF16 QK / PV) from this many requests
-# (measured at 32..48).
-_GFX1250_SWA_2KV_TP4_MIN_SEQS = 25
+# read the two 128-byte halves of each 256-byte key row together, 10-16% faster at 12..48 requests (bs 40: 444 ->
+# 399 us, bs 12: 159 -> 139 us); no gain at 8.
+_GFX1250_VV2_TP4_PAIR_FAST_MIN_SEQS = 9
+# gfx1250 TP4 sliding-layer verify on the KV-head-pair kernel (exact BF16 QK / PV) from this many requests, with the
+# GQA-folded launch's split count (8 up to 16 requests, then 4): 20-26% faster at 12..48 requests.
+_GFX1250_SWA_2KV_TP4_MIN_SEQS = 9
 
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
@@ -476,12 +476,12 @@ def _muse_verify_attention(
             and _is_gfx1250_device()
         ):
             # gfx1250 TP4 at c64 verify widths: the KV-head-pair kernel in its window mode, with the same BF16 QK / PV
-            # as the GQA-folded split-KV launch below, runs the sliding layers 21-26% faster
-            # (32..48 requests of ~145K keys: 17.6-22.6 -> 13.1-17.4 us).
+            # as the GQA-folded split-KV launch below, runs the sliding layers 20-26% faster
+            # (12..48 requests of ~90-150K keys: bs 16 11.7 -> 9.4 us, bs 40 22.0 -> 16.9 us).
             _defer_or_merged(
                 gqa_verify_splitkv_2kv(
                     q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
-                    splits=4, bn=32, num_warps=4, num_stages=2,
+                    splits=8 if num_seqs <= 16 else 4, bn=32, num_warps=4, num_stages=2,
                     defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested, fp8=False, window=sliding_window,
                 ),
                 v_descale,
