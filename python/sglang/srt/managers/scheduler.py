@@ -608,6 +608,9 @@ class Scheduler(
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
+    # Whether stash_chunked_request has to wait for the chunk's forward itself;
+    # run_event_loop decides. False for stub schedulers and the MLX loop.
+    _stash_waits_for_forward: bool = False
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
@@ -2550,6 +2553,7 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        self._stash_waits_for_forward = self._stash_needs_forward_wait()
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
@@ -2583,6 +2587,17 @@ class Scheduler(
         after its shared reads; an in_place pause can leave one reading the weights."""
         if self.forward_stream is not self.schedule_stream:
             self.schedule_stream.wait_stream(self.forward_stream)
+
+    def _stash_needs_forward_wait(self) -> bool:
+        """Whether stashing a chunk can overtake the forward that computes it.
+
+        The stash frees rows of the chunk: those behind the window, and those the
+        tree already holds. It clears their full-to-SWA mapping on the schedule
+        stream, while under overlap the chunk's forward still writes each layer's KV
+        through that mapping. The WAR barrier orders the two; where it is off (it is
+        opt-in outside CUDA) nothing does.
+        """
+        return not self._war_barrier_enabled and self.is_hybrid_swa
 
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
@@ -5048,6 +5063,8 @@ class Scheduler(
         return next(iter(self.chunked_reqs), None)
 
     def stash_chunked_request(self, req: Req):
+        if self._stash_waits_for_forward:
+            self.wait_for_launched_forward()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
         else:

@@ -597,6 +597,7 @@ class TestAllocationIntegration(CustomTestCase):
                         scheduler = _ChunkedSlot(
                             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
                             tree_cache=Mock(),
+                            _stash_waits_for_forward=False,
                             check_bootstrap=Mock(return_value=False),
                             has_bootstrapped_waiting_req=Mock(return_value=True),
                             optimistic_release_and_requeue=Mock(),
