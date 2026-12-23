@@ -41,11 +41,15 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     tiled_gemm_applies,
 )
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
+    WMMA_MIN_ROWS,
     fp8_prefill_gemm,
     fp8_prefill_gemm_applies,
     preshuffle_weight,
     quantize_rows_fp8,
     warm_hipblaslt_widths,
+    warm_wmma_launches,
+    wmma_gemm,
+    wmma_weight,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     fp8_gemm,
@@ -419,7 +423,7 @@ _ROWMAJOR_LINEAR_SHAPES = ((8192, 2048), (8192, 1024))  # O-proj at TP4 / TP8
 # Unquantized linear layers with an FP8 weight copy: the TP4 QKV (+ gate) projection, fed the per-row FP8 copy of
 # the attention input that the previous FFN boundary kernel writes (decode / verify up to 128 rows).
 _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
-# The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights.
+# The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights (its prefill: _GFX1250_PREFILL_FP8).
 _DENSE_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not mxfp4_moe._is_gfx1250()
 _FP8_MAX_ROWS = 128
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
@@ -429,9 +433,20 @@ _FINALIZE_PUSH_MAX_BYTES = 1 << 20
 # Plain extend batches above _FP8_MAX_ROWS run the QKV / O projections and the pooler / unpooler on the FP8
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
-_PREFILL_DENSE_FP8 = _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+# gfx1250, opt-in: only the shards of a sequence-parallel prefill, on aiter's WMMA kernel.
+_GFX1250_PREFILL_FP8 = (
+    envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.get()
+    and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+    and mxfp4_moe._is_gfx1250()
+    and wmma_gemm() is not None
+)
+_PREFILL_DENSE_FP8 = _GFX1250_PREFILL_FP8 or (
+    _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
+)
 _PREFILL_FP8_PRESHUFFLE = (
-    _PREFILL_DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
+    _PREFILL_DENSE_FP8
+    and not _GFX1250_PREFILL_FP8
+    and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
 )
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
@@ -566,11 +581,14 @@ def _aiter_tuned_moe_projections() -> frozenset:
     return frozenset(shapes)
 
 
-def _prefill_fp8_rows(forward_batch: ForwardBatch, rows: int) -> bool:
+def _prefill_fp8_rows(
+    forward_batch: ForwardBatch, rows: int, sp: SPShape | None = None
+) -> bool:
     """Whether this forward's dense GEMMs over ``rows`` activation rows run on the FP8 weight copies."""
     return (
         _PREFILL_DENSE_FP8
         and rows > _FP8_MAX_ROWS
+        and (_DENSE_FP8 or sp is not None)
         and forward_batch.forward_mode.is_extend_without_speculative()
     )
 
@@ -1720,7 +1738,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
         attn_input = (
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
-        prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0])
+        prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0], sp)
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1744,19 +1762,16 @@ class MuseSpark1xDecoderLayer(nn.Module):
             )
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
-        if (
-            _DENSE_FP8
-            and self.is_moe_layer
-            and (
-                (
-                    sp is None
-                    and 0 < attn_output.shape[0] <= router_pooler.FP8_JOINT_MAX_M
-                    and (forward_batch.forward_mode.is_decode() or target_verify)
-                )
-                or (
-                    prefill_fp8
-                    and fp8_prefill_gemm_applies(attn_output, self._pooler_fp8_weight())
-                )
+        if self.is_moe_layer and (
+            (
+                _DENSE_FP8
+                and sp is None
+                and 0 < attn_output.shape[0] <= router_pooler.FP8_JOINT_MAX_M
+                and (forward_batch.forward_mode.is_decode() or target_verify)
+            )
+            or (
+                prefill_fp8
+                and fp8_prefill_gemm_applies(attn_output, self._pooler_fp8_weight())
             )
         ):
             # The FFN input's per-row FP8 copy feeds the joint router / pooler's FP8 pooler tiles (decode /
@@ -1842,23 +1857,20 @@ class MuseSpark1xDecoderLayer(nn.Module):
         # (or the final norm) in one kernel; returns the new stream and the next attention input, with its
         # per-row FP8 copy when the next layer's QKV GEMM runs on the FP8 weight (decode / verify widths, and
         # the prefill widths that weight admits).
-        if (
-            _DENSE_FP8
-            and pre_norm_dtype is None
-            and (
-                (
-                    sp is None
-                    and 0 < ffn_rows <= _FP8_MAX_ROWS
-                    and (
-                        forward_batch.forward_mode.is_decode()
-                        or forward_batch.forward_mode.is_target_verify()
-                    )
+        if pre_norm_dtype is None and (
+            (
+                _DENSE_FP8
+                and sp is None
+                and 0 < ffn_rows <= _FP8_MAX_ROWS
+                and (
+                    forward_batch.forward_mode.is_decode()
+                    or forward_batch.forward_mode.is_target_verify()
                 )
-                or (
-                    prefill_fp8
-                    and fp8_prefill_gemm_applies(
-                        ffn_output, self._prefill_qkv_fp8_weight(sp)
-                    )
+            )
+            or (
+                prefill_fp8
+                and fp8_prefill_gemm_applies(
+                    ffn_output, self._prefill_qkv_fp8_weight(sp)
                 )
             )
         ):
@@ -2160,6 +2172,10 @@ def _prepare_prefill_fp8_projections(moe: MuseSpark1xMoE) -> None:
         moe.post_expert_proj.small_m_fp8_weight = quantize_fp8w_weight(
             moe.post_expert_proj.weight.data
         )
+    if _GFX1250_PREFILL_FP8:
+        for proj in (moe.pre_expert_proj, moe.post_expert_proj):
+            if proj is not None and proj.small_m_fp8_weight is not None:
+                proj.small_m_fp8_weight = wmma_weight(proj.small_m_fp8_weight)
 
 
 def _monokernel_backend() -> str | None:
@@ -2717,7 +2733,9 @@ class MuseSparkTextForCausalLM(nn.Module):
                         )
         if ulysses_enabled():
             for layer in self.model.layers:
-                prepare_ulysses(layer.self_attn, fp8=_PREFILL_DENSE_FP8)
+                prepare_ulysses(
+                    layer.self_attn, fp8=_PREFILL_DENSE_FP8, wmma=_GFX1250_PREFILL_FP8
+                )
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:
                 _prepare_prefill_fp8_projections(moe)
@@ -2728,6 +2746,21 @@ class MuseSparkTextForCausalLM(nn.Module):
                             proj.small_m_fp8_weight = preshuffle_weight(
                                 proj.small_m_fp8_weight
                             )
+        if _GFX1250_PREFILL_FP8:
+            copies = [self.model.layers[0].self_attn.ulysses_qkv_fp8]
+            copies += [
+                proj.small_m_fp8_weight
+                for moe in moe_layers[:1]
+                for proj in (moe.pre_expert_proj, moe.post_expert_proj)
+                if proj is not None
+            ]
+            copies = [copy for copy in copies if copy is not None]
+            if copies:
+                warm_wmma_launches(copies[0])
+            logger.info(
+                "Muse prefill: FP8 dense GEMMs on aiter's gfx1250 WMMA kernel from %d rows per rank",
+                WMMA_MIN_ROWS,
+            )
         if _PREFILL_DENSE_FP8 and PREFILL_FP8_HIPBLASLT:
             # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.
             attn = self.model.layers[0].self_attn

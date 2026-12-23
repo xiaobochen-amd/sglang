@@ -36,9 +36,11 @@ import triton.language as tl
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_into,
+    is_wmma_weight,
     preshuffle_weight,
     quantize_head_rows_fp8,
     quantize_rows_fp8,
+    wmma_weight,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import quantize_weight
 from sglang.srt.environ import envs
@@ -661,20 +663,23 @@ def ulysses_enabled() -> bool:
 
 
 @torch.no_grad()
-def prepare_ulysses(attention, fp8: bool) -> None:
+def prepare_ulysses(attention, fp8: bool, wmma: bool = False) -> None:
     """Gather the TP shards of the QKV/gate and O projections once after loading (rank-major head order); with
-    ``fp8`` keep only their FP8 copies + channel scales (``fp8_prefill_gemm``), half the bytes of the BF16 gather."""
+    ``fp8`` keep only their FP8 copies + channel scales (``fp8_prefill_gemm``), half the bytes of the BF16 gather;
+    ``wmma``: those copies for the gfx1250 kernel (``wmma_weight``)."""
     group = get_parallel().tp_group
     qkv = group.all_gather(attention.qkv_proj.weight.data.contiguous(), dim=0)
     o = group.all_gather(attention.o_proj.weight.data.contiguous(), dim=1).contiguous()
     attention.ulysses_qkv_weight = None if fp8 else qkv
     attention.ulysses_o_weight = None if fp8 else o
-    attention.ulysses_qkv_fp8 = _ulysses_fp8_weight(qkv) if fp8 else None
-    attention.ulysses_o_fp8 = _ulysses_fp8_weight(o) if fp8 else None
+    attention.ulysses_qkv_fp8 = _ulysses_fp8_weight(qkv, wmma) if fp8 else None
+    attention.ulysses_o_fp8 = _ulysses_fp8_weight(o, wmma) if fp8 else None
 
 
-def _ulysses_fp8_weight(weight: torch.Tensor):
+def _ulysses_fp8_weight(weight: torch.Tensor, wmma: bool = False):
     fp8_weight = quantize_weight(weight)
+    if wmma:
+        return wmma_weight(fp8_weight)
     return preshuffle_weight(fp8_weight) if _ULYSSES_FP8_PRESHUFFLE else fp8_weight
 
 
@@ -780,11 +785,13 @@ def _ulysses_attention_local_gate(
     rows, world = qkv.shape[0], qkv.shape[1]
     qkv_width = attention.q_size + 2 * attention.kv_size
     # [rows, world, q|k|v|gate] -> [world, rows, q|k|v] to send (one copy); the gate stays in place for the BF16 O
-    # projection, whose norm-gate reads it token-major, and is copied to [world, rows, gate] for the FP8 one.
+    # projection, whose norm-gate reads it token-major, and is copied to [world, rows, gate] for the FP8 one. On
+    # gfx1250 the FP8 one takes the token-major norm-gate too: its row quantization is a pass of its own there.
     send = qkv.new_empty((world, rows, qkv_width))
     _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
     gate = qkv[:, :, qkv_width:]
-    if attention.ulysses_o_fp8 is not None:
+    wmma = is_wmma_weight(attention.ulysses_o_fp8)
+    if attention.ulysses_o_fp8 is not None and not wmma:
         gate_rows = qkv.new_empty((world, rows, gate.shape[2]))
         _copy_rows(gate_rows, gate.transpose(0, 1))
         gate = gate_rows
@@ -797,11 +804,11 @@ def _ulysses_attention_local_gate(
     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
     out = _pad_rows(out, sp.padded)
     heads = _all_to_all(out, group).view(world, rows, -1)
-    if attention.ulysses_o_fp8 is None:
-        return F.linear(
-            attention._fused_o_norm_gate.forward_token_major(heads, gate),
-            attention.ulysses_o_weight,
-        )
+    if attention.ulysses_o_fp8 is None or wmma:
+        gated = attention._fused_o_norm_gate.forward_token_major(heads, gate)
+        if wmma:
+            return fp8_prefill_gemm(*quantize_rows_fp8(gated), attention.ulysses_o_fp8)
+        return F.linear(gated, attention.ulysses_o_weight)
     return _o_projection(attention, heads, gate)
 
 
@@ -814,12 +821,14 @@ def _ulysses_chunk_plan(
     at a ``HIPBLASLT_ROWS`` width runs hipBLASLt's row-wise FP8 GEMM where the whole shard runs CK (with
     ``PREFILL_FP8_HIPBLASLT``; e.g. a 4096-row shard's QKV chunks of 2560 + 1536 rows), so its rows can be one BF16
     ulp off the whole-shard rows; chunks that stay on CK are bit-identical to them.
-    Every chunk keeps at least 1024 rows."""
+    Every chunk keeps at least 1024 rows.
+    ``wmma_weight`` projections (gfx1250) run unchunked: the overlap with RCCL is not measured there."""
     if not (
         _ULYSSES_PIPELINE
         and _ULYSSES_LOCAL_GATE
         and attention.ulysses_qkv_fp8 is not None
         and attention.ulysses_o_fp8 is not None
+        and not is_wmma_weight(attention.ulysses_qkv_fp8)
     ):
         return None
     if rows < ULYSSES_PIPELINE_MIN_ROWS:

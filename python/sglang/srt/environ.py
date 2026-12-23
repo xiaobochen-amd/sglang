@@ -2779,6 +2779,11 @@ class Envs:
     # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
     # layout. Same FP8 operands, not the CK kernel's bits.
     SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
+    # gfx1250, sequence-parallel prefill (2048+ new tokens): SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8's FP8 weights and
+    # per-row FP8 activations for the Ulysses QKV / O projections and the MoE pooler / unpooler, on aiter's FlyDSL WMMA
+    # GEMM. Moves prefill's numerics to the gfx950 path's; narrower prefill, decode and verify stay on BF16. Off until
+    # speed and accuracy are measured on gfx1250.
+    SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
