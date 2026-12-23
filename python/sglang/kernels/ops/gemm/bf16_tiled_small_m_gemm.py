@@ -264,7 +264,7 @@ try:
         if tp4_launches.enabled():
             FLYDSL.update(
                 (shape, (torch.bfloat16, launch))
-                for shape, launch in tp4_launches.DRAFT_MLP_LAUNCHES.items()
+                for shape, launch in tp4_launches.DRAFT_LAUNCHES.items()
             )
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         ROW_MAJOR_ROT.update(_GFX1250_ROW_MAJOR_ROT)

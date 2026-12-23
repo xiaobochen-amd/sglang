@@ -94,6 +94,8 @@ if _is_npu:
 _is_gfx95 = is_hip() and is_gfx95_supported()
 if muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        flydsl_gemm,
+        flydsl_gemm_applies,
         rowmajor_gemm,
         rowmajor_gemm_applies,
         rowmajor_gemm_partials,
@@ -1634,6 +1636,10 @@ class DFlashDraftModel(nn.Module):
         shard = weight[parallel.tp_rank * rows : (parallel.tp_rank + 1) * rows]
         if muse_gfx95_like and rowmajor_gemm_applies(target_hidden, shard):
             y = rowmajor_gemm(target_hidden, shard)
+        elif muse_gfx95_like and flydsl_gemm_applies(
+            target_hidden, shard, target_hidden.dtype
+        ):
+            y = flydsl_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
         return parallel.tp_group.all_gather(y, dim=-1)
