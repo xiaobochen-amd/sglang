@@ -1093,6 +1093,7 @@ class _DispatchIndexer:
     # forward_cuda (the code under test) delegates to _forward_impl; bind the
     # real implementation so this mock indexer can be dispatched through it.
     _forward_impl = QSAIndexer._forward_impl
+    _project_qk_compress_graph = QSAIndexer._project_qk_compress_graph
 
     def __init__(self):
         self.selected = None
@@ -1107,7 +1108,9 @@ class _DispatchIndexer:
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False, rows_per_request=1):
+    def select_decode_tokens(
+        self, *args, defer_expansion=False, rows_per_request=1, graph_rows=False
+    ):
         self.selected = "decode"
         return torch.tensor([2])
 
@@ -1124,6 +1127,7 @@ class _DispatchMetadata:
     decode_logical_positions = None
     pending_ring_slots = None
     prefill_tp_layout = None
+    is_cuda_graph = False
     # Consumed by the real _pending_ring_slots helper the dispatch indexer
     # borrows: one token row owned by request slot 1.
     token_to_batch_idx = torch.zeros(2, dtype=torch.int32)
