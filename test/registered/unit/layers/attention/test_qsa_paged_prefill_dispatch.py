@@ -78,6 +78,7 @@ def _make_backend_and_batch(
             token_slot_table=token_slot_table,
             kv_shard_slot_table=kv_shard_slot_table if sharded else None,
             sequence_lengths=torch.tensor(seq_lens, dtype=torch.int32),
+            prefill_tables=None,
         )
     else:
         backend.forward_metadata = None
