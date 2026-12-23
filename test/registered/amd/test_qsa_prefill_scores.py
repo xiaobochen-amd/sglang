@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.attention import qsa_mqa, qsa_mqa_gluon
+from sglang.kernels.ops.attention import qsa_mqa
 from sglang.srt.layers.attention.qsa import qsa_indexer
 from sglang.srt.utils import is_gfx1250_supported
 from sglang.test.ci.ci_register import register_amd_ci
@@ -16,6 +16,8 @@ from sglang.test.test_utils import CustomTestCase
 register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd")
 
 HEADS, HEAD_DIM, RATIO = 4, 128, 4
+# None with a Triton that lacks Gluon's gfx1250 (cdna5) ops.
+qsa_mqa_gluon = qsa_mqa._gluon_scores()
 
 
 def _batch(prefixes, news, dtype):
@@ -51,7 +53,8 @@ def _generic():
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and is_gfx1250_supported(), "gfx1250 only"
+    torch.cuda.is_available() and is_gfx1250_supported() and qsa_mqa_gluon is not None,
+    "the Gluon scorer runs on gfx1250 with Gluon's cdna5 ops",
 )
 class TestQSAPrefillScores(CustomTestCase):
     def test_same_bits_as_the_generic_kernel(self):

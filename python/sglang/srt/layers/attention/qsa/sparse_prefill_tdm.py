@@ -134,6 +134,9 @@ def _sparse_prefill_tdm_kernel(
         # Gathers are issued past the row's last tile too, so that every iteration
         # has the same number of TDM ops in flight for async_wait to count: tiles
         # without a valid slot (no memory read), or the slots' last tile again.
+        # lowest: the smallest slot of the tile computed next. One value is kept, for one
+        # tile ahead; another ring depth needs one per tile on its way.
+        gl.static_assert(NUM_STAGES == 2, "lowest is kept for one tile ahead")
         lowest = 0
         for s in gl.static_range(NUM_STAGES - 1):
             rows = gl.load(idx_row + min(s, TILES - 1) * BLOCK_N + offs_g)

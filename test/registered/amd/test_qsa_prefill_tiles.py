@@ -191,7 +191,10 @@ def _spy():
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and sparse_attn.is_gfx1250_supported(), "gfx1250 only"
+    torch.cuda.is_available()
+    and sparse_attn.is_gfx1250_supported()
+    and sparse_attn._sparse_prefill_tdm_module() is not None,
+    "the TDM kernel runs on gfx1250 with Gluon's cdna5 ops",
 )
 class TestQSASparsePrefillTDMAccuracy(CustomTestCase):
     def test_against_fp64(self):
