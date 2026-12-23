@@ -117,6 +117,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
 )
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, rocdl
 
 # Q/K/V staging managers (own their LDS swizzles + async copy schedules). They are
@@ -242,6 +243,22 @@ ENABLE_DEFER_RESCALE = True
 P_BIAS_LOG2 = 8.0
 RESCALE_THRESHOLD = 0.0
 
+# ``p_codes`` builds write P as e5m2 CODES straight from the log2 score, without an exp and without a narrowing
+# convert. An e5m2 byte read as an integer is 4 * (log2(value) + 15), exact at the powers of two and linear between
+# them, so ``256 * code`` is one fma of the score and v_cvt_pk_norm_u16_f32 clamps and packs two of them; the high
+# bytes are P. Against 2**x this is up to 6 % high in the middle of an octave (4 % on average) before e5m2's own 2-bit
+# rounding. The average cancels because the denominator is summed from the SAME bytes (a WMMA against a column of
+# ones), and CODE_P_SHIFT puts the row maximum on the average too: 1.25 / 2**0.264 = 1.04.
+# e5m2 spans 2**-16 .. 2**15.8, so P at the row maximum can sit at 2**CODE_P_BIAS_LOG2: scores down to 28 octaves below
+# it still count (e4m3 with P_BIAS_LOG2 ends at 18), and the running max may lag by CODE_RESCALE_LOG2 octaves.
+P_CODE_DTYPE = fx.Float8E5M2
+CODE_P_BIAS_LOG2 = 13.0
+CODE_P_SHIFT = 0.264
+CODE_RESCALE_LOG2 = 2.0
+# octaves from code 0 to the row maximum, plus half a code: the high byte then rounds to nearest instead of down
+CODE_P_TOP = CODE_P_BIAS_LOG2 + CODE_P_SHIFT + 15.0 + 0.125
+E4M3_ONES = 0x38383838  # four e4m3 1.0
+
 # Running-max seed: finite big-negative, not -inf, so a fully-masked row keeps m finite
 # and softmax's (m_prev - m_new) / fma(s, .., -m) never do -inf arithmetic (NaN).
 # exp2_fastmath(big_neg - real) still underflows to 0. Masked scores themselves stay -inf.
@@ -275,6 +292,9 @@ PVQK_LAG = 2
 # the back edge, instead of at the top of the body that consumes them. Clamped to
 # num_prefetch; 0 restores the un-carried head. Costs 4 VGPR per carried load.
 PVQK_HEAD_CARRY = 20
+# aiter #9737 measured a depth of 32 as 1.5 % faster than 24 at 8 bit and head dim 64; ``p_codes`` builds have the
+# registers for it (their P never exists as f32).
+PVQK_RING_P_CODES = 32
 
 # NOTE: the remaining tiling constants (chunk sizes, K/V write-tile + V swizzle
 # granularity) live inside fmha_buffer_managers.py — they are intrinsic to the
@@ -337,6 +357,60 @@ def _convert_vectors(vec_lists, dtype):
     return [[fx.Vector(cvt(v2i32, _ir(v), one)) for v in row] for row in vec_lists]
 
 
+def _code_pair(y2):
+    """Two unorm16 of an f32 pair, clamped to [0, 1], in one i32."""
+    v2i16 = fx.Vector.make_type(2, fx.Int16)
+    packed = llvm.call_intrinsic(
+        v2i16,
+        "llvm.amdgcn.cvt.pknorm.u16",
+        [_raw(fx.Float32(y2[0])), _raw(fx.Float32(y2[1]))],
+        [],
+        [],
+    )
+    return llvm.bitcast(T.i32, packed)
+
+
+def _p_codes(s_flat, s_scale, m):
+    """e5m2 P of one q-tile, ``[v2 i32 per kv frag]`` in the layout of ``_convert_vectors``: the byte of element ``i``
+    is byte ``i`` of its fragment's 8. A masked score (-inf) clamps to code 0, which is 0.0."""
+    unit = (
+        1024.0 / 65535.0
+    )  # 256 per e5m2 code, 4 codes per octave, over unorm16's full scale
+    a = fmul_fastmath(s_scale, fx.Float32(unit))
+    b = fmul_fastmath(fsub_fastmath(fx.Float32(CODE_P_TOP), m), fx.Float32(unit))
+    a2 = fx.Vector.from_elements([a, a], fx.Float32)
+    b2 = fx.Vector.from_elements([b, b], fx.Float32)
+    pairs = [
+        _code_pair(
+            fx.Vector(
+                fx.fma(
+                    fx.Vector.from_elements([s_flat[j], s_flat[j + 1]], fx.Float32),
+                    a2,
+                    b2,
+                )
+            )
+        )
+        for j in range(0, len(s_flat), 2)
+    ]
+    high_bytes = _raw(fx.Int32(0x07050301))  # v_perm_b32: bytes 0-3 are src1's
+    words = [
+        fx.Int32(
+            llvm.call_intrinsic(
+                T.i32,
+                "llvm.amdgcn.perm",
+                [pairs[j + 1], pairs[j], high_bytes],
+                [],
+                [],
+            )
+        )
+        for j in range(0, len(pairs), 2)
+    ]
+    return [
+        fx.Vector.from_elements([words[j], words[j + 1]], fx.Int32)
+        for j in range(0, len(words), 2)
+    ]
+
+
 def _softmax(
     *,
     s_list,
@@ -350,6 +424,7 @@ def _softmax(
     q_min_list=None,
     kv_len=None,
     s_scale,
+    p_codes=False,
 ):
     """Online-softmax update for one KV tile, for ALL num_q_tiles q-WMMA-tiles this wave owns.
 
@@ -382,8 +457,12 @@ def _softmax(
     §9.1.1), with corr == 1 and d_new = corr*d_prev + rowsum(p). ``rescale_masks`` is the num_q_tiles
     raw ballots (None when deferral is compiled out), for the caller to fold into its one
     branch condition at the use site.
+
+    With ``p_codes`` p is already narrow (``_p_codes``) and d_new is None: the caller's PV pass sums the
+    denominator from the same bytes.
     """
     num_kv_frags = n_block // WMMA_N
+    rescale_log2 = CODE_RESCALE_LOG2 if p_codes else RESCALE_THRESHOLD * LOG2E
     f32 = T.f32
     neg_inf = fx.Float32(float("-inf"))
     _defer = ENABLE_DEFER_RESCALE and RESCALE_THRESHOLD >= 0.0
@@ -472,9 +551,7 @@ def _softmax(
         # wave-uniform for that branch. `>` lowers to ordered OGT, so a fully-masked
         # lane's -inf - -inf = NaN compares false and never forces a rescale.
         if _defer:
-            need = fsub_fastmath(row_max, m_prev) > fx.Float32(
-                RESCALE_THRESHOLD * LOG2E
-            )
+            need = fsub_fastmath(row_max, m_prev) > fx.Float32(rescale_log2)
             # Select on the per-lane `need`, not the ballot: every lane owns its own q row
             # (the l<->l^16 pair agrees after the peer reduce), so staleness is per-lane
             # and the ballot is only the caller's branch condition. That leaves the branch
@@ -491,6 +568,13 @@ def _softmax(
         corr = exp2_fastmath(fsub_fastmath(m_prev, m_new))
         m_new_list.append(m_new)
         corr_list.append(corr)
+
+    if p_codes:
+        p_list = [
+            _p_codes(s_masked_list[r], s_scale, m_new_list[r])
+            for r in range(num_q_tiles)
+        ]
+        return p_list, m_new_list, None, corr_list, rescale_masks
 
     # ---- Pass 2: p = exp2_fastmath(S - m_new), every row's subs before any exp. The subs pair
     # into v_dual_sub_f32 against their row's shared m_new, and the exp run stays pure
@@ -565,12 +649,12 @@ def _pv_qk_gemm(
     warp_type,
     o_acc_list=None,
     head=None,
-    ring=PVQK_RING,
     ring_lag=PVQK_LAG,
     vld_per_frag=2,
     q_dtype=None,
     kv_dtype=None,
     phase="pvqk",
+    ones_frag=None,
 ):
     """GEMM2(u-1) then GEMM1(u) driven by ONE ring over the concatenated V-then-K
     fragment streams, for all num_q_tiles q-WMMA-tiles this wave owns.
@@ -602,10 +686,15 @@ def _pv_qk_gemm(
     them on demand. ``head`` adopts the NP-deep prefetch the caller issued before softmax,
     so that latency still hides under the softmax VALU.
 
+    ``ones_frag`` (``p_codes`` builds) is a V fragment of all ones: each q-tile's accumulator list then has one more
+    entry behind its d-tiles, the row sum of the P bytes, taken with the same B operands.
+
     Returns ``(out_list, s_acc_list)``: the updated O accumulators, and per q-tile num_kv_frags
     v8-f32 S^T accumulators.
     """
     num_q_tiles = len(p_list)
+    p_dtype = P_DTYPE if ones_frag is None else P_CODE_DTYPE
+    ring = PVQK_RING if ones_frag is None else PVQK_RING_P_CODES
     d_tiles = v_hdim // WMMA_M
     # Contraction depth follows the V load width: each tile is one WMMA's worth of kv,
     # vld_per_frag transpose loads of 16 rows each (32 kv at 16-bit, 64 at 8-bit).
@@ -623,7 +712,9 @@ def _pv_qk_gemm(
     num_k_frags = num_kv_frags * num_k_tiles if do_qk else 0
     num_vld = vld_per_frag * num_v_frags
 
-    out_list = [[None] * d_tiles for _ in range(num_q_tiles)]
+    out_list = [
+        [None] * (d_tiles + (ones_frag is not None)) for _ in range(num_q_tiles)
+    ]
     if not do_pv:
         out_list = [list(row) for row in o_acc_list]
     s_acc_list = [[None] * num_kv_frags for _ in range(num_q_tiles)]
@@ -650,9 +741,22 @@ def _pv_qk_gemm(
                 )
                 p_frags[(q_tile_idx, k_tile_idx)] = p_frag
                 out_list[q_tile_idx][d_tile_idx] = _wmma(
-                    v_frag, p_frag, acc, a_dtype=kv_dtype, b_dtype=P_DTYPE
+                    v_frag, p_frag, acc, a_dtype=kv_dtype, b_dtype=p_dtype
                 )
                 rocdl.sched_barrier(0)
+            if ones_frag is not None and d_tile_idx == 0:
+                for q_tile_idx in range(num_q_tiles):
+                    row = out_list[q_tile_idx]
+                    row[d_tiles] = _wmma(
+                        ones_frag,
+                        p_frags[(q_tile_idx, k_tile_idx)],
+                        o_acc_list[q_tile_idx][d_tiles]
+                        if row[d_tiles] is None
+                        else row[d_tiles],
+                        a_dtype=kv_dtype,
+                        b_dtype=p_dtype,
+                    )
+                    rocdl.sched_barrier(0)
             return
         kv, d_tile_idx = divmod(i - num_v_frags, num_k_tiles)
         k_frag = _concat(parts)
@@ -1228,6 +1332,7 @@ def _attention_core_multi_kv_tiles(
     q_dtype,  # compile-time Q fragment type; K/V are kv_dtype, P is P_DTYPE, O is O_DTYPE
     kv_dtype,  # compile-time K/V fragment type (may differ from q_dtype; both 8-bit)
     v_descale=None,  # the epilogue's; here so one kwarg dict serves both
+    p_codes=False,  # compile-time: P as e5m2 codes, no exp (``_p_codes``)
 ):
     """Layout-agnostic m32x8 compute, shared by the THD and BSHD kernel entries.
 
@@ -1265,6 +1370,8 @@ def _attention_core_multi_kv_tiles(
     q_frags = prologue["q_frags"]
     # 8-bit Q cannot carry the scale (no f8 multiply); softmax applies it to S.
     _s_scale = softmax_scale * fx.Float32(LOG2E)
+    assert not (p_codes and (has_sink or return_lse)), "p_codes: no sink, no LSE"
+    ones_frag = fx.Vector.filled(8, E4M3_ONES, fx.Int32) if p_codes else None
 
     def _get_kv_desc(slot, row0, valid, page_indices=None):
         """This half's BufferOpDescriptor for one tile: LO issues every K copy, HI every
@@ -1327,7 +1434,11 @@ def _attention_core_multi_kv_tiles(
         d_init = [fx.Float32(2.0**P_BIAS_LOG2) for _ in range(num_q_tiles)]
     else:
         m_init = [fx.Float32(BIG_NEG) for _ in range(num_q_tiles)]
-        d_init = [fx.Float32(0.0) for _ in range(num_q_tiles)]
+        # p_codes: d is a v8 WMMA accumulator like O's, every element the lane's own row sum
+        d_init = [
+            fx.Vector.filled(8, 0.0, fx.Float32) if p_codes else fx.Float32(0.0)
+            for _ in range(num_q_tiles)
+        ]
     _init = []
     for q_tile_idx in range(num_q_tiles):
         _init += (
@@ -1376,7 +1487,9 @@ def _attention_core_multi_kv_tiles(
     _num_vld = v_mgr.num_ds_loads()
     _vld_group = v_mgr.loads_per_frag  # pin the head in whole V fragments
     _num_prefetch = _ring_num_prefetch(
-        _num_vld + k_mgr.num_ds_loads(), PVQK_RING, PVQK_LAG
+        _num_vld + k_mgr.num_ds_loads(),
+        PVQK_RING_P_CODES if p_codes else PVQK_RING,
+        PVQK_LAG,
     )
     # The lagging half opens its body with softmax, so its ring head is issued there and
     # consumed after the barrier -- within one body, nothing to carry.
@@ -1416,6 +1529,10 @@ def _attention_core_multi_kv_tiles(
     # num_tiles' QK/softmax sits at kv_pos_base >= kv_len so every element masks to -inf
     # (m unchanged, corr == 1, P == 0, d unchanged).
     # ========================================================================
+    # p_codes: the row sum rides behind O's d-tiles through the PV pass and the rescale
+    num_acc = d_tiles + (1 if p_codes else 0)
+    _d_of = fx.Vector if p_codes else fx.Float32
+
     def main_loop(tile_idx, state, *, mask_left, mask_right, kv_len):
         # mask_left/mask_right/kv_len shadow the closure flags: the caller splits the
         # tile stream into a mask-free clean region + boundary loops and passes None for
@@ -1433,11 +1550,12 @@ def _attention_core_multi_kv_tiles(
             for q_tile_idx in range(num_q_tiles)
         ]
         d_prev = [
-            fx.Float32(state[q_tile_idx * _q_state_slots + 1])
+            _d_of(state[q_tile_idx * _q_state_slots + 1])
             for q_tile_idx in range(num_q_tiles)
         ]
         o_acc = [
             _o_unpack(fx.Vector(state[q_tile_idx * _q_state_slots + 2]), d_tiles)
+            + ([d_prev[q_tile_idx]] if p_codes else [])
             for q_tile_idx in range(num_q_tiles)
         ]
         # Carried gemm/softmax hand-off: P(tile_idx-1) on the leading half, S(tile_idx-1) on the
@@ -1559,6 +1677,7 @@ def _attention_core_multi_kv_tiles(
                 q_min_list=q_min_list,
                 kv_len=kv_len,
                 s_scale=_s_scale,
+                p_codes=p_codes,
             )
 
             # Rescale each q-tile's running O by this tile's corr. The leading half
@@ -1578,7 +1697,7 @@ def _attention_core_multi_kv_tiles(
             o_vecs = [
                 [
                     fx.Vector(_ir(o_in[q_tile_idx][d_tile_idx]))
-                    for d_tile_idx in range(d_tiles)
+                    for d_tile_idx in range(num_acc)
                 ]
                 for q_tile_idx in range(num_q_tiles)
             ]
@@ -1611,13 +1730,13 @@ def _attention_core_multi_kv_tiles(
                         [
                             corr_vecs[q_tile_idx]
                             for q_tile_idx in range(num_q_tiles)
-                            for _ in range(d_tiles)
+                            for _ in range(num_acc)
                         ],
                         mask_any != fx.Int32(0),
                     )
                 )
                 o_resc_list = [
-                    o_flat[q_tile_idx * d_tiles : (q_tile_idx + 1) * d_tiles]
+                    o_flat[q_tile_idx * num_acc : (q_tile_idx + 1) * num_acc]
                     for q_tile_idx in range(num_q_tiles)
                 ]
             return p_list, m_new_list, d_new_list, o_resc_list
@@ -1648,7 +1767,7 @@ def _attention_core_multi_kv_tiles(
             rocdl.sched_barrier(0)
             pvqk_head = _pvqk_head()
             rocdl.sched_barrier(0)
-            p_list = _convert_vectors(p_f32, P_DTYPE)
+            p_list = p_f32 if p_codes else _convert_vectors(p_f32, P_DTYPE)
             # Anchor the conversion in THIS block. Its only real use is past the barrier,
             # so MachineSink (which ignores sched_barrier) would otherwise sink every
             # v_cvt_pk_bf16_f32 into the gemm and interleave it with the WMMA.
@@ -1667,6 +1786,7 @@ def _attention_core_multi_kv_tiles(
                 warp_type=warp_type,
                 o_acc_list=o_resc,
                 head=pvqk_head,
+                ones_frag=ones_frag,
             )
             carry_next = s_acc
             _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
@@ -1690,6 +1810,7 @@ def _attention_core_multi_kv_tiles(
                 warp_type=warp_type,
                 o_acc_list=o_acc,
                 head=pvqk_head,
+                ones_frag=ones_frag,
             )
             _phase_barrier()
             carry_f32, m_new_list, d_new_list, o_out = _softmax_phase(s_list, o_acc)
@@ -1702,7 +1823,11 @@ def _attention_core_multi_kv_tiles(
                 lambda j: v_mgr.load_one_to_reg(v_slots[1], j), 0, _num_head_carry
             )
             rocdl.sched_barrier(0)
-            carry_next = _convert_vectors(carry_f32, P_DTYPE)
+            carry_next = carry_f32 if p_codes else _convert_vectors(carry_f32, P_DTYPE)
+
+        if p_codes:
+            d_new_list = [row[d_tiles] for row in o_out]
+            o_out = [row[:d_tiles] for row in o_out]
 
         # Yield: num_q_tiles updated (m, d, O, P) groups, then the ds pointers and slot bases
         # left-rotated by one so slot 0 holds tile tile_idx (next body's PV) and the oldest
@@ -1832,7 +1957,9 @@ def _attention_core_multi_kv_tiles(
             for q_tile_idx in range(num_q_tiles)
         ],
         d_list=[
-            fx.Float32(final[q_tile_idx * _q_state_slots + 1])
+            fx.Float32(fx.Vector(final[q_tile_idx * _q_state_slots + 1])[0])
+            if p_codes
+            else fx.Float32(final[q_tile_idx * _q_state_slots + 1])
             for q_tile_idx in range(num_q_tiles)
         ],
         o_list=[
@@ -2474,6 +2601,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     gqa_ratio: int = 1,
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
     page_size: int | None = None,
+    p_codes: bool = False,
 ):
     """Build the m32x8 device kernel for a given layout ("thd" varlen or "bshd" batched)
     plus config; every parameter here is compile-time and baked into the trace.
@@ -2521,6 +2649,10 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     HAS_SINK = bool(has_sink)
     GQA_RATIO = int(gqa_ratio)
     NUM_Q_TILES = int(num_q_tiles_per_wave)
+    P_CODES = bool(p_codes)
+    assert not P_CODES or (layout == "paged" and KV_ELEM_DTYPE == fx.Float8E4M3FN), (
+        "p_codes: paged layout and an e4m3 cache only"
+    )
 
     if layout == "paged":
 
@@ -2674,6 +2806,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                             warp_type=WarpType.LO,
                             lds_base=lds_base,
                             prologue=_prologue,
+                            p_codes=P_CODES,
                             **_core_kwargs,
                         )
                     else:
@@ -2682,6 +2815,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                             warp_type=WarpType.HI,
                             lds_base=lds_base,
                             prologue=_prologue,
+                            p_codes=P_CODES,
                             **_core_kwargs,
                         )
                 # One traced copy of the O/LSE tail, outside the warp-type branch.
@@ -3187,6 +3321,7 @@ def _ensure_paged_kernel(
     q_dtype_str: str = DEFAULT_DTYPE,
     kv_dtype_str: str = DEFAULT_DTYPE,
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
+    p_codes: bool = False,
 ):
     key = _paged_key(
         mask_left,
@@ -3201,6 +3336,7 @@ def _ensure_paged_kernel(
         q_dtype_str,
         kv_dtype_str,
         num_q_tiles_per_wave,
+        p_codes,
     )
     if key in _launch_fns:
         return
@@ -3219,6 +3355,7 @@ def _ensure_paged_kernel(
         q_dtype_str=q_dtype_str,
         kv_dtype_str=kv_dtype_str,
         num_q_tiles_per_wave=num_q_tiles_per_wave,
+        p_codes=p_codes,
     )
     block_m = _block_m(num_q_tiles_per_wave)
 
@@ -4100,12 +4237,14 @@ def muse_extend_attention_fly_paged_gfx1250(
     v_descale,
     scale,
     max_q,
+    p_codes=False,
 ):
     """Causal extend over a paged cache, cached prefix included: ``muse_extend_attention_gfx1250`` with ``window=0``.
 
     FP8 ``q [tokens, heads, 64]``, the FP8 cache ``[pages, page, KV heads, 64]`` that already holds this step's K/V,
     ``block_table [requests, >= pages of the longest]`` (int32) and ``seq_lens [requests]`` = prefix + this step's
-    tokens. ``max_q``, at least the longest query, sizes the grid. Writes ``out [tokens, heads, 64]`` BF16."""
+    tokens. ``max_q``, at least the longest query, sizes the grid. Writes ``out [tokens, heads, 64]`` BF16.
+    ``p_codes`` takes the build whose softmax writes P as e5m2 bytes without an exp (see ``P_CODE_DTYPE``)."""
     pages, page, hk, d = k_cache.shape
     hq = q.shape[1]
     batch = seq_lens.numel()
@@ -4132,6 +4271,7 @@ def muse_extend_attention_fly_paged_gfx1250(
         _TORCH_IN_DTYPES[q.dtype],
         _TORCH_IN_DTYPES[k_cache.dtype],
         _pick_num_q_tiles(hk, batch, max_q, gqa, d),
+        bool(p_codes),
     )
     _ensure_paged_kernel(*build)
     _run_compiled(

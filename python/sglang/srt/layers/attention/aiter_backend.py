@@ -965,6 +965,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_gfx1250: bool = False
     muse_extend_fly_gfx1250: bool = False
     muse_extend_fly_paged_gfx1250: bool = False
+    muse_extend_fly_bf8_p: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
 
@@ -1340,6 +1341,10 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly_paged_gfx1250 is not None
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.get()
         )
+        self.muse_extend_fly_bf8_p = (
+            self.muse_extend_fly_paged_gfx1250
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.get()
+        )
         if (
             self.muse_extend_gfx1250
             and muse_extend_attention_fly_paged_gfx1250 is None
@@ -1381,11 +1386,12 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_muse_attention_paths:
             logger.info(
                 "Muse Spark attention paths: reuse_extend_metadata=%s "
-                "reuse_verify_lengths=%s extend_fp8_q=%s extend_fly_paged=%s verify_kernels=%s",
+                "reuse_verify_lengths=%s extend_fp8_q=%s extend_fly_paged=%s extend_fly_bf8_p=%s verify_kernels=%s",
                 self.muse_reuse_extend_metadata,
                 self.muse_reuse_verify_lengths,
                 self.muse_extend_fp8_q,
                 self.muse_extend_fly_paged_gfx1250,
+                self.muse_extend_fly_bf8_p,
                 sorted(self.muse_verify_kernels),
             )
 
@@ -2339,6 +2345,7 @@ class AiterAttnBackend(AttentionBackend):
                     v_descale,
                     layer.scaling,
                     self.forward_metadata.max_q_len,
+                    p_codes=self.muse_extend_fly_bf8_p,
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             muse_extend_attention_gfx1250(
