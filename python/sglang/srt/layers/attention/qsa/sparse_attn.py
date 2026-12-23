@@ -155,8 +155,12 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
-    block_n, warps, stages = _get_best_config(total_q, fresh=True)
     out = torch.empty_like(q)
+    if _use_sparse_prefill_tdm(q, k, v, out, indices, fresh=True):
+        return _sparse_prefill_tdm_module().sparse_prefill_tdm(
+            q, k, v, out, indices, cu_seqlens, None, scale, max_q=max_seqlen_k
+        )
+    block_n, warps, stages = _get_best_config(total_q, fresh=True)
     _sparse_gqa_prefill[(max_seqlen_k, (cu_seqlens.shape[0] - 1) * num_kv_heads)](
         q,
         k,
@@ -1259,18 +1263,20 @@ def _sparse_prefill_tdm_module():
 # From this many rows the TDM kernel is at least as fast as the table's tile, BLOCK_N 32
 # above 128 rows, whose result it reproduces bit for bit.
 _TDM_MIN_ROWS = 256
+# The same for the BF16 K/V of fresh prompts, whose first rows see few tokens.
+_TDM_MIN_FRESH_ROWS = 512
 
 
-def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots) -> bool:
+def _use_sparse_prefill_tdm(q, k_cache, v_cache, out, slots, *, fresh=False) -> bool:
     if (
         not _is_gfx1250()
-        or q.shape[0] < _TDM_MIN_ROWS
+        or q.shape[0] < (_TDM_MIN_FRESH_ROWS if fresh else _TDM_MIN_ROWS)
         or is_batch_invariant_mode_enabled()
     ):
         return False
     tdm = _sparse_prefill_tdm_module()
     return tdm is not None and tdm.sparse_prefill_tdm_supported(
-        q, k_cache, v_cache, out, slots
+        q, k_cache, v_cache, out, slots, fresh=fresh
     )
 
 

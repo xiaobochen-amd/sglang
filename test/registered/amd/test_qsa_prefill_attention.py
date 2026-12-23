@@ -1,10 +1,11 @@
 """QSA prefill attention-layer kernels on gfx1250 against the kernels they
 replace, bit for bit.
 
-Sparse prefill attention over 256 query rows or more runs a TDM-gather Gluon
-kernel whose online softmax takes the same 32-token blocks in the same order as
-``_sparse_gqa_chunk_prefill`` at (BLOCK_N 32, 2 warps, 3 stages), the gfx1250
-tile for those batches. Checked directly on edge cases (early rows with -1
+Sparse prefill attention over 256 query rows or more, behind a cached prefix or for
+fresh prompts, runs a TDM-gather Gluon kernel whose online softmax takes the same
+32-token blocks in the same order as ``_sparse_gqa_chunk_prefill`` at (BLOCK_N 32, 2
+warps, 3 stages) and ``_sparse_gqa_prefill`` at (32, 1, 2), the gfx1250 tiles for those
+batches. Checked directly on edge cases (early rows with -1
 tails, two entries over one slot-table row, -1 holes, pool rows past 2**32
 bytes) and through ``sparse_gqa_paged_prefill_triton``, where fewer rows and
 unsupported layouts keep the Triton kernel.
@@ -245,7 +246,38 @@ class TestQSASparsePrefillTDM(CustomTestCase):
                 else:
                     self.assertTrue(_bits_equal(got, want))
 
+    def test_fresh_prompts(self):
+        """BF16 K/V of the prompts themselves: the bits of the Triton kernel at the same
+        tile, for rows of one token up to more than the selection holds."""
+        from sglang.srt.layers.attention.qsa import sparse_prefill_tdm
 
+        for seed, (news, takes_tdm) in enumerate(
+            (([2600], True), ([1, 700, 3, 2100], True), ([512], True), ([511], False))
+        ):
+            with self.subTest(news=news):
+                args = _fresh_case(news, seed=seed)
+                with patch.object(
+                    sparse_prefill_tdm,
+                    "sparse_prefill_tdm",
+                    wraps=sparse_prefill_tdm.sparse_prefill_tdm,
+                ) as spy:
+                    got = sparse_attn.sparse_gqa_fwd_interface_triton(*args)
+                self.assertEqual(spy.call_count, int(takes_tdm))
+                with (
+                    patch.object(
+                        sparse_attn, "_use_sparse_prefill_tdm", return_value=False
+                    ),
+                    patch.object(
+                        sparse_attn, "_get_best_config", return_value=FRESH_TILE
+                    ),
+                ):
+                    want = sparse_attn.sparse_gqa_fwd_interface_triton(*args)
+                self.assertFalse(torch.isnan(got.float()).any().item())
+                if takes_tdm:
+                    self.assertTrue(_bits_equal(got, want))
+
+
+FRESH_TILE = (32, 1, 2)
 PAGE = 64
 
 
@@ -289,6 +321,28 @@ def _block_case(entries, dtype, *, seed):
         scale=SCALE,
         max_q=int(news.max()),
     )
+
+
+def _fresh_case(news, *, seed):
+    """Prompts without a cached prefix: K/V are column slices of the qkv projection, a
+    row selects from its own prompt's tokens up to itself, in random order."""
+    torch.manual_seed(seed)
+    rows, width = sum(news), KV_HEADS * HEAD_DIM
+    qkv = torch.randn((rows, 128 + 2 * width), device="cuda").to(torch.bfloat16)
+    k = qkv[:, 128 : 128 + width].view(rows, KV_HEADS, HEAD_DIM)
+    v = qkv[:, 128 + width :].view(rows, KV_HEADS, HEAD_DIM)
+    indices = torch.full((rows, TOPK + 3), -1, dtype=torch.int32, device="cuda")
+    start = 0
+    for n in news:
+        order = torch.rand((n, n), device="cuda")
+        order.masked_fill_(torch.ones_like(order, dtype=torch.bool).triu(1), 2)
+        picked = order.topk(min(TOPK + 3, n), dim=1, largest=False)
+        rows_of_prompt = torch.where(picked.values < 1, picked.indices, -1)
+        indices[start : start + n, : rows_of_prompt.shape[1]] = rows_of_prompt
+        start += n
+    q = torch.randn((rows, Q_HEADS, HEAD_DIM), device="cuda").to(torch.bfloat16)
+    bounds = F.pad(torch.tensor(news).cumsum(0), (1, 0)).to(torch.int32).cuda()
+    return q, k, v, max(news), indices, bounds, SCALE
 
 
 def _qkv(tokens, heads, kv_heads, pad, seed):
