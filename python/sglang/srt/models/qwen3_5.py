@@ -30,6 +30,7 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -1009,6 +1010,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     self.in_proj_ba.weight,
                     True,
                 )
+            )
+        elif hidden_states.dtype == torch.bfloat16 and all(
+            per_token_fp8_linear_applies(proj)
+            for proj in (self.in_proj_qkvz, self.in_proj_ba)
+        ):
+            # Both projections quantize this input the same way: do it once.
+            q, scale = per_token_group_quant_fp8(
+                hidden_states, group_size=hidden_states.shape[-1]
+            )
+            projected_states_qkvz, projected_states_ba = (
+                apply_per_token_fp8_linear(
+                    q, scale, proj, output_dtype=hidden_states.dtype
+                )
+                for proj in (self.in_proj_qkvz, self.in_proj_ba)
             )
         else:
             projected_states_qkvz, _ = self.in_proj_qkvz(hidden_states)
