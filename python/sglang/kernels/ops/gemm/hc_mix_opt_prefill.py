@@ -60,11 +60,11 @@ def _column_parts(
 ) -> tuple:
     """(first column, n1, n2, inject columns) of each part of the down projection.
 
-    Two programs of narrow parts fit the LDS of a WGP and overlap their waits for memory.
-    The narrowest parts win that leave no WGP a third program."""
+    Two programs of narrow parts fit the LDS and the registers of a WGP and overlap their
+    waits for memory. The narrowest parts win that leave no WGP a third program."""
     for width in (128, triton.cdiv(r, 128) * 64, r):
         starts = range(0, r, width)
-        two_fit = (2 * block_m + width) * block_k <= 256 * 128
+        two_fit = block_m <= 64 and (block_m + 2 * width) * block_k <= 576 * 128
         if two_fit and programs * len(starts) <= 2 * wgps:
             break
     parts = [[n0, *_split_rank(min(width, r - n0)), 0] for n0 in starts]

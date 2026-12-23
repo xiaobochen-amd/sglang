@@ -59,8 +59,9 @@ def _sigmoid(x):
 
 @gluon.jit
 def _down_chunk(
-    x_buf,
-    y_buf,
+    x,
+    y,
+    a_buf,
     w1_buf,
     w2_buf,
     w_i_buf,
@@ -84,13 +85,12 @@ def _down_chunk(
     ACC: ttgl.constexpr,
     ACC_I: ttgl.constexpr,
 ):
-    """Combine, square sum, norm weight and WMMAs of one K chunk that is in LDS."""
+    """Combine, square sum, norm weight and WMMAs of one K chunk: the streams x, y in
+    registers, the weights in LDS; ``a_buf`` takes the normalized operand."""
     dt: ttgl.constexpr = x_ptr.dtype.element_ty
     offs_k = ttgl.arange(0, BLOCK_K, layout=ttgl.SliceLayout(0, BLK))
-    x = x_buf.load(layout=BLK)
     norm_w = norm_w_buf.load(layout=BLK).to(ttgl.float32)
     if PENDING:
-        y = y_buf.load(layout=BLK)
         x = (x.to(ttgl.float32) + gate[:, None] * y.to(ttgl.float32)).to(dt)
         if FIRST:
             cdna5.buffer_store(
@@ -101,15 +101,15 @@ def _down_chunk(
             )
     xf = x.to(ttgl.float32)
     ss += ttgl.sum(xf * xf, axis=1)
-    x_buf.store((xf * (1.0 + norm_w)).to(dt))
+    a_buf.store((xf * (1.0 + norm_w)).to(dt))
     OPA: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC, 8)
     OPB: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC, 8)
     if NI > 0:
         OPA_I: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC_I, 8)
         OPB_I: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC_I, 8)
-    a = x_buf.load(layout=OPA)
+    a = a_buf.load(layout=OPA)
     if NI > 0:
-        a_i = x_buf.load(layout=OPA_I)
+        a_i = a_buf.load(layout=OPA_I)
     b1 = w1_buf.permute([1, 0]).load(layout=OPB)
     if N2 > 0:
         b2 = w2_buf.permute([1, 0]).load(layout=OPB)
@@ -126,6 +126,15 @@ def _down_chunk(
     if NI > 0:
         acc_i = cdna5.wmma(a_i, b_i, acc_i)
     return acc1, acc2, acc_i, ss
+
+
+@gluon.jit
+def _load_streams(h, y, off_h, off_y, mask, PENDING: ttgl.constexpr):
+    """One chunk of the residual streams and, with PENDING, of the block output."""
+    x = cdna5.buffer_load(h, off_h, mask=mask, other=0.0)
+    if PENDING:
+        return x, cdna5.buffer_load(y, off_y, mask=mask, other=0.0)
+    return x, x
 
 
 @gluon.jit
@@ -152,6 +161,7 @@ def _down_columns(
     NP: ttgl.constexpr,
     SPB: ttgl.constexpr,
     PENDING: ttgl.constexpr,
+    DIRECT: ttgl.constexpr,
     BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
@@ -163,7 +173,11 @@ def _down_columns(
     FIRST: ttgl.constexpr,
 ):
     """Columns [N0, N0 + N1 + N2) of the down projection and, with NI, the inject columns;
-    the FIRST part of the columns also writes the streams and their square sums."""
+    the FIRST part of the columns also writes the streams and their square sums.
+
+    DIRECT: the streams go from memory into registers, a chunk ahead, and leave the LDS to
+    the weights and one operand tile, so that a second program fits the WGP."""
+    ttgl.static_assert(not DIRECT or NUM_BUFFERS == 2, "one chunk ahead")
     KS: ttgl.constexpr = HS // SPB
     NUM_K: ttgl.constexpr = KS // BLOCK_K
     BLK: ttgl.constexpr = _tile_layout(BLOCK_K, 8, NUM_WARPS)
@@ -174,9 +188,8 @@ def _down_columns(
     W1_SMEM: ttgl.constexpr = _smem(N1, BLOCK_K)
     P1_SMEM: ttgl.constexpr = _smem_f32(BLOCK_M, N1)
     LAST: ttgl.constexpr = NUM_BUFFERS - 1
-    COPIES: ttgl.constexpr = (
-        3 + (1 if PENDING else 0) + (1 if N2 > 0 else 0) + (1 if NI > 0 else 0)
-    )
+    STREAMS: ttgl.constexpr = 0 if DIRECT else (2 if PENDING else 1)
+    COPIES: ttgl.constexpr = 2 + STREAMS + (1 if N2 > 0 else 0) + (1 if NI > 0 else 0)
     dt: ttgl.constexpr = h_ptr.dtype.element_ty
     m0 = ttgl.program_id(0) * BLOCK_M
     s = ttgl.program_id(1)
@@ -187,7 +200,8 @@ def _down_columns(
     offs_m = ttgl.arange(0, BLOCK_M, layout=ROWS)
     mask_m = m0 + offs_m < num_rows
 
-    x_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, BLOCK_M, BLOCK_K], X_SMEM)
+    NUM_X: ttgl.constexpr = 1 if DIRECT else NUM_BUFFERS
+    x_buf = ttgl.allocate_shared_memory(dt, [NUM_X, BLOCK_M, BLOCK_K], X_SMEM)
     w1_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, N1, BLOCK_K], W1_SMEM)
     x_desc = cdna5.tdm.make_tensor_descriptor(
         base=h_ptr + m64 * stride_h + k0,
@@ -237,7 +251,7 @@ def _down_columns(
         block_shape=(1, BLOCK_K),
         layout=NORM_SMEM,
     )
-    if PENDING:
+    if STREAMS == 2:
         y_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, BLOCK_M, BLOCK_K], X_SMEM)
         y_desc = cdna5.tdm.make_tensor_descriptor(
             base=y_ptr + m64 * stride_y + (k0 - c * HS),
@@ -246,10 +260,12 @@ def _down_columns(
             block_shape=(BLOCK_M, BLOCK_K),
             layout=X_SMEM,
         )
+    else:
+        y_buf = x_buf
+    if PENDING:
         g = ttgl.load(g_ptr + (m0 + offs_m) * HC + c, mask=mask_m, other=0.0)
         gate = 2.0 * _sigmoid(g * inv_hc)
     else:
-        y_buf = x_buf
         gate = ttgl.zeros([BLOCK_M], ttgl.float32, ROWS)
 
     acc1 = ttgl.zeros([BLOCK_M, N1], ttgl.float32, ACC)
@@ -257,9 +273,18 @@ def _down_columns(
     acc_i = ttgl.zeros([BLOCK_M, NI_PAD], ttgl.float32, ACC_I)
     ss = ttgl.zeros([BLOCK_M], ttgl.float32, ROWS)
     x_out = x_ptr + m64 * stride_x + k0
+    if DIRECT:
+        offs_k = ttgl.arange(0, BLOCK_K, layout=ttgl.SliceLayout(0, BLK))
+        mask = mask_m[:, None] & (offs_k < KS)[None, :]
+        off_h = (offs_m * stride_h)[:, None] + offs_k[None, :]
+        off_y = (offs_m * stride_y)[:, None] + offs_k[None, :]
+        h = h_ptr + m64 * stride_h + k0
+        y_in = y_ptr + m64 * stride_y + (k0 - c * HS)
+        x, y = _load_streams(h, y_in, off_h, off_y, mask, PENDING)
     for i in ttgl.static_range(LAST):
-        cdna5.tdm.async_load(x_desc, [0, i * BLOCK_K], x_buf.index(i))
-        if PENDING:
+        if STREAMS > 0:
+            cdna5.tdm.async_load(x_desc, [0, i * BLOCK_K], x_buf.index(i))
+        if STREAMS == 2:
             cdna5.tdm.async_load(y_desc, [0, i * BLOCK_K], y_buf.index(i))
         cdna5.tdm.async_load(w1_desc, [0, i * BLOCK_K], w1_buf.index(i))
         if N2 > 0:
@@ -270,8 +295,9 @@ def _down_columns(
     for i in range(NUM_K - LAST):
         nxt = i + LAST
         b = nxt % NUM_BUFFERS
-        cdna5.tdm.async_load(x_desc, [0, nxt * BLOCK_K], x_buf.index(b))
-        if PENDING:
+        if STREAMS > 0:
+            cdna5.tdm.async_load(x_desc, [0, nxt * BLOCK_K], x_buf.index(b))
+        if STREAMS == 2:
             cdna5.tdm.async_load(y_desc, [0, nxt * BLOCK_K], y_buf.index(b))
         cdna5.tdm.async_load(w1_desc, [0, nxt * BLOCK_K], w1_buf.index(b))
         if N2 > 0:
@@ -279,11 +305,18 @@ def _down_columns(
         if NI > 0:
             cdna5.tdm.async_load(w_i_desc, [0, nxt * BLOCK_K], w_i_buf.index(b))
         cdna5.tdm.async_load(norm_w_desc, [0, nxt * BLOCK_K], norm_w_buf.index(b))
+        if DIRECT:
+            h_i, y_i = h + (i + 1) * BLOCK_K, y_in + (i + 1) * BLOCK_K
+            x_next, y_next = _load_streams(h_i, y_i, off_h, off_y, mask, PENDING)
         cdna5.tdm.async_wait(LAST * COPIES)
         b = i % NUM_BUFFERS
+        if not DIRECT:
+            x = x_buf.index(b).load(layout=BLK)
+            y = y_buf.index(b).load(layout=BLK)
         acc1, acc2, acc_i, ss = _down_chunk(
-            x_buf.index(b),
-            y_buf.index(b),
+            x,
+            y,
+            x_buf.index(b % NUM_X),
             w1_buf.index(b),
             w2_buf.index(b),
             w_i_buf.index(b),
@@ -307,12 +340,18 @@ def _down_columns(
             ACC,
             ACC_I,
         )
+        if DIRECT:
+            x, y = x_next, y_next
     for j in ttgl.static_range(LAST):
         cdna5.tdm.async_wait((LAST - 1 - j) * COPIES)
         b = (NUM_K - LAST + j) % NUM_BUFFERS
+        if not DIRECT:
+            x = x_buf.index(b).load(layout=BLK)
+            y = y_buf.index(b).load(layout=BLK)
         acc1, acc2, acc_i, ss = _down_chunk(
-            x_buf.index(b),
-            y_buf.index(b),
+            x,
+            y,
+            x_buf.index(b % NUM_X),
             w1_buf.index(b),
             w2_buf.index(b),
             w_i_buf.index(b),
@@ -405,6 +444,7 @@ def _hc_prefill_down_kernel(
     NP: ttgl.constexpr,
     SPB: ttgl.constexpr,
     PENDING: ttgl.constexpr,
+    DIRECT: ttgl.constexpr,
     BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
@@ -439,6 +479,7 @@ def _hc_prefill_down_kernel(
                 NP,
                 SPB,
                 PENDING,
+                DIRECT,
                 BLOCK_M,
                 BLOCK_K,
                 NUM_BUFFERS,
@@ -816,6 +857,7 @@ def launch_down(
         NP=part.shape[2],
         SPB=spb,
         PENDING=pending,
+        DIRECT=len(parts) > 1,
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         NUM_BUFFERS=num_buffers,
