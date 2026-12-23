@@ -3,7 +3,9 @@
 
 """Muse Spark extend (prefill) attention on gfx1250, FlyDSL: aiter's a8w8 ``m32x8`` FMHA design
 (aiter/ops/flydsl/kernels/fmha_gfx1250/fmha_fwd_prefill_a8w8_m32x8.py) with P biased into the upper e4m3 range,
-plus the fused FP8 K/V store + Q quantization for prefix-free extends (``muse_extend_attention_fly_gfx1250``).
+plus the fused FP8 K/V store + Q quantization for prefix-free extends (``muse_extend_attention_fly_gfx1250``) and a
+paged layout that reads SGLang's 2-D block table, for extends with a cached prefix
+(``muse_extend_attention_fly_paged_gfx1250``). Needs an aiter with the paged FMHA managers (ROCm/aiter#7553).
 
 MHA Forward Prefill kernel — ``m32x8`` design, gfx1250.
 
@@ -17,6 +19,7 @@ rows. (The leading ``32`` is per-wave Q rows; ``16`` is the WMMA M dimension.)
 
 Layout support — two device kernels over one shared compute core (option B):
   - ``muse_extend_fly_m32x8_thd``  — varlen THD, driven by ``cu_seqlens``.
+  - ``muse_extend_fly_m32x8_paged`` — varlen Q over a paged K/V pool, rows of a 2-D block table.
   - ``muse_extend_fly_m32x8_bshd`` — batched BSHD, uniform ``seq_len`` scalar
     (no ``cu_seqlens`` tensors → nothing transient to bake into a CUDA graph).
 Both resolve their per-workgroup base offsets + sequence bounds, then call the
@@ -54,29 +57,36 @@ from aiter.ops.flydsl.kernels import buffer_ops
 # depctr covers itself for the plain intrinsics the kernel emits.
 from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_buffer_managers import (
     ENABLE_SCHED_MODE2,
-    KManager16bV1,
-    KManager16bV2,
+    KManagerPaged,
+    KManagerV1,
+    KManagerV2,
     ProducerCtx,
-    QManager16bV1,
-    QManager16bV2,
-    VManager16bV1,
-    VManager16bV2,
+    QManagerV1,
+    QManagerV2,
+    VManagerPaged,
+    VManagerV1,
+    VManagerV2,
     _ir,
 )
 from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
+    BLOCK_SIZE,
     DTYPE_MAP,
     LDS_CHUNK_BYTES,
     LDS_QO_BYTES,
     NUM_Q_TILES_CHOICES,
     NUM_WAVES,
+    WAVE_SIZE,
     WMMA_M,
+    PagedSpec,
     _alloc_lds,
     _bare_barrier,
     _block_m,
     _concat,
+    _ContiguousKVPolicy,
     _copy_fence,
     _copy_wait,
     _epi_state,
+    _is_paged_layout_supported,
     _keepalive,
     _kv_drain_depths,
     _lane_id,
@@ -87,18 +97,27 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
     _o_pack,
     _o_unpack,
     _packed_tile_indices,
+    _PagedKVPolicy,
     _pick_num_q_tiles,
     _ring_drive,
     _ring_num_prefetch,
     _tree_reduce_multi,
     _warp_id,
     _wg_kv_span,
+    _zero_slot,
+    exp2_fastmath,
+    fadd_fastmath,
+    fadd_no_reassoc,
+    fmax_fastmath,
+    fmul_fastmath,
+    fsub_fastmath,
+    s_buffer_load,
     schedule_bank,
     supports_gqa_ratio,
 )
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-from flydsl.expr import arith, const_expr, gpu, rocdl
+from flydsl.expr import const_expr, gpu, rocdl
 
 # Q/K/V staging managers (own their LDS swizzles + async copy schedules). They are
 # self-contained: this kernel maintains its own arch constants below and passes the
@@ -111,8 +130,6 @@ from flydsl.expr.utils.arith import _to_raw as _raw
 # Threadgroup / arch constants
 # ============================================================================
 
-WAVE_SIZE = 32  # gfx1250 kernels run wave32
-BLOCK_SIZE = WAVE_SIZE * NUM_WAVES  # 256 threads
 
 # "m32x8": each wave owns WMMA_ROW_PER_WAVE adjacent 16-row (WMMA M) Q sub-tiles →
 # BLOCK_M = 16 * 2 * 8 = 256 Q rows per threadgroup. Each wave's 2 tiles are
@@ -208,7 +225,7 @@ N_BLOCK_WIDE_MAX_QK_HDIM = 128
 N_KV_PP = 3
 
 # Softmax runs in log2 units: LOG2E is folded into Q by the Q loader's bf16 multiply, so
-# the inner loop is a plain exp2(S' - m) and m/LSE live in the log2 domain.
+# the inner loop is a plain exp2_fastmath(S' - m) and m/LSE live in the log2 domain.
 
 # Deferred oaccu rescale (FAv4, hk_mla spec §9.1.1): corr == 1 when the running max does
 # not move, so keep m STALE while the row max stays within RESCALE_THRESHOLD natural
@@ -227,7 +244,7 @@ RESCALE_THRESHOLD = 0.0
 
 # Running-max seed: finite big-negative, not -inf, so a fully-masked row keeps m finite
 # and softmax's (m_prev - m_new) / fma(s, .., -m) never do -inf arithmetic (NaN).
-# exp2(big_neg - real) still underflows to 0. Masked scores themselves stay -inf.
+# exp2_fastmath(big_neg - real) still underflows to 0. Masked scores themselves stay -inf.
 BIG_NEG = -1.0e30
 
 # Compile-time Q/K/V loader select. False = V1 (cluster_load_async), True = V2 (TDM,
@@ -368,46 +385,8 @@ def _softmax(
     """
     num_kv_frags = n_block // WMMA_N
     f32 = T.f32
-    fast = arith.FastMathFlags.fast
     neg_inf = fx.Float32(float("-inf"))
     _defer = ENABLE_DEFER_RESCALE and RESCALE_THRESHOLD >= 0.0
-
-    def fmax(a, b):
-        return fx.maxnumf(a, b, fastmath=fast)
-
-    def fadd(a, b):
-        return a.addf(b, fastmath=fast)
-
-    # fast-math WITHOUT reassoc: LLVM's Reassociate pass otherwise re-linearizes the
-    # sum tree back into a serial chain (max survives — Reassociate ignores maxnum).
-    _fast_math = arith.FastMathFlags
-    _no_reassoc = (
-        _fast_math.nnan
-        | _fast_math.ninf
-        | _fast_math.nsz
-        | _fast_math.arcp
-        | _fast_math.contract
-        | _fast_math.afn
-    )
-
-    def fadd_t(a, b):
-        return a.addf(b, fastmath=_no_reassoc)
-
-    def fsub(a, b):
-        with arith.fastmath(fast):
-            return a - b
-
-    def fmul(a, b):
-        with arith.fastmath(fast):
-            return a * b
-
-    def fma_inf(a, b, c):
-        # a*b + c with NO ninf fast-math: masked s is -inf and must stay -inf, and
-        # -inf * (positive finite) + finite is still -inf.
-        return fx.fma(a, b, c)
-
-    def exp2(x):
-        return fx.exp2(x, fastmath="afn")
 
     # permlanex16 selectors: identity cross-16 gather (nibbles 0..15) => lane l<->l^16.
     sel_lo, sel_hi = _raw(fx.Int32(0x76543210)), _raw(fx.Int32(0xFEDCBA98))
@@ -473,27 +452,29 @@ def _softmax(
         s_masked_list.append(s_masked)
 
     # ---- Row max: balanced max-trees, interleaved across rows. ----
-    max3 = lambda a, b, c: fmax(fmax(a, b), c)
-    local_max_list = _tree_reduce_multi(s_masked_list, max3, fmax)
+    max3 = lambda a, b, c: fmax_fastmath(fmax_fastmath(a, b), c)
+    local_max_list = _tree_reduce_multi(s_masked_list, max3, fmax_fastmath)
 
     # ---- Per row: peer reduce + deferred-rescale decision + corr. ----
     m_new_list, corr_list = [], []
     rescale_masks = None if not _defer else []
     for r in range(num_q_tiles):
         m_prev, q_min = m_prev_list[r], q_min_list[r]
-        row_max = fmax(local_max_list[r], peer(local_max_list[r]))
+        row_max = fmax_fastmath(local_max_list[r], peer(local_max_list[r]))
         # S is left RAW through mask and max tree so the scale has a single consumer
         # (the exp argument) and folds into its subtract. Valid because the scale is
         # positive: max(c*S) == c*max(S). One multiply per row, not per element.
-        row_max = fmul(row_max, s_scale)
-        m_full = fmax(m_prev, row_max)
+        row_max = fmul_fastmath(row_max, s_scale)
+        m_full = fmax_fastmath(m_prev, row_max)
 
         # Deferred oaccu rescale: keep m STALE while the running max barely moves, so the
         # caller SKIPS the wide `o_acc *= corr`. The ballot promotes the test to
         # wave-uniform for that branch. `>` lowers to ordered OGT, so a fully-masked
         # lane's -inf - -inf = NaN compares false and never forces a rescale.
         if _defer:
-            need = fsub(row_max, m_prev) > fx.Float32(RESCALE_THRESHOLD * LOG2E)
+            need = fsub_fastmath(row_max, m_prev) > fx.Float32(
+                RESCALE_THRESHOLD * LOG2E
+            )
             # Select on the per-lane `need`, not the ballot: every lane owns its own q row
             # (the l<->l^16 pair agrees after the peer reduce), so staleness is per-lane
             # and the ballot is only the caller's branch condition. That leaves the branch
@@ -506,17 +487,20 @@ def _softmax(
 
         # log2-domain, so exp2 takes the difference directly. m is seeded to BIG_NEG
         # (finite), so a fully masked row keeps m_new = BIG_NEG -> corr = 1 and
-        # p = exp2(-inf) = 0, with no (-inf)-(-inf) anywhere and no clamp needed.
-        corr = exp2(fsub(m_prev, m_new))
+        # p = exp2_fastmath(-inf) = 0, with no (-inf)-(-inf) anywhere and no clamp needed.
+        corr = exp2_fastmath(fsub_fastmath(m_prev, m_new))
         m_new_list.append(m_new)
         corr_list.append(corr)
 
-    # ---- Pass 2: p = exp2(S - m_new), every row's subs before any exp. The subs pair
+    # ---- Pass 2: p = exp2_fastmath(S - m_new), every row's subs before any exp. The subs pair
     # into v_dual_sub_f32 against their row's shared m_new, and the exp run stays pure
     # TRANS -- the coexecution hazard is TRANS followed by non-TRANS VALU, so an
     # uninterrupted run needs none of the v_nop padding an interleaved one does. ----
-    # exp2(c*S - m) as one fma: the scale's only consumer, so it contracts.
-    neg_m = [fsub(fx.Float32(P_BIAS_LOG2), m_new_list[r]) for r in range(num_q_tiles)]
+    # exp2_fastmath(c*S - m) as one fma: the scale's only consumer, so it contracts.
+    neg_m = [
+        fsub_fastmath(fx.Float32(P_BIAS_LOG2), m_new_list[r])
+        for r in range(num_q_tiles)
+    ]
     # Score pairs through v_pk_fma_f32: one VALU op per two exp arguments.
     diff_list = []
     for r in range(num_q_tiles):
@@ -532,7 +516,7 @@ def _softmax(
             )
             d += [fx.Float32(r2[0]), fx.Float32(r2[1])]
         diff_list.append(d)
-    p_flat_list = [[exp2(d) for d in diff] for diff in diff_list]
+    p_flat_list = [[exp2_fastmath(d) for d in diff] for diff in diff_list]
     p_list = [
         [
             fx.Vector.from_elements(
@@ -555,14 +539,16 @@ def _softmax(
     ]
     vadd = lambda a, b: a + b
     sums2 = _tree_reduce_multi(pairs_list, lambda a, b, c: vadd(vadd(a, b), c), vadd)
-    local_sum_list = [fadd_t(fx.Float32(v[0]), fx.Float32(v[1])) for v in sums2]
+    local_sum_list = [
+        fadd_no_reassoc(fx.Float32(v[0]), fx.Float32(v[1])) for v in sums2
+    ]
 
     d_new_list = []
     for r in range(num_q_tiles):
         d_new_list.append(
-            fadd(
-                fmul(corr_list[r], d_prev_list[r]),
-                fadd(local_sum_list[r], peer(local_sum_list[r])),
+            fadd_fastmath(
+                fmul_fastmath(corr_list[r], d_prev_list[r]),
+                fadd_fastmath(local_sum_list[r], peer(local_sum_list[r])),
             )
         )
     return p_list, m_new_list, d_new_list, corr_list, rescale_masks
@@ -599,7 +585,7 @@ def _pv_qk_gemm(
     ds_load_tr16_b128, two V-tiles (kv, kv+16) shuffled) and **B = P^T** (src_b, two
     softmax tiles p[2*k_tile_idx], p[2*k_tile_idx+1]). Contracts kv in ``num_contract_tiles = n_block//WMMA_K`` tiles and
     produces ``d_tiles = v_hdim//WMMA_M`` d-tiles on the M axis. Lane ``l`` element ``si``
-    of tile ``d_tile_idx`` holds O[q = l%16, d = d_tile_idx*WMMA_M + (l//16)*8 + si] -- the OManager16b
+    of tile ``d_tile_idx`` holds O[q = l%16, d = d_tile_idx*WMMA_M + (l//16)*8 + si] -- the OManager
     fragment layout.
 
     GEMM1, S^T = K @ Q^T: **K = A-operand**, **Q = B-operand**. Contracts d in
@@ -746,57 +732,83 @@ _PROLOGUE_KEYS = (
     "window_right",
     "q_dtype",
     "kv_dtype",
+    "paged",
 )
 
 
 def _build_managers(
-    *, qk_hdim, v_hdim, n_block, gqa_ratio, num_q_tiles_per_wave, q_dtype, kv_dtype
+    *,
+    qk_hdim,
+    v_hdim,
+    n_block,
+    gqa_ratio,
+    num_q_tiles_per_wave,
+    q_dtype,
+    kv_dtype,
+    paged=None,
 ):
     """The Q/K/V staging managers both cores use; USE_TDM_LOADER picks the transport.
 
     Pure object construction -- no IR is emitted until a manager method is called, so
     sharing this between the cores cannot move the generated code.
     """
-    if USE_TDM_LOADER:
+    if paged is not None:
+        # Q is dense whatever the KV pool looks like; only K/V gather.
         return (
-            QManager16bV2(
+            QManagerV2(
                 qk_hdim=qk_hdim,
                 gqa_ratio=gqa_ratio,
                 num_waves=NUM_WAVES,
                 q_tiles_per_wave=num_q_tiles_per_wave,
                 elem_dtype=q_dtype,
             ),
-            KManager16bV2(
+            KManagerPaged(
                 qk_hdim=qk_hdim,
                 n_block=n_block,
-                num_waves=NUM_WAVES,
                 elem_dtype=kv_dtype,
             ),
-            VManager16bV2(
+            VManagerPaged(
                 v_hdim=v_hdim,
                 n_block=n_block,
+                elem_dtype=kv_dtype,
+            ),
+        )
+    if USE_TDM_LOADER:
+        return (
+            QManagerV2(
+                qk_hdim=qk_hdim,
+                gqa_ratio=gqa_ratio,
                 num_waves=NUM_WAVES,
+                q_tiles_per_wave=num_q_tiles_per_wave,
+                elem_dtype=q_dtype,
+            ),
+            KManagerV2(
+                qk_hdim=qk_hdim,
+                n_block=n_block,
+                elem_dtype=kv_dtype,
+            ),
+            VManagerV2(
+                v_hdim=v_hdim,
+                n_block=n_block,
                 elem_dtype=kv_dtype,
             ),
         )
     return (
-        QManager16bV1(
+        QManagerV1(
             qk_hdim=qk_hdim,
             gqa_ratio=gqa_ratio,
             num_waves=NUM_WAVES,
             q_tiles_per_wave=num_q_tiles_per_wave,
             elem_dtype=q_dtype,
         ),
-        KManager16bV1(
+        KManagerV1(
             qk_hdim=qk_hdim,
             n_block=n_block,
-            num_waves=NUM_WAVES,
             elem_dtype=kv_dtype,
         ),
-        VManager16bV1(
+        VManagerV1(
             v_hdim=v_hdim,
             n_block=n_block,
-            num_waves=NUM_WAVES,
             elem_dtype=kv_dtype,
         ),
     )
@@ -829,6 +841,7 @@ def _attention_prologue(
     window_right,
     q_dtype,
     kv_dtype,
+    paged,  # PagedSpec, or None for a dense KV band
     warp_idx,  # runtime fx.Int32 wave index
     lds_base,  # LDS base (fx.Int32), allocated once by the caller (_alloc_lds)
 ):
@@ -855,6 +868,7 @@ def _attention_prologue(
     # along n_block into chunks 6 apart (different 64 KB segments). Q time-shares slot 1's
     # chunks, O the two slots the loop has finished with -- see the 12-chunk map up top.
     q_mgr, k_mgr, v_mgr = _build_managers(
+        paged=paged,
         qk_hdim=qk_hdim,
         v_hdim=v_hdim,
         n_block=n_block,
@@ -1006,41 +1020,64 @@ def _attention_prologue(
         num_producer_warps=KV_PRODUCER_WARPS,
         lane_idx=lane_idx,
     )
+    if paged is None:
+        _kv_policy = _ContiguousKVPolicy(
+            tile_row0=_tile_row0, kv_valid=_kv_valid, row_base=kv_start
+        )
+    else:
+        _kv_policy = _PagedKVPolicy(
+            tile_row0=_tile_row0,
+            kv_valid=_kv_valid,
+            ptr_page_indices=paged.ptr_page_indices,
+            num_page_entries=paged.num_page_entries,
+            page_base=paged.page_base,
+            page_size=paged.page_size,
+            num_pool_rows=paged.num_pool_rows,
+            producer_warp=_producer_warp,
+            num_producer_warps=KV_PRODUCER_WARPS,
+            n_block=n_block,
+        )
 
-    def _k_desc(slot, row0, valid):
+    def _k_desc(slot, row0, valid, page_indices=None):
         """K descriptor for one tile, addressed off the slot's low-half base. Pure until
-        ``.async_load()``; which transport it carries (async vs TDM) is the manager's
-        business, not this call site's."""
+        ``.async_load()``; which transport it carries (async, TDM or paged gather) is the
+        manager's business, not this call site's."""
         return k_mgr.load_descriptor(
             ptr_lds=_k_bufs_at(slot),
             ptr_src=ptr_K,
             stride_seq=stride_k_seq,
             stride_head=stride_k_head,
             head=kv_head,
-            row0=kv_start + row0,
+            row0=_kv_policy.row_base + row0,
             valid=valid,
             ctx=_kv_ctx,
+            **_kv_policy.desc_kwargs(page_indices),
         )
 
-    def _v_desc(slot, row0, valid):
+    def _v_desc(slot, row0, valid, page_indices=None):
         return v_mgr.load_descriptor(
             ptr_lds=_v_bufs_at(slot),
             ptr_src=ptr_V,
             stride_seq=stride_v_seq,
             stride_head=stride_v_head,
             head=kv_head,
-            row0=kv_start + row0,
+            row0=_kv_policy.row_base + row0,
             valid=valid,
             ctx=_kv_ctx,
+            **_kv_policy.desc_kwargs(page_indices),
         )
 
     # LO copies the K band, HI the V band, both of tile start into slot 1; HI owes one more,
     # V(start) into slot 0 for body start's dead PV. Built here because the address math is
     # pure; only the ``.async_load()``s go under the warp-type branch.
     _start_valid = _kv_valid(start_tile_idx)
-    k_start_desc = _k_desc(_k_lds_buf(_PHYSICAL_SLOT[1]), start_row0, _start_valid)
-    v_start_desc = _v_desc(_k_lds_buf(_PHYSICAL_SLOT[1]), start_row0, _start_valid)
-    v_dummy_desc = _v_desc(_k_lds_buf(_PHYSICAL_SLOT[0]), start_row0, _start_valid)
+    _start_pages = _kv_policy.indices_for(start_tile_idx)
+    k_start_desc = _k_desc(
+        _k_lds_buf(_PHYSICAL_SLOT[1]), start_row0, _start_valid, _start_pages
+    )
+    v_start_desc = _v_desc(
+        _k_lds_buf(_PHYSICAL_SLOT[1]), start_row0, _start_valid, _start_pages
+    )
 
     # Per-half counter usage, off the descriptors' declared counts. A counter this half
     # never touches gets -1 ("do not wait on it"), NOT 0.
@@ -1060,12 +1097,23 @@ def _attention_prologue(
     if USE_TDM_LOADER:
         _early = {
             WarpType.LO: [k_start_desc],
-            WarpType.HI: [v_start_desc, v_dummy_desc],
+            WarpType.HI: [v_start_desc],
         }
         _late = {WarpType.LO: [], WarpType.HI: []}
     else:
         _early = {WarpType.LO: [], WarpType.HI: []}
-        _late = {WarpType.LO: [k_start_desc], WarpType.HI: [v_start_desc, v_dummy_desc]}
+        _late = {WarpType.LO: [k_start_desc], WarpType.HI: [v_start_desc]}
+
+    # Body start reads V(start-1) from logical slot 0 against a zero P. Zero the slot
+    # rather than refetching V(start) into it: stale LDS can decode to NaN, and 0*NaN is
+    # NaN. Sits in Q's global-load shadow, between its part1 and part2.
+    _zero_slot(
+        _v_lds_buf(_PHYSICAL_SLOT[0]),
+        v_blk_bytes,
+        KV_LDS_SPLITS,
+        _SPLIT_STRIDE,
+        warp_idx * fx.Int32(WAVE_SIZE) + lane_idx,
+    )
 
     _is_lo = warp_idx < fx.Int32(NUM_WAVES // 2)
     if USE_TDM_LOADER:
@@ -1120,8 +1168,7 @@ def _attention_prologue(
         "num_tiles": num_tiles,
         "last_tile_idx": last_tile_idx,
         "start_tile_idx": start_tile_idx,
-        "tile_row0": _tile_row0,
-        "kv_valid": _kv_valid,
+        "kv_policy": _kv_policy,
         "kv_counts": kv_counts,
         "kv_drain": _kv_drain,
         "q_frags": q_frags,
@@ -1177,6 +1224,7 @@ def _attention_core_multi_kv_tiles(
     warp_type,  # compile-time WarpType (LO/HI x SIMD parity)
     lds_base,  # LDS base (fx.Int32), allocated once by the caller (_alloc_lds)
     prologue,  # dict from _attention_prologue: managers, LDS map, KV span, Q fragments
+    paged=None,  # consumed by the prologue; here only so one kwarg dict serves both
     q_dtype,  # compile-time Q fragment type; K/V are kv_dtype, P is P_DTYPE, O is O_DTYPE
     kv_dtype,  # compile-time K/V fragment type (may differ from q_dtype; both 8-bit)
     v_descale=None,  # the epilogue's; here so one kwarg dict serves both
@@ -1210,17 +1258,19 @@ def _attention_core_multi_kv_tiles(
     num_tiles = prologue["num_tiles"]
     last_tile_idx = prologue["last_tile_idx"]
     start_tile_idx = prologue["start_tile_idx"]
-    _tile_row0 = prologue["tile_row0"]
-    _kv_valid = prologue["kv_valid"]
+    kv_policy = prologue["kv_policy"]
+    _tile_row0 = kv_policy.tile_row0
+    _kv_valid = kv_policy.kv_valid
     _kv_drain = prologue["kv_drain"]
     q_frags = prologue["q_frags"]
     # 8-bit Q cannot carry the scale (no f8 multiply); softmax applies it to S.
     _s_scale = softmax_scale * fx.Float32(LOG2E)
 
-    def _get_kv_desc(slot, row0, valid):
+    def _get_kv_desc(slot, row0, valid, page_indices=None):
         """This half's BufferOpDescriptor for one tile: LO issues every K copy, HI every
-        V copy. Pure until ``.async_load()``; which transport it carries (async vs TDM) is
-        the manager's business, not this call site's."""
+        V copy. Pure until ``.async_load()``; which transport it carries (async, TDM or
+        paged gather) is the manager's business, not this call site's."""
+        _extra = kv_policy.desc_kwargs(page_indices)
         if warp_type.is_lo:
             return k_mgr.load_descriptor(
                 ptr_lds=_k_bufs_at(slot),
@@ -1228,9 +1278,10 @@ def _attention_core_multi_kv_tiles(
                 stride_seq=stride_k_seq,
                 stride_head=stride_k_head,
                 head=kv_head,
-                row0=kv_start + row0,
+                row0=kv_policy.row_base + row0,
                 valid=valid,
                 ctx=_kv_ctx,
+                **_extra,
             )
         return v_mgr.load_descriptor(
             ptr_lds=_v_bufs_at(slot),
@@ -1238,14 +1289,15 @@ def _attention_core_multi_kv_tiles(
             stride_seq=stride_v_seq,
             stride_head=stride_v_head,
             head=kv_head,
-            row0=kv_start + row0,
+            row0=kv_policy.row_base + row0,
             valid=valid,
             ctx=_kv_ctx,
+            **_extra,
         )
 
     # ---- Loop init: the online-softmax seed and the O accumulators, all iter_args.
     #
-    # Seeding m=-inf, d=0, O=0 makes the first tile's corr = exp2(m_prev-m_new) = 0 zero
+    # Seeding m=-inf, d=0, O=0 makes the first tile's corr = exp2_fastmath(m_prev-m_new) = 0 zero
     # the (already-zero) O before its PV adds in — the standard flash seed.
     #
     # Attention sink (compile-time) is one extra ``exp(sink)`` term in the softmax denom.
@@ -1342,6 +1394,11 @@ def _attention_core_multi_kv_tiles(
             rocdl.sched_barrier(0)
     _init = _init + _seed_head
 
+    _kv_state_idx = len(_init)
+    _init = _init + [
+        _raw(v) for v in kv_policy.init_state(start_tile_idx + fx.Int32(1))
+    ]
+
     # ========================================================================
     # Main KV loop -- SOFTWARE-PIPELINED by one tile. The loop variable ``u`` is the
     # SOFTMAX tile, and body tile_idx runs
@@ -1433,24 +1490,19 @@ def _attention_core_multi_kv_tiles(
         # to branch on.
         write_slot = slot_of[N_KV_PP - 1]
         prefetch_tile_idx = tile_idx + fx.Int32(1)
+        kv_state_prev = list(
+            state[_kv_state_idx : _kv_state_idx + kv_policy.num_state_slots]
+        )
         prefetch_row0 = _tile_row0(prefetch_tile_idx)
         prefetch_valid = _kv_valid(prefetch_tile_idx)
-
-        def _drain_barrier():
-            # Both halves have exactly one copy outstanding and the next body reads it, so
-            # both drain to 0: there is nothing older to leave in flight.
-            #
-            # dscnt is drained only to _num_head_carry: the leading half issues its ring head at the
-            # tail of the previous body, so a full drain here would retire it right before
-            # the gemm that wants it in flight. The gemm's own last ring fragment already
-            # took dscnt to 0, so every read older than the head is retired regardless --
-            # the WAR wall for the slot about to be written still holds.
-            _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
 
         # This half's descriptor for tile ``pf``'s K (LO) or V (HI) into the oldest slot.
         # Built up front: pure, so its address VALU overlaps the drain; only the copy
         # itself must stay after the barrier.
-        prefetch_desc = _get_kv_desc(write_slot, prefetch_row0, prefetch_valid)
+        prefetch_page_indices = kv_policy.indices(kv_state_prev)
+        prefetch_desc = _get_kv_desc(
+            write_slot, prefetch_row0, prefetch_valid, prefetch_page_indices
+        )
 
         def _k_emit(j):
             return k_mgr.load_one_to_reg(k_curr, j)
@@ -1588,6 +1640,7 @@ def _attention_core_multi_kv_tiles(
         # S^T = K(tile_idx) @ Q^T. sched_barrier fences the ring head out of the WMMA stream
         # (no wmma<-ds_load bubble); the ring itself issues the per-fragment s_wait_dscnt.
         if _is_lagging_softmax:
+            kv_state_next = kv_policy.advance(prefetch_tile_idx)
             prefetch_desc.async_load()
             p_f32, m_new_list, d_new_list, o_resc = _softmax_phase(carry_prev, o_acc)
             # Head out BEFORE P is narrowed: it is ds_loads with no dependence on P, so
@@ -1616,10 +1669,11 @@ def _attention_core_multi_kv_tiles(
                 head=pvqk_head,
             )
             carry_next = s_acc
-            _drain_barrier()
+            _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             head_next = []
         else:
-            _drain_barrier()
+            kv_state_next = kv_policy.advance(prefetch_tile_idx)
+            _copy_fence(*_kv_drain, num_dscnt=_num_head_carry)
             pvqk_head = _pvqk_head()
             prefetch_desc.async_load()
             rocdl.sched_barrier(0)
@@ -1667,6 +1721,7 @@ def _attention_core_multi_kv_tiles(
             out += v_slots[i]
         out += [_raw(slot_of[i]) for i in rotation]
         out += [_raw(h) for h in head_next]
+        out += [_raw(v) for v in kv_state_next]
         return out
 
     # ---- Stream softmax tiles [start_tile_idx, num_tiles] through 3 sub-loops split by the
@@ -1828,6 +1883,7 @@ def _attention_core_one_kv_tile(
     lds_base,
     q_dtype,
     kv_dtype,
+    paged=None,  # never paged (paged uses the multi-tile core); here for one kwarg dict
     v_descale=None,  # the epilogue's; here so one kwarg dict serves both
 ):
     """Whole-attention compute for a workgroup whose band fits in ONE KV tile.
@@ -2105,7 +2161,7 @@ def _store_o_lse(
         # Normalize this q-tile's O by its running denom d, then reshape+store to VRAM.
         # o_final[d_tile_idx] lane l elem si = sum_kv P[q,kv] V[kv, d_tile_idx*16+(l//16)*8+si]
         # (unnormalized); divide by the per-query denom d (peer-consistent across the
-        # lane pair) to finish softmax. OManager16b masks rows with seq >= q_len.
+        # lane pair) to finish softmax. OManager masks rows with seq >= q_len.
         d_final = d_list[q_tile_idx]
         o_final = o_list[q_tile_idx]
         # Fully-masked row (d_final==0): 1/0=inf, o_final=0, 0*inf=NaN -> guard to O=0.
@@ -2370,14 +2426,10 @@ def kv_split_bytes(qk_hdim, v_hdim, n_block, kv_dtype):
     """Bytes one half of a 2-way-split K and V tile occupies, straight from the active
     managers -- n_block//KV_LDS_SPLITS rows of hdim*sizeof(elem) plus their per-row pad
     (16 B for K, 32 B for V)."""
-    k_cls = KManager16bV2 if USE_TDM_LOADER else KManager16bV1
-    v_cls = VManager16bV2 if USE_TDM_LOADER else VManager16bV1
-    k_mgr = k_cls(
-        qk_hdim=qk_hdim, n_block=n_block, num_waves=NUM_WAVES, elem_dtype=kv_dtype
-    )
-    v_mgr = v_cls(
-        v_hdim=v_hdim, n_block=n_block, num_waves=NUM_WAVES, elem_dtype=kv_dtype
-    )
+    k_cls = KManagerV2 if USE_TDM_LOADER else KManagerV1
+    v_cls = VManagerV2 if USE_TDM_LOADER else VManagerV1
+    k_mgr = k_cls(qk_hdim=qk_hdim, n_block=n_block, elem_dtype=kv_dtype)
+    v_mgr = v_cls(v_hdim=v_hdim, n_block=n_block, elem_dtype=kv_dtype)
     return (
         k_mgr.get_lds_size_in_byte() // KV_LDS_SPLITS,
         v_mgr.get_lds_size_in_byte() // KV_LDS_SPLITS,
@@ -2421,13 +2473,18 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     has_descale: bool = False,
     gqa_ratio: int = 1,
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
+    page_size: int | None = None,
 ):
     """Build the m32x8 device kernel for a given layout ("thd" varlen or "bshd" batched)
     plus config; every parameter here is compile-time and baked into the trace.
     ``gqa_ratio`` (= ``nheads_q // nheads_kv``) is among them so the per-lane ``% / //``
     fold to shift/and when it is a power of two.
     """
-    assert layout in ("thd", "bshd"), f"layout must be thd|bshd, got {layout!r}"
+    assert layout in (
+        "thd",
+        "bshd",
+        "paged",
+    ), f"layout must be thd|bshd|paged, got {layout!r}"
     # qk_hdim (D_qk) is a WMMA_K multiple; v_hdim (D_v) a WMMA_M multiple. Independent.
     assert qk_hdim in SUPPORTED_QK_HDIM and v_hdim in SUPPORTED_V_HDIM, (
         f"supports qk_hdim in {SUPPORTED_QK_HDIM} x v_hdim in {SUPPORTED_V_HDIM}, got {qk_hdim}/{v_hdim}"
@@ -2452,12 +2509,209 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     N_BLOCK = int(n_block)
     MASK_LEFT = bool(mask_left)
     MASK_RIGHT = bool(mask_right)
+    PAGE_SIZE = None if page_size is None else int(page_size)
+    if PAGE_SIZE is not None:
+        assert PAGE_SIZE & (PAGE_SIZE - 1) == 0, (
+            f"page_size must be a power of two, got {PAGE_SIZE}"
+        )
+        assert not one_kv_tile, "paged uses the multi-tile core"
     HAS_DESCALE = bool(has_descale)
     ONE_KV_TILE = bool(one_kv_tile)
     RET_LSE = bool(return_lse)
     HAS_SINK = bool(has_sink)
     GQA_RATIO = int(gqa_ratio)
     NUM_Q_TILES = int(num_q_tiles_per_wave)
+
+    if layout == "paged":
+
+        @flyc.kernel(known_block_size=[BLOCK_SIZE, 1, 1])
+        def muse_extend_fly_m32x8_paged(
+            ptr_O: fx.Pointer,
+            ptr_Q: fx.Pointer,
+            ptr_K: fx.Pointer,
+            ptr_V: fx.Pointer,
+            ptr_LSE: fx.Pointer,
+            ptr_sink: fx.Pointer,
+            ptr_q_descale: fx.Pointer,
+            ptr_k_descale: fx.Pointer,
+            ptr_v_descale: fx.Pointer,
+            ptr_cu_seqlens_q: fx.Pointer,
+            ptr_seq_lens: fx.Pointer,
+            ptr_block_table: fx.Pointer,
+            softmax_scale: fx.Float32,
+            stride_q_seq: fx.Int32,
+            stride_k_seq: fx.Int32,
+            stride_v_seq: fx.Int32,
+            stride_o_seq: fx.Int32,
+            stride_q_head: fx.Int32,
+            stride_k_head: fx.Int32,
+            stride_v_head: fx.Int32,
+            stride_o_head: fx.Int32,
+            stride_lse_seq: fx.Int32,
+            stride_lse_head: fx.Int32,
+            window_left: fx.Int32,
+            window_right: fx.Int32,
+            stride_seq_lens: fx.Int32,
+            stride_block_table: fx.Int32,
+            num_page_entries: fx.Int32,
+            num_pool_rows: fx.Int32,
+        ):
+            """Paged entry: Q comes from cu_seqlens_q as in THD; request ``batch`` owns row ``batch`` of the block
+            table and its KV length is ``seq_lens[batch]`` (cached prefix + this step's tokens). Positions stay
+            sequence-relative (kv_start = 0); the table supplies the pool row."""
+            batch = fx.Int32(gpu.block_id("z"))
+            q_start, q_end = _load_seqlen_pair(ptr_cu_seqlens_q, batch)
+            q_len = q_end - q_start
+            page_lo = batch * stride_block_table
+            kv_start = fx.Int32(0)
+            kv_len = s_buffer_load(
+                ptr_seq_lens,
+                batch * stride_seq_lens,
+                1,
+                num_records_bytes=fx.Int32(gpu.grid_dim.z)
+                * stride_seq_lens
+                * fx.Int32(4),
+            )[0]
+
+            # LSE is [nheads_q, total_q]. Bound the buffer resource by the last element
+            # this batch can touch over BOTH axes; a seq-only bound is exact only when
+            # seq is the major axis.
+            num_heads_q = gpu.grid_dim.y * fx.Int32(GQA_RATIO)
+            lse_base_elems = q_start * stride_lse_seq
+            lse_num_records_bytes = (
+                fx.Int64(q_start + q_len - fx.Int32(1)) * fx.Int64(stride_lse_seq)
+                + fx.Int64(num_heads_q - fx.Int32(1)) * fx.Int64(stride_lse_head)
+                + 1
+            ) * 4
+
+            # The grid is sized for max_seqlen_q, so in a ragged batch a short sequence
+            # leaves whole WGs past its end with no row to compute AND none to zero.
+            # Per-tensor descales, as gfx950 does: q/k scale the fp32 logits (so they
+            # ride softmax_scale and reach the LSE through m), v scales O alone.
+            if const_expr(HAS_DESCALE):
+                _softmax_scale = softmax_scale * (
+                    _load_descale(ptr_q_descale) * _load_descale(ptr_k_descale)
+                )
+                _v_descale = _load_descale(ptr_v_descale)
+            else:
+                _softmax_scale = softmax_scale
+                _v_descale = None
+
+            first_row = _m_tile_idx() * fx.Int32(_block_m(NUM_Q_TILES))
+            tile_has_rows = first_row < q_len * fx.Int32(GQA_RATIO)
+            # An empty batch must not enter the core: kv_len==0 would write O/0 = NaN.
+            if (q_len > fx.Int32(0)) & (kv_len > fx.Int32(0)) & tile_has_rows:
+                _core_kwargs = {
+                    "qk_hdim": QK_HDIM,
+                    "v_hdim": V_HDIM,
+                    "n_block": N_BLOCK,
+                    "mask_left": MASK_LEFT,
+                    "mask_right": MASK_RIGHT,
+                    "return_lse": RET_LSE,
+                    "has_sink": HAS_SINK,
+                    "gqa_ratio": GQA_RATIO,
+                    "num_q_tiles_per_wave": NUM_Q_TILES,
+                    "ptr_O": ptr_O,
+                    "ptr_Q": ptr_Q,
+                    "ptr_K": ptr_K,
+                    "ptr_V": ptr_V,
+                    "ptr_LSE": ptr_LSE,
+                    "ptr_sink": ptr_sink,
+                    "softmax_scale": _softmax_scale,
+                    "v_descale": _v_descale,
+                    "stride_q_seq": stride_q_seq,
+                    "stride_k_seq": stride_k_seq,
+                    "stride_v_seq": stride_v_seq,
+                    "stride_o_seq": stride_o_seq,
+                    "stride_q_head": stride_q_head,
+                    "stride_k_head": stride_k_head,
+                    "stride_v_head": stride_v_head,
+                    "stride_o_head": stride_o_head,
+                    "stride_lse_seq": stride_lse_seq,
+                    "stride_lse_head": stride_lse_head,
+                    "lse_base_elems": lse_base_elems,
+                    "lse_num_records_bytes": lse_num_records_bytes,
+                    "q_start": q_start,
+                    "q_len": q_len,
+                    "kv_start": kv_start,
+                    "kv_len": kv_len,
+                    "window_left": window_left,
+                    "window_right": window_right,
+                    "q_dtype": Q_ELEM_DTYPE,
+                    "kv_dtype": KV_ELEM_DTYPE,
+                    "paged": PagedSpec(
+                        ptr_page_indices=ptr_block_table,
+                        num_page_entries=num_page_entries,
+                        page_base=page_lo,
+                        page_size=PAGE_SIZE,
+                        num_pool_rows=num_pool_rows,
+                    ),
+                }
+                # Exactly one core reaches the binary: the host decides from the shape (bshd) or
+                # from max_seqlen_k (thd) whether every WG sees a single KV tile.
+                lds_base = _alloc_lds()
+                warp_idx = _warp_id()
+
+                _epi_state_out = _epi_state_zeros(
+                    num_q_tiles_per_wave=NUM_Q_TILES, v_hdim=V_HDIM
+                )
+                if ONE_KV_TILE:
+                    _epi_state_out = _attention_core_one_kv_tile(
+                        warp_idx=warp_idx, lds_base=lds_base, **_core_kwargs
+                    )
+                else:
+                    # One traced copy of Q's load and the first KV tiles, outside the
+                    # warp-type branch; the two halves differ only under its own branches.
+                    _prologue = _attention_prologue(
+                        warp_idx=warp_idx,
+                        lds_base=lds_base,
+                        **{k: _core_kwargs[k] for k in _PROLOGUE_KEYS},
+                    )
+                    # Warp specialization: LO (waves 0..N/2-1) vs HI (N/2..N-1).
+                    if warp_idx // fx.Int32(NUM_WAVES // 2) == fx.Int32(0):
+                        _epi_state_out = _attention_core_multi_kv_tiles(
+                            warp_idx=warp_idx,
+                            warp_type=WarpType.LO,
+                            lds_base=lds_base,
+                            prologue=_prologue,
+                            **_core_kwargs,
+                        )
+                    else:
+                        _epi_state_out = _attention_core_multi_kv_tiles(
+                            warp_idx=warp_idx,
+                            warp_type=WarpType.HI,
+                            lds_base=lds_base,
+                            prologue=_prologue,
+                            **_core_kwargs,
+                        )
+                # One traced copy of the O/LSE tail, outside the warp-type branch.
+                _attention_epilogue(
+                    epi_state=_epi_state_out,
+                    rendezvous=not ONE_KV_TILE,
+                    warp_idx=warp_idx,
+                    **{k: _core_kwargs[k] for k in _EPILOGUE_KEYS},
+                )
+            elif (q_len > fx.Int32(0)) & tile_has_rows:
+                # Cross-attention tail: q_len>0 but kv_len==0 -> O=0, LSE=-inf (or sink).
+                _zero_fill_attention(
+                    v_hdim=V_HDIM,
+                    gqa_ratio=GQA_RATIO,
+                    num_q_tiles_per_wave=NUM_Q_TILES,
+                    return_lse=RET_LSE,
+                    has_sink=HAS_SINK,
+                    ptr_sink=ptr_sink,
+                    ptr_O=ptr_O,
+                    ptr_LSE=ptr_LSE,
+                    stride_o_seq=stride_o_seq,
+                    stride_o_head=stride_o_head,
+                    stride_lse_seq=stride_lse_seq,
+                    stride_lse_head=stride_lse_head,
+                    lse_num_records_bytes=lse_num_records_bytes,
+                    q_start=q_start,
+                    q_len=q_len,
+                )
+
+        return muse_extend_fly_m32x8_paged
 
     if layout == "thd":
 
@@ -2521,7 +2775,13 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                 _v_descale = None
 
             # An empty batch must not enter the core: kv_len==0 would write O/0 = NaN.
-            if (q_len > fx.Int32(0)) & (kv_len > fx.Int32(0)):
+            # Nor a tile past this batch's queries: grid.x is sized by max_seqlen_q, so a
+            # shorter sequence's trailing tiles own no packed row. They would stream the
+            # whole KV band with every row masked and store nothing. The condition is
+            # uniform across the workgroup's waves, so they skip together.
+            first_row = _m_tile_idx() * fx.Int32(_block_m(NUM_Q_TILES))
+            tile_has_rows = first_row < q_len * fx.Int32(GQA_RATIO)
+            if (q_len > fx.Int32(0)) & (kv_len > fx.Int32(0)) & tile_has_rows:
                 _core_kwargs = {
                     "qk_hdim": QK_HDIM,
                     "v_hdim": V_HDIM,
@@ -2560,6 +2820,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                     "window_right": window_right,
                     "q_dtype": Q_ELEM_DTYPE,
                     "kv_dtype": KV_ELEM_DTYPE,
+                    "paged": None,
                 }
                 # Exactly one core reaches the binary: the host decides from the shape (bshd) or
                 # from max_seqlen_k (thd) whether every WG sees a single KV tile.
@@ -2605,8 +2866,9 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                     warp_idx=warp_idx,
                     **{k: _core_kwargs[k] for k in _EPILOGUE_KEYS},
                 )
-            elif q_len > fx.Int32(0):
+            elif (q_len > fx.Int32(0)) & tile_has_rows:
                 # Cross-attention tail: q_len>0 but kv_len==0 -> O=0, LSE=-inf (or sink).
+                # A tile past the queries has no row to fill, so it skips this too.
                 _zero_fill_attention(
                     v_hdim=V_HDIM,
                     gqa_ratio=GQA_RATIO,
@@ -2715,6 +2977,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
             "window_right": window_right,
             "q_dtype": Q_ELEM_DTYPE,
             "kv_dtype": KV_ELEM_DTYPE,
+            "paged": None,
         }
         # Exactly one core reaches the binary: the host decides from the shape (bshd) or
         # from max_seqlen_k (thd) whether every WG sees a single KV tile.
@@ -2907,6 +3170,147 @@ def _ensure_thd_kernel(
     _launch_fns[key] = _launch
 
 
+def _paged_key(*build):
+    return ("paged", *build)
+
+
+def _ensure_paged_kernel(
+    mask_left: bool,
+    mask_right: bool,
+    return_lse: bool,
+    has_sink: bool,
+    has_descale: bool,
+    gqa_ratio: int,
+    page_size: int,
+    qk_hdim: int = DEFAULT_QK_HDIM,
+    v_hdim: int = DEFAULT_V_HDIM,
+    q_dtype_str: str = DEFAULT_DTYPE,
+    kv_dtype_str: str = DEFAULT_DTYPE,
+    num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
+):
+    key = _paged_key(
+        mask_left,
+        mask_right,
+        return_lse,
+        has_sink,
+        has_descale,
+        gqa_ratio,
+        page_size,
+        qk_hdim,
+        v_hdim,
+        q_dtype_str,
+        kv_dtype_str,
+        num_q_tiles_per_wave,
+    )
+    if key in _launch_fns:
+        return
+    kernel = build_fmha_fwd_prefill_a8w8_m32x8(
+        layout="paged",
+        page_size=page_size,
+        qk_hdim=qk_hdim,
+        v_hdim=v_hdim,
+        mask_left=mask_left,
+        mask_right=mask_right,
+        one_kv_tile=False,
+        return_lse=return_lse,
+        has_sink=has_sink,
+        has_descale=has_descale,
+        gqa_ratio=gqa_ratio,
+        q_dtype_str=q_dtype_str,
+        kv_dtype_str=kv_dtype_str,
+        num_q_tiles_per_wave=num_q_tiles_per_wave,
+    )
+    block_m = _block_m(num_q_tiles_per_wave)
+
+    @flyc.jit
+    def _launch(
+        ptr_O: fx.Pointer,
+        ptr_Q: fx.Pointer,
+        ptr_K: fx.Pointer,
+        ptr_V: fx.Pointer,
+        ptr_LSE: fx.Pointer,
+        ptr_sink: fx.Pointer,
+        ptr_q_descale: fx.Pointer,
+        ptr_k_descale: fx.Pointer,
+        ptr_v_descale: fx.Pointer,
+        ptr_cu_seqlens_q: fx.Pointer,
+        ptr_seq_lens: fx.Pointer,
+        ptr_block_table: fx.Pointer,
+        softmax_scale: fx.Float32,
+        stride_q_seq: fx.Int32,
+        stride_k_seq: fx.Int32,
+        stride_v_seq: fx.Int32,
+        stride_o_seq: fx.Int32,
+        stride_q_head: fx.Int32,
+        stride_k_head: fx.Int32,
+        stride_v_head: fx.Int32,
+        stride_o_head: fx.Int32,
+        stride_lse_seq: fx.Int32,
+        stride_lse_head: fx.Int32,
+        window_left: fx.Int32,
+        window_right: fx.Int32,
+        max_seqlen_q: fx.Int32,
+        stride_seq_lens: fx.Int32,
+        stride_block_table: fx.Int32,
+        num_page_entries: fx.Int32,
+        num_pool_rows: fx.Int32,
+        num_heads_kv: fx.Int32,
+        batch_size: fx.Int32,
+        stream: fx.Stream,
+    ):
+        # 3D grid: x = tiles over (seq, q_head_in_group) per kv-head,
+        #          y = kv_head, z = batch. block = 256 (8 waves x wave32).
+        grid_x = fx.Index(
+            fx.ceildiv(fx.Uint32(max_seqlen_q * gqa_ratio), fx.Uint32(block_m))
+        )
+        grid_y = fx.Index(num_heads_kv)
+        grid_z = fx.Index(batch_size)
+
+        launcher = kernel(
+            ptr_O,
+            ptr_Q,
+            ptr_K,
+            ptr_V,
+            ptr_LSE,
+            ptr_sink,
+            ptr_q_descale,
+            ptr_k_descale,
+            ptr_v_descale,
+            ptr_cu_seqlens_q,
+            ptr_seq_lens,
+            ptr_block_table,
+            softmax_scale,
+            stride_q_seq,
+            stride_k_seq,
+            stride_v_seq,
+            stride_o_seq,
+            stride_q_head,
+            stride_k_head,
+            stride_v_head,
+            stride_o_head,
+            stride_lse_seq,
+            stride_lse_head,
+            window_left,
+            window_right,
+            stride_seq_lens,
+            stride_block_table,
+            num_page_entries,
+            num_pool_rows,
+        )
+        launcher.launch(
+            grid=(grid_x, grid_y, grid_z),
+            block=(BLOCK_SIZE, 1, 1),
+            stream=stream,
+        )
+
+    _launch.compile_hints["llvm_options"] = {
+        "amdgpu-expert-scheduling-mode": ENABLE_SCHED_MODE2,
+        # "amdgpu-sched-strategy": "coexec",  # gfx1250 co-exec sched for warp specialization
+    }
+    _launch.compile_hints["waves_per_eu"] = 2
+    _launch_fns[key] = _launch
+
+
 def _ensure_bshd_kernel(
     mask_left: bool,
     mask_right: bool,
@@ -3048,21 +3452,32 @@ def flash_attn_a8w8_m32x8_supported(
     sink=None,
     block_table=None,
     return_attn_probs=False,
+    kv_indptr=None,
+    kv_page_indices=None,
+    kv_last_page_lens=None,
 ) -> bool:
     """Can the m32x8 prefill kernel serve this configuration?
 
     Metadata only -- no allocation, compile or launch -- so a caller can gate before
     preparing buffers. The ARCH is the caller's business: dispatch on it first and call
-    this only on gfx1250. ``mode`` is "varlen" or "batch"; both are served by the same
-    kernel today, so it is accepted and ignored.
+    this only on gfx1250. ``mode`` is "varlen", "batch" or "paged": the first two share
+    one kernel, while "paged" adds the page-pool screens and reads the kv_* arguments.
 
     Per-call buffer validation (a caller-provided ``out``) stays with the entry points.
     """
-    del mode  # same gate for both layouts today
     qk_hdim, v_hdim = q.shape[-1], v.shape[-1]
     num_q, num_kv = q.shape[-2], k.shape[-2]
-    sink_ok = sink is None or (
-        torch.is_tensor(sink) and sink.dtype == torch.float32 and sink.shape == (num_q,)
+    if mode == "paged":
+        if not _is_paged_layout_supported(
+            k, v, kv_indptr, kv_page_indices, kv_last_page_lens
+        ):
+            return False
+    elif block_table is not None:
+        return False
+    sink_supported = sink is None or (
+        torch.is_tensor(sink)
+        and sink.dtype == torch.float32
+        and sink.device == q.device
     )
     return (
         qk_hdim in SUPPORTED_QK_HDIM
@@ -3076,10 +3491,9 @@ def flash_attn_a8w8_m32x8_supported(
         and supports_gqa_ratio(num_q // max(num_kv, 1), v_hdim)
         and dropout_p == 0.0
         and (len(window_size) < 3 or window_size[2] == 0)
-        and block_table is None
         and bias is None
         and alibi_slopes is None
-        and sink_ok
+        and sink_supported
         and not return_attn_probs
     )
 
@@ -3669,5 +4083,91 @@ def muse_extend_attention_fly_gfx1250(
         q_descale=q_descale,
         k_descale=k_descale,
         v_descale=v_descale,
+    )
+    return out
+
+
+def muse_extend_attention_fly_paged_gfx1250(
+    q,
+    k_cache,
+    v_cache,
+    out,
+    cu_seqlens_q,
+    seq_lens,
+    block_table,
+    q_descale,
+    k_descale,
+    v_descale,
+    scale,
+    max_q,
+):
+    """Causal extend over a paged cache, cached prefix included: ``muse_extend_attention_gfx1250`` with ``window=0``.
+
+    FP8 ``q [tokens, heads, 64]``, the FP8 cache ``[pages, page, KV heads, 64]`` that already holds this step's K/V,
+    ``block_table [requests, >= pages of the longest]`` (int32) and ``seq_lens [requests]`` = prefix + this step's
+    tokens. ``max_q``, at least the longest query, sizes the grid. Writes ``out [tokens, heads, 64]`` BF16."""
+    pages, page, hk, d = k_cache.shape
+    hq = q.shape[1]
+    batch = seq_lens.numel()
+    assert v_cache.shape == k_cache.shape and v_cache.dtype == k_cache.dtype
+    assert k_cache.is_contiguous() and v_cache.is_contiguous()
+    assert q.stride(2) == out.stride(2) == 1 and out.dtype == TORCH_O_DTYPE
+    assert cu_seqlens_q.dtype == block_table.dtype == torch.int32
+    assert cu_seqlens_q.stride(0) == block_table.stride(1) == seq_lens.stride(0) == 1
+    # int64 lengths are read through their low words, which saves a cast kernel per layer
+    len_words = seq_lens.element_size() // 4
+    if len_words == 2:
+        seq_lens = seq_lens.view(torch.int32)
+    gqa = hq // hk
+    build = (
+        False,
+        True,
+        False,
+        False,
+        True,
+        gqa,
+        page,
+        d,
+        d,
+        _TORCH_IN_DTYPES[q.dtype],
+        _TORCH_IN_DTYPES[k_cache.dtype],
+        _pick_num_q_tiles(hk, batch, max_q, gqa, d),
+    )
+    _ensure_paged_kernel(*build)
+    _run_compiled(
+        _launch_fns[_paged_key(*build)],
+        out,
+        q,
+        k_cache.view(pages * page, hk, d),
+        v_cache.view(pages * page, hk, d),
+        q,  # no LSE and no sink in this build: any valid pointer
+        q,
+        q_descale,
+        k_descale,
+        v_descale,
+        cu_seqlens_q,
+        seq_lens,
+        block_table,
+        scale,
+        q.stride(0),
+        hk * d,
+        hk * d,
+        out.stride(0),
+        q.stride(1),
+        d,
+        d,
+        out.stride(1),
+        0,
+        0,
+        0,
+        0,
+        max_q,
+        len_words,
+        block_table.stride(0),
+        batch * block_table.stride(0),
+        pages * page,
+        hk,
+        batch,
+        torch.cuda.current_stream(),
     )
     return out

@@ -115,9 +115,11 @@ except ImportError:
 try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
+        muse_extend_attention_fly_paged_gfx1250,
     )
-except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops
+except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops, or an aiter without the paged FMHA managers
     muse_extend_attention_fly_gfx1250 = None
+    muse_extend_attention_fly_paged_gfx1250 = None
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
@@ -962,6 +964,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_swa_gluon: bool = False
     muse_extend_gfx1250: bool = False
     muse_extend_fly_gfx1250: bool = False
+    muse_extend_fly_paged_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
 
@@ -1331,6 +1334,21 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly_gfx1250 is not None
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.get()
         )
+        # gfx1250 full layers, cached prefix included, on the FlyDSL kernel's paged layout
+        self.muse_extend_fly_paged_gfx1250 = (
+            self.muse_extend_gfx1250
+            and muse_extend_attention_fly_paged_gfx1250 is not None
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.get()
+        )
+        if (
+            self.muse_extend_gfx1250
+            and muse_extend_attention_fly_paged_gfx1250 is None
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.get()
+        ):
+            logger.warning(
+                "SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED is set but the FlyDSL extend kernel cannot be imported "
+                "with this flydsl / aiter; full-layer extend stays on the Triton kernel"
+            )
         # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
             bool(self.muse_extend_gluon)
@@ -1363,10 +1381,11 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_muse_attention_paths:
             logger.info(
                 "Muse Spark attention paths: reuse_extend_metadata=%s "
-                "reuse_verify_lengths=%s extend_fp8_q=%s verify_kernels=%s",
+                "reuse_verify_lengths=%s extend_fp8_q=%s extend_fly_paged=%s verify_kernels=%s",
                 self.muse_reuse_extend_metadata,
                 self.muse_reuse_verify_lengths,
                 self.muse_extend_fp8_q,
+                self.muse_extend_fly_paged_gfx1250,
                 sorted(self.muse_verify_kernels),
             )
 
@@ -2306,6 +2325,22 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gfx1250
             and muse_extend_gfx1250_applies(q_u, k_paged)
         ):
+            if self.muse_extend_fly_paged_gfx1250 and not swa_gluon:
+                muse_extend_attention_fly_paged_gfx1250(
+                    q_u,
+                    k_paged,
+                    v_paged,
+                    o,
+                    cu_seqlens_q,
+                    forward_batch.seq_lens,
+                    pt,
+                    q_descale,
+                    k_descale,
+                    v_descale,
+                    layer.scaling,
+                    self.forward_metadata.max_q_len,
+                )
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             muse_extend_attention_gfx1250(
                 q_u,
                 k_paged,

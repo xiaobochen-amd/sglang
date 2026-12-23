@@ -1,0 +1,336 @@
+"""Muse Spark full-layer extend with a cached prefix on the FlyDSL kernel's paged layout (gfx1250).
+
+``SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED`` moves the full layers of ``_forward_extend_unified`` from the Triton
+kernel to ``muse_extend_attention_fly_paged_gfx1250``. The routing cases run the real backend method with stand-ins for
+the kernels, the entry cases check the operands of the launch without a launch (both on CPU), and the last class compares
+the real kernel with exact attention and the Triton kernel on a gfx1250."""
+
+import inspect
+import math
+import types
+import unittest
+from itertools import accumulate
+from unittest import mock
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.layers.attention import aiter_backend
+from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_amd_ci
+
+try:
+    from sglang.kernels.ops.attention import muse_extend_fly_gfx1250 as fly
+except (
+    ImportError
+):  # no FlyDSL with the gfx1250 ops, or an aiter without the paged FMHA managers
+    fly = None
+
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd")
+
+_HQ, _HK, _D, _PAGE = 32, 4, 64, 16  # one TP4 rank
+_SCALE = _D**-0.5
+_FP8 = torch.float8_e4m3fn
+
+
+def _gfx1250():
+    return (
+        torch.cuda.is_available()
+        and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+    )
+
+
+def _quantize(x):
+    descale = (x.abs().amax().float() / 448).clamp_min(1e-12).view(1)
+    return (x.float() / descale).to(_FP8), descale
+
+
+class _Batch:
+    """Requests of ``new`` tokens over ``ctx`` cached ones, in a random page order. Page 0, which pads the table, and
+    every slot past a request's end hold NaN."""
+
+    def __init__(self, new, ctx, device="cpu", seed=0):
+        gen = torch.Generator().manual_seed(seed)
+        self.new, self.seq = new, [n + c for n, c in zip(new, ctx)]
+        pages = [-(-s // _PAGE) for s in self.seq]
+        order = 1 + torch.randperm(sum(pages), generator=gen)
+        self.table = torch.zeros(len(new), max(pages), dtype=torch.int32)
+        self.k, self.v = (
+            torch.full((sum(pages) + 1, _PAGE, _HK, _D), math.nan) for _ in "kv"
+        )
+        for r, (seq, taken) in enumerate(zip(self.seq, order.split(pages))):
+            self.table[r, : len(taken)] = taken
+            slots = (taken[:, None] * _PAGE + torch.arange(_PAGE)).flatten()[:seq]
+            for cache in (self.k, self.v):
+                rows = torch.randn(seq, _HK, _D, generator=gen)
+                cache.view(-1, _HK, _D)[slots] = rows
+        (self.k, self.kd), (self.v, self.vd) = (
+            self._store(cache) for cache in (self.k, self.v)
+        )
+        self.q = 3 * torch.randn(sum(new), _HQ, _D, generator=gen)
+        self.q, self.qd = _quantize(self.q)
+        self.cu = torch.tensor([0, *accumulate(new)], dtype=torch.int32)
+        self.lens = torch.tensor(self.seq)
+        for name in ("table", "k", "v", "kd", "vd", "q", "qd", "cu", "lens"):
+            setattr(self, name, getattr(self, name).to(device))
+
+    @staticmethod
+    def _store(cache):
+        descale = (cache.nan_to_num(0).abs().amax() / 448).view(1)
+        return (cache / descale).to(_FP8), descale
+
+    def exact(self):
+        """float64 attention over the dequantized operands."""
+        k, v = (
+            c.float().double() * s.double()
+            for c, s in ((self.k, self.kd), (self.v, self.vd))
+        )
+        q = self.q.float().double() * self.qd.double()
+        out = torch.empty(q.shape, dtype=torch.float64, device=q.device)
+        for r, (new, seq) in enumerate(zip(self.new, self.seq)):
+            key = torch.arange(seq, device=q.device)
+            page, slot = self.table[r, key // _PAGE].long(), key % _PAGE
+            first = int(self.cu[r])
+            keys, values = (
+                c[page, slot].repeat_interleave(_HQ // _HK, 1) for c in (k, v)
+            )
+            for start in range(0, new, 256):
+                rows = torch.arange(start, min(new, start + 256), device=q.device)
+                s = torch.einsum("qhd,khd->hqk", q[first + rows], keys) * _SCALE
+                s.masked_fill_(key > (seq - new + rows)[:, None], -math.inf)
+                out[first + rows] = torch.einsum("hqk,khd->qhd", s.softmax(-1), values)
+        return out  # fmt: skip
+
+
+class _Kernels:
+    """Records which kernel each layer took and with what; writes a constant per kernel."""
+
+    def __init__(self):
+        self.calls = []
+
+    def stand_in(self, name, value):
+        def kernel(q, k, v, out, *args, **kwargs):
+            self.calls.append((name, (q, k, v, out, *args), kwargs))
+            out.fill_(value)
+
+        return kernel
+
+
+class TestRouting(unittest.TestCase):
+    def _extend(self, on, sliding=False, new=(300, 40), reuse_metadata=True):
+        batch = _Batch(list(new), [70, 500])
+        kernels = _Kernels()
+        window_table = batch.table.clone()
+        backend = object.__new__(AiterAttnBackend)
+        backend.__dict__.update(
+            kv_cache_dtype=_FP8,
+            input_dtype=torch.bfloat16,
+            page_size=_PAGE,
+            k_scale=batch.kd,
+            v_scale=batch.vd,
+            muse_reuse_extend_metadata=reuse_metadata,
+            muse_extend_fp8_q=True,
+            muse_extend_gfx1250=True,
+            muse_extend_gluon=False,
+            muse_extend_fly_paged_gfx1250=on,
+            _muse_extend_fp8_logged=True,
+            _build_extend_unified_page_table=lambda *a: (batch.table, window_table),
+            token_to_kv_pool=types.SimpleNamespace(
+                layer_router=types.SimpleNamespace(
+                    read=lambda i: types.SimpleNamespace(kv=lambda: (batch.k, batch.v))
+                )
+            ),
+            forward_metadata=types.SimpleNamespace(
+                kv_indices=batch.table,
+                swa_page_table=window_table,
+                qo_indptr=batch.cu,
+                max_q_len=max(new),
+            ),
+        )
+        layer = types.SimpleNamespace(
+            layer_id=3, tp_q_head_num=_HQ, tp_k_head_num=_HK, tp_v_head_num=_HK, qk_head_dim=_D, v_head_dim=_D,
+            sliding_window_size=2047 if sliding else None, is_cross_attention=False, logit_cap=0.0,
+            k_scale=None, v_scale=None, scaling=_SCALE,
+        )  # fmt: skip
+        forward_batch = types.SimpleNamespace(
+            batch_size=len(new), seq_lens=batch.lens, seq_lens_cpu=batch.lens, req_pool_indices=None,
+            extend_seq_lens=torch.tensor(new), _attn_output=None, forward_mode=ForwardMode.EXTEND, spec_info=None,
+        )  # fmt: skip
+        q = torch.randn(sum(new), _HQ * _D).to(torch.bfloat16)
+        with mock.patch.multiple(
+            aiter_backend,
+            fp8_dtype=_FP8,
+            _unified_extend_q=lambda q, h, d: q.view(-1, h, d),
+            quantize_q_fp8=lambda q, h: (
+                (out := _quantize(q))[0].view(-1, h, _D),
+                out[1],
+            ),
+            muse_extend_gfx1250_applies=lambda q, k: True,
+            muse_extend_attention_gfx1250=kernels.stand_in("triton", 1),
+            muse_extend_attention_fly_paged_gfx1250=kernels.stand_in("fly", 2),
+            unified_attention=lambda **kw: kernels.calls.append(("aiter", (), kw)),
+        ):
+            out = backend._forward_extend_unified(
+                q, layer, forward_batch, len(new), None, None, batch.kd, batch.vd
+            )
+        self.assertEqual(out.shape, (sum(new), _HQ * _D))
+        return batch, window_table, kernels.calls, out
+
+    def test_switches_are_off_by_default(self):
+        self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.default)
+        self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.default)
+        self.assertFalse(AiterAttnBackend.muse_extend_fly_paged_gfx1250)
+
+    def test_full_layer_moves_to_the_paged_kernel(self):
+        for reuse in (True, False):
+            for on, name in ((False, "triton"), (True, "fly")):
+                with self.subTest(on=on, reuse_metadata=reuse):
+                    batch, _, calls, out = self._extend(on, reuse_metadata=reuse)
+                    self.assertEqual([c[0] for c in calls], [name])
+                    self.assertTrue((out == (2 if on else 1)).all())
+                    _, args, kwargs = calls[0]
+                    q, k, v, o, cu, lens, table, qd, kd, vd, scale, *rest = args
+                    self.assertEqual((q.dtype, q.shape), (_FP8, (340, _HQ, _D)))
+                    self.assertEqual(k.shape, batch.k.shape)
+                    self.assertEqual(k.data_ptr(), batch.k.data_ptr())
+                    self.assertEqual(v.data_ptr(), batch.v.data_ptr())
+                    self.assertEqual(cu.tolist(), [0, 300, 340])
+                    self.assertIs(lens, batch.lens)
+                    self.assertIs(table, batch.table)
+                    self.assertEqual(qd.numel(), 1)
+                    self.assertIs(kd, batch.kd)
+                    self.assertIs(vd, batch.vd)
+                    self.assertEqual(scale, _SCALE)
+                    # the grid of the FlyDSL kernel comes from the longest query, the Triton one needs none
+                    self.assertEqual(rest, [300] if on else [])
+                    self.assertEqual(kwargs, {} if on else {"window": 0})
+
+    def test_other_extends_keep_their_kernel(self):
+        _, window_table, calls, _ = self._extend(True, sliding=True)
+        self.assertEqual([c[0] for c in calls], ["triton"])
+        self.assertEqual(calls[0][2], {"window": 2047})
+        self.assertIs(calls[0][1][6], window_table)
+        # below the FP8 threshold Q stays BF16, which neither kernel takes
+        self.assertLess(80, aiter_backend._MUSE_EXTEND_FP8_MIN_Q)
+        _, _, calls, _ = self._extend(True, new=(60, 20))
+        self.assertEqual([c[0] for c in calls], ["aiter"])
+
+
+@unittest.skipIf(fly is None, "needs FlyDSL and an aiter with the paged FMHA managers")
+class TestEntry(unittest.TestCase):
+    def _launch(self, batch, table=None, lens=None, tiles=2, max_q=None):
+        """The launch's operands by the parameter names of the function it calls."""
+        launches = []
+        out = torch.empty(batch.q.shape, dtype=torch.bfloat16)
+        with (
+            mock.patch.object(fly, "_run_compiled", lambda *a: launches.append(a)),
+            mock.patch.object(fly, "_pick_num_q_tiles", return_value=tiles) as pick,
+            mock.patch.object(torch.cuda, "current_stream", return_value="stream"),
+        ):
+            fly.muse_extend_attention_fly_paged_gfx1250(
+                batch.q, batch.k, batch.v, out, batch.cu, batch.lens if lens is None else lens,
+                batch.table if table is None else table, batch.qd, batch.kd, batch.vd, _SCALE, max_q or max(batch.new),
+            )  # fmt: skip
+        ((launcher, *operands),) = launches
+        names = list(inspect.signature(launcher.func).parameters)
+        self.assertEqual(len(names), len(operands))
+        bound = dict(zip(names, operands))
+        self.assertIs(bound["ptr_O"], out)
+        return bound, pick.call_args.args
+
+    def test_operands(self):
+        batch = _Batch([300, 40, 7], [70, 500, 0])
+        bound, picked = self._launch(batch)
+        self.assertEqual(picked, (_HK, 3, 300, _HQ // _HK, _D))
+        for name, tensor in (
+            ("ptr_Q", batch.q), ("ptr_K", batch.k), ("ptr_V", batch.v), ("ptr_q_descale", batch.qd),
+            ("ptr_k_descale", batch.kd), ("ptr_v_descale", batch.vd), ("ptr_cu_seqlens_q", batch.cu),
+            ("ptr_seq_lens", batch.lens), ("ptr_block_table", batch.table),
+        ):  # fmt: skip
+            self.assertEqual(bound[name].data_ptr(), tensor.data_ptr(), name)
+        rows = batch.k.shape[0] * _PAGE
+        scalars = {k: v for k, v in bound.items() if not k.startswith("ptr_")}
+        self.assertEqual(
+            scalars,
+            dict(
+                softmax_scale=_SCALE, stride_q_seq=_HQ * _D, stride_k_seq=_HK * _D, stride_v_seq=_HK * _D,
+                stride_o_seq=_HQ * _D, stride_q_head=_D, stride_k_head=_D, stride_v_head=_D, stride_o_head=_D,
+                stride_lse_seq=0, stride_lse_head=0, window_left=0, window_right=0, max_seqlen_q=300,
+                stride_seq_lens=2, stride_block_table=batch.table.shape[1], num_page_entries=batch.table.numel(),
+                num_pool_rows=rows, num_heads_kv=_HK, batch_size=3, stream="stream",
+            ),
+        )  # fmt: skip
+
+    def test_lengths_are_read_at_their_word_stride(self):
+        batch = _Batch([20, 9], [4000, 33])
+        for lens in (batch.lens, batch.lens.to(torch.int32)):
+            bound, _ = self._launch(batch, lens=lens)
+            words = bound["ptr_seq_lens"]
+            self.assertEqual(words.dtype, torch.int32)
+            read = [
+                int(words[r * bound["stride_seq_lens"]])
+                for r in range(bound["batch_size"])
+            ]
+            self.assertEqual(read, batch.seq)
+
+    def test_table_may_be_wider_and_taller_than_the_batch(self):
+        batch = _Batch([20, 9], [100, 33])
+        big = torch.zeros(5, 64, dtype=torch.int32)
+        big[:2, : batch.table.shape[1]] = batch.table
+        bound, _ = self._launch(batch, table=big)
+        self.assertEqual(bound["stride_block_table"], 64)
+        self.assertEqual(bound["num_page_entries"], 2 * 64)
+
+    def test_operands_the_kernel_would_misread_are_refused(self):
+        batch = _Batch([20, 9], [100, 33])
+        with self.assertRaises(AssertionError):
+            self._launch(batch, table=batch.table.long())
+        with self.assertRaises(AssertionError):
+            self._launch(batch, table=batch.table.t().contiguous().t())
+        batch.k = batch.k[:, :, :, : _D // 2]
+        with self.assertRaises(AssertionError):
+            self._launch(batch)
+
+
+@unittest.skipUnless(fly is not None and _gfx1250(), "requires a gfx1250 GPU")
+class TestKernel(unittest.TestCase):
+    # both Q tiles (one 16-row tile per wave up to 1024 tokens of one request), ragged batches with rows past a
+    # request's end, one-token and page-aligned requests, no prefix
+    CASES = (
+        ([300], [150_000]), ([1024], [20_000]), ([1040], [20_000]), ([4096], [20_000]), ([40, 300, 17, 1], [90_000, 3_000, 200_000, 50_000]),
+        ([512] * 4, [120_000, 0, 64, 63]), ([2500, 1], [0, 15]),
+    )  # fmt: skip
+
+    def _run(self, kernel, batch, *args):
+        out = torch.full(batch.q.shape, 7.0, dtype=torch.bfloat16, device="cuda")
+        kernel(
+            batch.q, batch.k, batch.v, out, batch.cu, batch.lens, batch.table, batch.qd, batch.kd, batch.vd, _SCALE, *args
+        )  # fmt: skip
+        return out.double()
+
+    def test_against_exact_attention(self):
+        from sglang.kernels.ops.attention.muse_extend_gfx1250 import (
+            muse_extend_attention_gfx1250,
+        )
+
+        for new, ctx in self.CASES:
+            with self.subTest(new=new, ctx=ctx):
+                batch = _Batch(new, ctx, "cuda")
+                exact = batch.exact()
+                got = self._run(
+                    fly.muse_extend_attention_fly_paged_gfx1250, batch, max(new)
+                )
+                triton = self._run(muse_extend_attention_gfx1250, batch)
+                self.assertTrue(got.isfinite().all())
+                for r in range(len(new)):
+                    rows = slice(int(batch.cu[r]), int(batch.cu[r + 1]))
+                    error, reference = (
+                        float((x[rows] - exact[rows]).norm() / exact[rows].norm())
+                        for x in (got, triton)
+                    )
+                    self.assertLess(error, 1.5 * reference + 2e-3)
+
+
+if __name__ == "__main__":
+    unittest.main()

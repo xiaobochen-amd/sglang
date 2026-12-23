@@ -2711,8 +2711,12 @@ class Envs:
     # unified 2D kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
-    # gathered from the cache; =0 keeps the Triton kernel.
-    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
+    # gathered from the cache; off keeps the Triton kernel. Off by default: its import failed with aiter #7553 and
+    # later, so the Triton kernel is what has been measured there.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(False)
+    # gfx1250: full-layer FP8 extends of any cached prefix on that kernel's paged layout; off keeps the Triton kernel.
+    # Needs an aiter with the paged FMHA managers (#7553).
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED = EnvBool(False)
     # Spec-v2 decode without the per-step seq_lens_cpu D2H (the aiter Muse verify path reads GPU lengths only).
     SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY = EnvBool(True)
     # Target verify: merge the split-KV attention partials inside the output norm-gate kernel (one launch for both).
