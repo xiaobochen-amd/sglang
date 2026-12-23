@@ -35,6 +35,7 @@ class _FP8Linear(torch.nn.Module):
         if processed:
             self.scheme.process_weights_after_loading(self)
         self.bias = None
+        self.input_size = 4096
         self.quant_method = object()
 
     def forward(self, x):
@@ -122,6 +123,22 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                         self.assertTrue(
                             all(torch.equal(a, b) for a, b in zip(got, expected))
                         )
+
+    def test_long_prefill_quantizes_its_input_once(self):
+        """Column-parallel projections, which have no input_size_per_partition, share it."""
+        if not self.module._is_gfx1250:
+            self.skipTest("the shared quantization is gfx1250's")
+        gdn = self.make_gdn(self.tp_sizes[-1])
+        rows = self.module._PACKED_FP8_IN_PROJ_MAX_ROWS + 1
+        x = torch.randn(rows, 4096, device="cuda", dtype=torch.bfloat16)
+        quant = self.module.per_token_group_quant_fp8
+        with patch.object(
+            self.module, "per_token_group_quant_fp8", wraps=quant
+        ) as shared:
+            got = self.gdn_cls._forward_input_proj(gdn, x)
+        self.assertEqual(shared.call_count, 1)
+        expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(got, expected)))
 
     def test_wide_padding_only_where_the_gemm_is_tuned(self):
         """Tuned at a multiple of 256 columns: the packed weight grows to it, with zero
