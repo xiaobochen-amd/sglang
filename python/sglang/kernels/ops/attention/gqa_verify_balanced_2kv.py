@@ -64,6 +64,10 @@ def _parse_launch_table(text, default):
             raise ValueError(
                 f"balanced verify launch: requests {span} (need 2 <= lo <= hi)"
             )
+        if warps not in (1, 2, 4, 8, 16) or stages < 1:
+            raise ValueError(
+                f"balanced verify launch: warps={warps} stages={stages} (need warps 1 / 2 / 4 / 8 / 16, stages >= 1)"
+            )
         _check_launch(hi, segments, bn, min_tiles)
         table.append(((lo, hi), (segments, bn, min_tiles, warps, stages)))
     return tuple(table)
@@ -84,19 +88,10 @@ def _check_launch(num_seqs, segments, bn, min_tiles):
         )
 
 
-# bench / tuning overrides; the server default is the table above
+# bench / tuning override; the server default is the table above
 _LAUNCH_TABLE = _parse_launch_table(
     os.environ.get("SGLANG_ROCM_MUSE_VERIFY_BAL_LAUNCH", ""), GFX1250_BAL_TP4
 )
-_REDUCE_LAUNCH = (
-    tuple(
-        int(x)
-        for x in os.environ.get("SGLANG_ROCM_MUSE_VERIFY_BAL_REDUCE", "").split(",")
-        if x.strip()
-    )
-    or REDUCE_LAUNCH
-)
-assert len(_REDUCE_LAUNCH) == 3, _REDUCE_LAUNCH
 
 
 def launch_for(num_seqs: int):
@@ -442,7 +437,6 @@ def gqa_verify_balanced_2kv(
     min_tiles=None,
     num_warps=None,
     num_stages=None,
-    reduce_launch=None,
 ):
     """Full-attention verify (8 tokens x GQA 8 per request, 2 or 4 KV heads per rank) with the length-balanced work
     list; ``fp8`` as in ``gqa_verify_splitkv_2kv``. Launch arguments default to the table entry of the batch size.
@@ -475,7 +469,7 @@ def gqa_verify_balanced_2kv(
         heads, k.shape[1], float(softmax_scale), bn, fp8, fp8, False, fp8,
         num_warps=num_warps or table[3], num_stages=num_stages or table[4], matrix_instr_nonkdim=16,
     )  # fmt: skip
-    segs = (seg_start, seg_count, tuple(reduce_launch or _REDUCE_LAUNCH))
+    segs = (seg_start, seg_count, REDUCE_LAUNCH)
     if defer_reduce:
         # the caller merges the partials itself (verify_reduce_norm_gate)
         return partial, maximum, denom, segs

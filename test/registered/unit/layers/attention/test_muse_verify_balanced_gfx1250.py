@@ -79,6 +79,10 @@ class TestBalancedLaunchTable(CustomTestCase):
             "8-16:0,128,4,4,3",  # no segments
             "8-16:256,48,4,4,3",  # tile size
             "8-16:256,128,0,4,3",  # empty segment floor
+            "8-16:256,128,4,0,3",  # no warps
+            "8-16:256,128,4,3,3",  # warps not a power of two
+            "8-16:256,128,4,4,0",  # no stages
+            "8-16:256,128,4,4,-1",
             "16-8:256,128,4,4,3",  # empty range
             "1-8:256,128,4,4,3",  # 1 request has nothing to balance
             "8-16",
