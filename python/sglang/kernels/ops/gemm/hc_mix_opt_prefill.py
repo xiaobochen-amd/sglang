@@ -1,5 +1,6 @@
-"""``hc_mix_opt`` for prefill-sized row counts: HC norm + low-rank mix (+ the previous
-combine) in three launches that pass the residual streams through memory once.
+"""``hc_mix_opt`` for many rows (prefills, large decode batches): HC norm + low-rank mix
+(+ the previous combine) in three launches that pass the residual streams through memory
+once.
 
 * down: grid (row block, K split). A program walks the K chunks of its split,
   Tensor Data Mover copies one chunk ahead: it forms the pending combine
@@ -20,6 +21,9 @@ import torch
 import triton
 
 from sglang.kernels.ops.gemm.hc_mix_opt import gfx1250_gluon_available
+
+# Below, ``hc_mix_opt`` is faster (16 vs 17 us per stage at 128 rows, 19 vs 18 at 160).
+MIN_ROWS = 129
 
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
@@ -48,6 +52,8 @@ def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[in
 
 def _up_tile(rows: int, r: int) -> tuple[int, int, int]:
     """(row block, column block, warps), tuned on MI455 at HS=2560."""
+    if rows <= 320:
+        return 32, 64, 4
     if rows <= 768:
         return 64, 64, 8
     if r > 320:  # The accumulators of larger tiles leave too few registers.
