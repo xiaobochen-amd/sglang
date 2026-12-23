@@ -97,3 +97,14 @@ gfx1250,256,2048,16512,2560,torch.float8_e4m3fn,flydsl,1252,0,39.996,flydsl_bpre
 gfx1250,256,4096,16512,2560,torch.float8_e4m3fn,flydsl,1376,0,84.1662,flydsl_bpreshuffle_wmma_t256x128x256_mw2_nw2_nb3_sk1_cm1_cn1,4114.26,2233.95,0.0
 gfx1250,256,8192,16512,2560,torch.float8_e4m3fn,flydsl,1376,0,166.9223,flydsl_bpreshuffle_wmma_t256x128x256_mw2_nw2_nb3_sk1_cm1_cn1,4149.02,1999.58,0.0
 gfx1250,256,16384,16512,2560,torch.float8_e4m3fn,flydsl,1376,0,346.872,flydsl_bpreshuffle_wmma_t256x128x256_mw2_nw2_nb3_sk1_cm1_cn1,3993.19,1802.62,0.0
+gfx1250,256,1,16640,2560,torch.float8_e4m3fn,flydsl,76,0,0.0,flydsl_bpreshuffle_wmma_t16x128x512_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,2,16640,2560,torch.float8_e4m3fn,flydsl,76,0,0.0,flydsl_bpreshuffle_wmma_t16x128x512_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,4,16640,2560,torch.float8_e4m3fn,flydsl,76,0,0.0,flydsl_bpreshuffle_wmma_t16x128x512_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,8,16640,2560,torch.float8_e4m3fn,flydsl,76,0,0.0,flydsl_bpreshuffle_wmma_t16x128x512_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,16,16640,2560,torch.float8_e4m3fn,flydsl,76,0,0.0,flydsl_bpreshuffle_wmma_t16x128x512_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,32,16640,2560,torch.float8_e4m3fn,flydsl,780,0,0.0,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,64,16640,2560,torch.float8_e4m3fn,flydsl,780,0,0.0,flydsl_bpreshuffle_wmma_t64x128x512_mw1_nw4_nb3_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,128,16640,2560,torch.float8_e4m3fn,flydsl,1124,0,0.0,flydsl_bpreshuffle_wmma_t128x128x256_mw1_nw4_nb4_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,256,16640,2560,torch.float8_e4m3fn,flydsl,1376,0,0.0,flydsl_bpreshuffle_wmma_t256x128x256_mw2_nw2_nb3_sk1_cm1_cn1,0.0,0.0,0.0
+gfx1250,256,512,16640,2560,torch.float8_e4m3fn,flydsl,0,0,0.0,flydsl_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm2_cn1,0.0,0.0,0.0
+gfx1250,256,1024,16640,2560,torch.float8_e4m3fn,flydsl,0,0,0.0,flydsl_bpreshuffle_compute_wmma_t256x256x128_mw2_nw2_nb4_sk1_cm1_cn5,0.0,0.0,0.0

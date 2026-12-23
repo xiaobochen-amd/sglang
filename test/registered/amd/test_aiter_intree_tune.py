@@ -184,10 +184,11 @@ class TestInTreeTables(CustomTestCase):
                 self.assertLess(rel.item(), 0.02)
 
     def test_gfx1250_rows_are_picked_and_accurate(self):
-        """The rows between powers of two of the N=2560 K=6144 FP8 GEMM and the BF16 rows
-        of the N=512 projection and the N=248320 LM head are what aiter's lookup returns,
-        also for an M that pads to one (its last tile is partial), and their kernels are as
-        close to an FP32 product as FP8 / BF16 inputs allow."""
+        """The rows between powers of two of the N=2560 K=6144 FP8 GEMM, those of the packed
+        N=16640 GDN input projection, and the BF16 rows of the N=512 projection and the
+        N=248320 LM head are what aiter's lookup returns, also for an M that pads to one
+        (its last tile is partial), and their kernels are as close to an FP32 product as
+        FP8 / BF16 inputs allow."""
         import torch
         from aiter.jit.utils.chip_info import get_cu_num, get_gfx
         from aiter.ops import gemm_op_a8w8
@@ -213,7 +214,8 @@ class TestInTreeTables(CustomTestCase):
 
         torch.manual_seed(0)
         fp8 = aiter.dtypes.fp8
-        for n, k, picks in ((2560, 6144, None),):
+        packed = ((4, 4), (24, 32), (96, 128), (200, 256), (300, 512), (668, 1024))
+        for n, k, picks in ((2560, 6144, None), (16640, 2560, packed)):
             path, kernels = installed_rows(tables.A8W8_BPRESHUFFLE, n, k)
             w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
             w_scale = torch.rand(n, 1, device="cuda") + 0.5

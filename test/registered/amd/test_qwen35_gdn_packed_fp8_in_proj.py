@@ -14,14 +14,14 @@ register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class _FP8Linear(torch.nn.Module):
-    def __init__(self, rows, processed=True):
+    def __init__(self, rows, processed=True, columns=4096):
         super().__init__()
         from sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8 import (
             QuarkW8A8Fp8,
         )
 
         self.weight = torch.nn.Parameter(
-            torch.randn(rows, 4096, device="cuda").to(torch.float8_e4m3fn),
+            torch.randn(rows, columns, device="cuda").to(torch.float8_e4m3fn),
             requires_grad=False,
         )
         self.weight_scale = torch.nn.Parameter(
@@ -56,11 +56,20 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         # BF16 there and nothing is packed.
         cls.tp_sizes = (2,) if qwen3_5._is_gfx1250 else (2, 4)
 
-    def make_gdn(self, tp, pp_size=1, model_type="qwen3_5_moe_text", processed=True):
+    def make_gdn(
+        self,
+        tp,
+        pp_size=1,
+        model_type="qwen3_5_moe_text",
+        processed=True,
+        widths=(20480, 128),
+        columns=4096,
+    ):
+        qkvz, ba = (_FP8Linear(width // tp, processed, columns) for width in widths)
         gdn = types.SimpleNamespace(
             config=types.SimpleNamespace(model_type=model_type),
-            in_proj_qkvz=_FP8Linear(20480 // tp, processed),
-            in_proj_ba=_FP8Linear(128 // tp, processed),
+            in_proj_qkvz=qkvz,
+            in_proj_ba=ba,
             _fused_in_proj_weight=None,
             _fused_in_proj_scale=None,
             _fused_in_proj_sources=None,
@@ -113,6 +122,55 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                         self.assertTrue(
                             all(torch.equal(a, b) for a, b in zip(got, expected))
                         )
+
+    def test_wide_padding_only_where_the_gemm_is_tuned(self):
+        """Tuned at a multiple of 256 columns: the packed weight grows to it, with zero
+        rows. Untuned, as at this K: it stays at the multiple of 64."""
+        if not self.module._is_gfx1250:
+            self.skipTest("the 256-column tiles are gfx1250's")
+        tp = self.tp_sizes[-1]
+        narrow = self.make_gdn(tp)
+        with patch(
+            "aiter.ops.gemm_op_a8w8.get_GEMM_config_with_quant_type",
+            return_value={"libtype": "flydsl"},
+        ) as lookup:
+            wide = self.make_gdn(tp)
+        width = sum(p.weight.shape[1] for p in (wide.in_proj_qkvz, wide.in_proj_ba))
+        self.assertEqual(lookup.call_args.args[1] % 256, 0)
+        self.assertEqual(wide._fused_in_proj_weight.shape[0], lookup.call_args.args[1])
+        self.assertLess(narrow._fused_in_proj_weight.shape[0] - width, 64)
+        self.assertFalse(wide._fused_in_proj_weight[width:].to(torch.float32).any())
+
+    def test_tuned_width_does_not_read_its_padding(self):
+        """Qwen3.8-Flash-Next's 16384 + 96 columns take the 256-column tiles' width. The
+        added columns are zero weights whose outputs are dropped: q/k/v/z/b/a keep their
+        bits against the separate projections, and with garbage in the padding too."""
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+
+        if not self.module._is_gfx1250 or get_cu_num() != 256:
+            self.skipTest("the rows are tuned for gfx1250 with 256 CUs")
+        install_aiter_tuned_tables()
+        gdn = self.make_gdn(
+            1, model_type="qwen4_exp_text", widths=(16384, 96), columns=2560
+        )
+        weight, scale = gdn._fused_in_proj_weight, gdn._fused_in_proj_scale
+        self.assertEqual(weight.shape, (16640, 2560))
+        self.assertFalse(weight[16480:].float().any())
+        torch.manual_seed(0)
+        for m in (4, 48, 400, 768):
+            with self.subTest(tokens=m):
+                x = torch.randn(m, 2560, device="cuda", dtype=torch.bfloat16)
+                expected = (gdn.in_proj_qkvz(x)[0], gdn.in_proj_ba(x)[0])
+                for padding in (0.0, 100.0):
+                    weight[16480:], scale[16480:] = padding, 1.0 + padding
+                    got = self.gdn_cls._forward_input_proj(gdn, x)
+                    self.assertEqual([y.shape[1] for y in got], [16384, 96])
+                    self.assertIs(got[0]._base, got[1]._base)
+                    self.assertEqual(got[0]._base.shape, (m, 16640))
+                    for actual, reference in zip(got, expected):
+                        self.assertTrue(torch.equal(actual, reference))
 
     def test_replaced_parameters_disable_cached_projection(self):
         gdn = self.make_gdn(self.tp_sizes[-1])

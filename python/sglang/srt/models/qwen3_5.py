@@ -832,6 +832,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
+        from aiter.ops.gemm_op_a8w8 import get_GEMM_config_with_quant_type
         from aiter.ops.shuffle import shuffle_weight
 
         from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
@@ -864,6 +865,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
         padded_width = (sum(widths) + 63) // 64 * 64
+        # gfx1250's compute-bound GEMM tiles are 256 columns wide. An untuned wide shape
+        # would run them for decode batches too.
+        wide = (padded_width + 255) // 256 * 256
+        if _is_gfx1250 and get_GEMM_config_with_quant_type(
+            1, wide, projections[0].weight.shape[0], torch.float8_e4m3fn
+        ):
+            padded_width = wide
         weight = torch.zeros(
             (padded_width, projections[0].weight.shape[0]),
             dtype=projections[0].weight.dtype,
