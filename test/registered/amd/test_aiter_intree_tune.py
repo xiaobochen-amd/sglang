@@ -185,8 +185,8 @@ class TestInTreeTables(CustomTestCase):
 
     def test_gfx1250_rows_are_picked_and_accurate(self):
         """The rows between powers of two of the N=2560 K=6144 FP8 GEMM, those of the packed
-        N=16640 GDN input projection, and the BF16 rows of the N=512 projection and the
-        N=248320 LM head are what aiter's lookup returns, also for an M that pads to one
+        N=16640 GDN input projection and of the N=640 QSA indexer, and the BF16 rows of the
+        N=512 router, the N=10240 PLE key projection and the N=248320 LM head are what aiter's lookup returns, also for an M that pads to one
         (its last tile is partial), and their kernels are as close to an FP32 product as
         FP8 / BF16 inputs allow."""
         import torch
@@ -215,7 +215,12 @@ class TestInTreeTables(CustomTestCase):
         torch.manual_seed(0)
         fp8 = aiter.dtypes.fp8
         packed = ((4, 4), (24, 32), (96, 128), (200, 256), (300, 512), (668, 1024))
-        for n, k, picks in ((2560, 6144, None), (16640, 2560, packed)):
+        indexer = ((12, 16), (40, 48), (60, 64), (96, 128), (400, 512), (668, 1024))
+        for n, k, picks in (
+            (2560, 6144, None),
+            (16640, 2560, packed),
+            (640, 2560, indexer),
+        ):
             path, kernels = installed_rows(tables.A8W8_BPRESHUFFLE, n, k)
             w = (torch.randn(n, k, device="cuda") / 4).to(fp8)
             w_scale = torch.rand(n, 1, device="cuda") + 0.5
@@ -249,7 +254,8 @@ class TestInTreeTables(CustomTestCase):
             *((24, 32), (129, 144), (170, 176), (200, 256), (300, 320), (400, 512)),
             *((516, 544), (640, 640), (668, 672), (770, 800), (900, 1024)),
         )
-        for n, picks in ((512, projection), (248320, lm_head)):
+        ple_key = ((20, 32), (40, 48), (96, 96), (170, 176), (540, 544), (668, 672))
+        for n, picks in ((512, projection), (10240, ple_key), (248320, lm_head)):
             _, kernels = installed_rows(tables.GEMM_BF16, n, k)
             w = torch.randn(n, k, device="cuda", dtype=bf16) / 16
             for m, row in picks:
