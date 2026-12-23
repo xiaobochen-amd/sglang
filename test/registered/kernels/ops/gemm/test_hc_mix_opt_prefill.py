@@ -141,6 +141,9 @@ def test_matches_reference(rows):
         (1024, 128, 2),
         (HS, 192, 4),
         (HS, 256, 4),
+        # Above rank 320 with narrower K chunks.
+        (HS, 384, 4),
+        (2048, 512, 4),
     ],
 )
 def test_other_shapes(hs, r, hc, rows):

@@ -3,6 +3,8 @@ operands streamed into LDS by the Tensor Data Mover while the chunk before is co
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
@@ -40,6 +42,7 @@ def _down_chunk(
     N2: ttgl.constexpr,
     NI: ttgl.constexpr,
     PENDING: ttgl.constexpr,
+    BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     BLK: ttgl.constexpr,
     ACC: ttgl.constexpr,
@@ -64,10 +67,6 @@ def _down_chunk(
     x_buf.store((xf * (1.0 + norm_w)[None, :]).to(dt))
     OPA: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC, 8)
     OPB: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC, 8)
-    a = x_buf.load(layout=OPA)
-    acc1 = cdna5.wmma(a, w1_buf.permute([1, 0]).load(layout=OPB), acc1)
-    if N2 > 0:
-        acc2 = cdna5.wmma(a, w2_buf.permute([1, 0]).load(layout=OPB), acc2)
     if NI > 0:
         OPA_I: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC_I, 8)
         OPB_I: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC_I, 8)
@@ -78,7 +77,22 @@ def _down_chunk(
             mask=(ni < NI)[None, :],
             other=0.0,
         )
-        acc_i = cdna5.wmma(x_buf.load(layout=OPA_I), w_i, acc_i)
+    a = x_buf.load(layout=OPA)
+    if NI > 0:
+        a_i = x_buf.load(layout=OPA_I)
+    b1 = w1_buf.permute([1, 0]).load(layout=OPB)
+    if N2 > 0:
+        b2 = w2_buf.permute([1, 0]).load(layout=OPB)
+    if BLOCK_M > 32:
+        # The scheduler may not move the loads past it: next to their products, a wave
+        # would wait for LDS every four products. The loads' order matters for a 128-row
+        # block: it just fits the registers.
+        ttgl.barrier()
+    acc1 = cdna5.wmma(a, b1, acc1)
+    if N2 > 0:
+        acc2 = cdna5.wmma(a, b2, acc2)
+    if NI > 0:
+        acc_i = cdna5.wmma(a_i, w_i, acc_i)
     return acc1, acc2, acc_i, ss
 
 
@@ -245,6 +259,7 @@ def _hc_prefill_down_kernel(
             N2,
             NI,
             PENDING,
+            BLOCK_M,
             BLOCK_K,
             BLK,
             ACC,
@@ -273,6 +288,7 @@ def _hc_prefill_down_kernel(
             N2,
             NI,
             PENDING,
+            BLOCK_M,
             BLOCK_K,
             BLK,
             ACC,
@@ -435,6 +451,34 @@ def _warps_over(axis: int, warps: int) -> list:
     return [unit(1 << b) for b in range(warps.bit_length() - 1)]
 
 
+# Building layouts takes longer than launching with them: an eager prefill makes each once.
+@lru_cache(maxsize=None)
+def _down_layouts(block_m: int, block_k: int, n1: int, n2: int, warps: int) -> dict:
+    lanes_k = block_k // 8
+    return dict(
+        X_SMEM=_smem(block_m, block_k),
+        W1_SMEM=_smem(n1, block_k),
+        W2_SMEM=_smem(max(n2, 1), block_k),
+        BLK=ttgl.BlockedLayout([1, 8], [32 // lanes_k, lanes_k], [warps, 1], [1, 0]),
+        # Four warps along N, the rest along M; the inject columns over all rows' warps.
+        ACC=_wmma_layout(_warps_over(1, 4) + _warps_over(0, warps // 4)),
+        ACC_I=_wmma_layout(
+            (_warps_over(0, min(warps, block_m // 16)) + [[0, 0]] * 3)[:3]
+        ),
+    )
+
+
+@lru_cache(maxsize=None)
+def _up_layouts(block_m: int, block_j: int, block_r: int, hc: int, warps: int) -> dict:
+    warps_j = min(4, block_j // 16)
+    return dict(
+        T_SMEM=_smem(block_m, block_r),
+        W_SMEM=_smem(hc, block_j, block_r),
+        X_SMEM=_smem(hc, block_m, block_j),
+        ACC=_wmma_layout(_warps_over(1, warps_j) + _warps_over(0, warps // warps_j)),
+    )
+
+
 def launch_down(
     h,
     y,
@@ -460,7 +504,6 @@ def launch_down(
     rows = x.shape[0]
     ni = 0 if w_inject is None else hc
     warps = 8
-    lanes_k = block_k // 8
     _hc_prefill_down_kernel[(triton.cdiv(rows, block_m), hc * spb)](
         h,
         y,
@@ -490,15 +533,7 @@ def launch_down(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         NUM_BUFFERS=num_buffers,
-        X_SMEM=_smem(block_m, block_k),
-        W1_SMEM=_smem(n1, block_k),
-        W2_SMEM=_smem(max(n2, 1), block_k),
-        BLK=ttgl.BlockedLayout([1, 8], [32 // lanes_k, lanes_k], [warps, 1], [1, 0]),
-        # Four warps along N, the rest along M; the inject columns over all rows' warps.
-        ACC=_wmma_layout(_warps_over(1, 4) + _warps_over(0, warps // 4)),
-        ACC_I=_wmma_layout(
-            (_warps_over(0, min(warps, block_m // 16)) + [[0, 0]] * 3)[:3]
-        ),
+        **_down_layouts(block_m, block_k, n1, n2, warps),
         num_warps=warps,
     )
 
@@ -520,7 +555,6 @@ def launch_up(
     num_warps: int,
 ):
     rows, r = t.shape
-    warps_j = min(4, block_j // 16)
     _hc_prefill_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
         t,
         w_up,
@@ -539,11 +573,6 @@ def launch_up(
         BLOCK_J=block_j,
         BLOCK_R=block_r,
         NUM_BUFFERS=num_buffers,
-        T_SMEM=_smem(block_m, block_r),
-        W_SMEM=_smem(hc, block_j, block_r),
-        X_SMEM=_smem(hc, block_m, block_j),
-        ACC=_wmma_layout(
-            _warps_over(1, warps_j) + _warps_over(0, num_warps // warps_j)
-        ),
+        **_up_layouts(block_m, block_j, block_r, hc, num_warps),
         num_warps=num_warps,
     )

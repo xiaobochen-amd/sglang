@@ -20,7 +20,6 @@ import torch
 import triton
 import triton.language as tl
 
-_BLOCK_K = 128
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
 
@@ -90,13 +89,16 @@ def _split_rank(r: int) -> tuple[int, int]:
     return n1, r - n1
 
 
-def _down_tile(rows: int, hc: int, hs: int, wgps: int) -> tuple[int, int]:
+def _block_k(r: int) -> int:
+    """K columns of a chunk: the down kernel's buffers fit the LDS for 128 up to rank 320."""
+    return 128 if r <= 320 else 64
+
+
+def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[int, int]:
     """(row block, K splits per branch): the first tile that gives no WGP a second
     program. Deep row blocks reload the weights less often, so many rows take the last."""
     for block_m, spb in ((32, 4), (64, 4), (64, 2), (128, 2)):
-        splits_fit = (
-            hs % (spb * _BLOCK_K) == 0 and hs // (spb * _BLOCK_K) >= _NUM_BUFFERS
-        )
+        splits_fit = hs % (spb * block_k) == 0 and hs // (spb * block_k) >= _NUM_BUFFERS
         if splits_fit and triton.cdiv(rows, block_m) * hc * spb <= wgps:
             return block_m, spb
     return 128, 1
@@ -145,11 +147,10 @@ def hc_mix_opt_prefill_supported(
         and w_up.data_ptr() % 16 == 0
         and (inject_weight is None or inject_weight.shape == (hc, k))
         and hc in (2, 4)
-        and hs % _BLOCK_K == 0
-        and hs // _BLOCK_K >= _NUM_BUFFERS
+        and hs % 128 == 0
+        and hs // _block_k(r) >= _NUM_BUFFERS
         and r % _BLOCK_R == 0
-        # Beyond this rank the down kernel's buffers do not fit the LDS.
-        and r <= 320
+        and r <= 512
         and n2 & (n2 - 1) == 0
         and (
             pending is None or (_tdm_readable(pending[0]) and _tdm_readable(pending[1]))
@@ -175,7 +176,8 @@ def hc_mix_opt_prefill(
     ni = 0 if inject_weight is None else hc
     np_ = r + ni
     wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
-    down_m, spb = _down_tile(m, hc, hs, wgps)
+    block_k = _block_k(r)
+    down_m, spb = _down_tile(m, hc, hs, block_k, wgps)
     new = lambda shape, dtype: torch.empty(shape, dtype=dtype, device=x.device)
     part = new((m, hc * spb, np_), torch.float32)
     ss = new((m, hc * spb), torch.float32)
@@ -210,7 +212,7 @@ def hc_mix_opt_prefill(
         spb=spb,
         pending=pending is not None,
         block_m=down_m,
-        block_k=_BLOCK_K,
+        block_k=block_k,
         num_buffers=_NUM_BUFFERS,
     )
     red_m, red_r = 8 if spb == 4 else 16, 64
