@@ -2804,7 +2804,7 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
     # gfx1250, TP4 shapes: the target and draft-candidate LM head at 17..256 rows and the DFlash draft MLP at 17..128
     # rows on aiter's FlyDSL GEMM with at most one workgroup per CU (kernels/ops/gemm/tp4_flydsl_launches_gfx1250).
-    # Not measured yet.
+    # 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights; not measured in a server.
     SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)

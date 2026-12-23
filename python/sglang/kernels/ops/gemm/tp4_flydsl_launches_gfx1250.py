@@ -7,7 +7,9 @@ CUs, so eight of them start after the rest finished, and the 64-column one makes
 rows leaves 200 CUs idle, and at fewer rows its programs wait for two loads in flight. Here every weight row is in
 one N tile, no launch has more workgroups than CUs and the TDM keeps 2..7 K tiles in flight per workgroup.
 
-K is not split and runs in order. Not timed yet; the tiles follow aiter's own tuned rows of the nearest shapes.
+K is not split and runs in order. One MI455X, HBM-resident weights, us per call at 32 / 64 / 128 rows, before and with
+the first tiles of this table: head 71 -> 50, 92 -> 63, 114 -> 85; gate/up 35 -> 19, 37 -> 22, 83 -> 32; down 19 -> 14,
+29 -> 17, 27 -> 20.
 """
 
 from __future__ import annotations
@@ -32,14 +34,14 @@ def _launch(tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, bandwidth=False
 # Up to 16 rows the Triton head already reads the weight at the memory's rate.
 HEAD_MIN_ROWS = 17
 # Weight rows these tiles spread over at most 256 workgroups, K, and (largest row count, launch).
-HEAD_COLS, HEAD_K = range(256 * 192 + 1, 256 * 224 + 1), 8192
+HEAD_COLS, HEAD_K = range(256 * 192 + 1, 256 * 208 + 1), 8192
 HEAD_LAUNCHES = (
     (32, _launch(32, 256, 128, 1, 4, 4)),
-    (64, _launch(64, 256, 128, 1, 4, 3)),
-    (96, _launch(96, 224, 64, 2, 2, 4)),
+    (64, _launch(64, 224, 64, 2, 2, 5)),
+    (96, _launch(96, 224, 64, 2, 2, 5, bandwidth=True)),
     (128, _launch(128, 224, 64, 2, 2, 4)),
     (192, _launch(192, 224, 64, 2, 2, 4)),
-    (256, _launch(256, 224, 64, 2, 2, 4)),
+    (256, _launch(256, 208, 64, 4, 1, 4)),
 )
 # (N, K, largest row count of the bucket) -> launch.
 DRAFT_MLP_LAUNCHES = {
@@ -47,7 +49,7 @@ DRAFT_MLP_LAUNCHES = {
     (14336, 8192, 64): _launch(64, 64, 256, 4, 2, 4),
     (14336, 8192, 128): _launch(64, 128, 128, 2, 2, 6),
     (8192, 7168, 32): _launch(32, 32, 256, 1, 2, 8, bandwidth=True),
-    (8192, 7168, 64): _launch(64, 32, 256, 2, 1, 6),
+    (8192, 7168, 64): _launch(64, 32, 256, 2, 1, 6, bandwidth=True),
     (8192, 7168, 128): _launch(64, 64, 256, 4, 2, 4),
 }
 
