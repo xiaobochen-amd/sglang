@@ -29,6 +29,7 @@ from torch import nn
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as VERIFY_REDUCE_DEFERRAL,
 )
+from sglang.kernels.ops.gemm import tp4_flydsl_launches_gfx1250
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import LAYOUT as TILED_GEMM_LAYOUT
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     prepare_tiled_weight,
@@ -2668,6 +2669,10 @@ class MuseSparkTextForCausalLM(nn.Module):
                 "Muse MXFP4 experts: gfx1250 aiter A8W4 path (%d layers)",
                 len(moe_layers),
             )
+            if tp4_flydsl_launches_gfx1250.enabled():
+                logger.info(
+                    "Muse gfx1250: TP4 LM head and DFlash draft GEMMs on the FlyDSL launches"
+                )
             self.expert_placement = ExpertPlacement(moe_layers)
         elif mxfp4_moe.A4W4_ENABLED:
             experts = [
