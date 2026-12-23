@@ -7,8 +7,8 @@ their low parts and the queries form one 16-row block, so one WMMA chain project
 on all of them.
 
 Covers full windows of four tokens, bf16 states of 128 x 128 a head and 16-record rings
-with low parts. The committed history is added in fp32, low parts included; the Triton
-kernel adds it in bf16.
+with low parts. The committed history, at most 8 records between two folds, is added in
+fp32 from the high parts of the ring; the Triton kernel adds it in bf16.
 
 With the convolution, a wave filters the channels of its own heads and stores the verify
 window, but leaves the conv state to the commit: the value heads of a key head read the
@@ -164,7 +164,7 @@ def _rnorm(x):
 
 
 @gluon.jit
-def _verify_kernel(
+def _replayssm_verify_kernel(
     q,
     k,
     v,
@@ -271,9 +271,8 @@ def _verify_kernel(
     )
     state_buf = ttgl.allocate_shared_memory(dt, [N, N], STATE_SMEM)
     cdna5.tdm.async_load(state_desc, [0, 0], state_buf)
-    if ttgl.load(is_flush + replay_idx * stride_is_flush) != 0:
-        cdna5.tdm.async_wait(0)
-        return
+    # Read here, used at the stores: a branch would hold back the loads below.
+    pending = ttgl.load(is_flush + replay_idx * stride_is_flush) != 0
     n_history = ttgl.load(write_pos + replay_idx * stride_write_pos).to(ttgl.int32)
     base = ttgl.load(cache_base + replay_idx * stride_cache_base).to(ttgl.int32)
 
@@ -441,7 +440,6 @@ def _verify_kernel(
     out += exp_G[:, None] * hw_q
 
     # No masks from here on: a masked store waits for the address of the one before.
-    ttgl.store(p_o, out.to(o.dtype.element_ty))
     d_hi = d.to(dt)
     d_lo = (d - d_hi.to(f32)).to(dt)
     slot = i_hv * L + ((base + n_history + o_s) & (L - 1))
@@ -451,23 +449,26 @@ def _verify_kernel(
     p_g = g_cache + replay_idx * stride_g + slot
     p_hi = k_cache + replay_idx * stride_k_cache + i_h * L * N + o_k
     p_lo = k_low_cache + replay_idx * stride_k_low + i_h * L * N + o_k
-    # The commit folds early enough for the window to fit.
-    if n_history + S <= L:
-        ttgl.store(p_d, d_hi)
-        ttgl.store(p_d_low, d_lo)
-        ttgl.store(p_g, g)
-        if i_hv == i_h * R:
-            for t in ttgl.static_range(S):
-                at = ((base + n_history + t) & (L - 1)) * N
-                ttgl.store(p_hi + at, k_hi[t])
-                ttgl.store(p_lo + at, k_lo[t])
-    if CONV:
-        # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
-        columns: ttgl.constexpr = S + CW - 2
-        store_columns(p_window + c_v * columns, v_history, 1, columns, CHANNELS)
-        if i_hv == i_h * R:
-            store_columns(p_window + c_q * columns, q_history, 1, columns, CHANNELS)
-            store_columns(p_window + c_k * columns, k_history, 1, columns, CHANNELS)
+    # A row with a fold pending is left alone. The commit folds early enough
+    # for the window to fit.
+    if pending == 0:
+        ttgl.store(p_o, out.to(o.dtype.element_ty))
+        if n_history + S <= L:
+            ttgl.store(p_d, d_hi)
+            ttgl.store(p_d_low, d_lo)
+            ttgl.store(p_g, g)
+            if i_hv == i_h * R:
+                for t in ttgl.static_range(S):
+                    at = ((base + n_history + t) & (L - 1)) * N
+                    ttgl.store(p_hi + at, k_hi[t])
+                    ttgl.store(p_lo + at, k_lo[t])
+        if CONV:
+            # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
+            columns: ttgl.constexpr = S + CW - 2
+            store_columns(p_window + c_v * columns, v_history, 1, columns, CHANNELS)
+            if i_hv == i_h * R:
+                store_columns(p_window + c_q * columns, q_history, 1, columns, CHANNELS)
+                store_columns(p_window + c_k * columns, k_history, 1, columns, CHANNELS)
 
 
 class ConvInputs(NamedTuple):
@@ -508,7 +509,7 @@ def launch(
     """With ``conv``, q / k / v are neighbouring views of one packed projection from before
     the convolution."""
     value_heads = v.shape[1]
-    _verify_kernel[(query_start_loc.shape[0] - 1, value_heads)](
+    _replayssm_verify_kernel[(query_start_loc.shape[0] - 1, value_heads)](
         q,
         k,
         v,

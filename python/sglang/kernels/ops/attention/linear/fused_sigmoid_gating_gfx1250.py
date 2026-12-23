@@ -62,7 +62,7 @@ def _rnorm(x):
 
 
 @gluon.jit
-def _verify_kernel(
+def _snapshot_verify_kernel(
     A_log,
     dt_bias,
     q,
@@ -163,7 +163,7 @@ def launch(
     rows, value_heads = len(cu_seqlens) - 1, v.shape[2]
     # Smaller tiles while they still find idle SIMDs.
     block_v = 16 if rows <= 12 else 32
-    _verify_kernel[(HEAD_DIM // block_v, rows, value_heads)](
+    _snapshot_verify_kernel[(HEAD_DIM // block_v, rows, value_heads)](
         A_log,
         dt_bias,
         q,
