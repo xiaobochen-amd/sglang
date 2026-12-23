@@ -552,6 +552,32 @@ def _muse_verify_attention(
         )  # fmt: skip
         return True
     if "full_v2" in kernels and num_kv_heads in (2, 4) and k.stride() == v.stride():
+        if "full_v2_bal" in kernels and num_kv_heads == 4 and _is_gfx1250_device():
+            # gfx1250 TP4: the pair kernel's tiles on a length-balanced work list (equal key tiles per program
+            # instead of equal splits per request), Triton only
+            from sglang.kernels.ops.attention.gqa_verify_balanced_2kv import (
+                gqa_verify_balanced_2kv,
+                launch_for,
+                use_balanced_2kv,
+            )
+
+            if use_balanced_2kv(num_seqs, num_kv_heads):
+                if ("bal", num_seqs) not in _muse_verify_v2_logged:
+                    _muse_verify_v2_logged.add(("bal", num_seqs))
+                    logger.info(
+                        "Muse verify v2 balanced full layers: num_seqs=%d mode=%s launch=%s",
+                        num_seqs,
+                        "fp8" if "full_v2_fp8" in kernels else "exact",
+                        launch_for(num_seqs),
+                    )
+                _defer_or_merged(
+                    gqa_verify_balanced_2kv(
+                        q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale,
+                        defer_reduce=_VERIFY_REDUCE_DEFERRAL.requested, fp8="full_v2_fp8" in kernels,
+                    ),
+                    v_descale,
+                )  # fmt: skip
+                return True
         splits = pick_splits_v2(num_seqs, pairs=num_kv_heads // 2)
         v2_launch = {}
         if num_kv_heads == 4 and _is_gfx1250_device():
@@ -1248,6 +1274,8 @@ class AiterAttnBackend(AttentionBackend):
         )
         # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
         gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
+        # gfx1250 Triton kernel with the length-balanced work list (off by default)
+        gfx1250_only_verify = ("full_v2_bal",)
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1255,6 +1283,7 @@ class AiterAttnBackend(AttentionBackend):
                 ("swa_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_GQA),
                 ("full_v2", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_V2),
                 ("full_v2_fp8", envs.SGLANG_ROCM_MUSE_VERIFY_FP8),
+                ("full_v2_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED_GFX1250),
                 ("full_fly", envs.SGLANG_ROCM_MUSE_VERIFY_FLYDSL),
                 ("full_fly_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED),
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
@@ -1264,6 +1293,7 @@ class AiterAttnBackend(AttentionBackend):
             and self._use_unified_verify
             and env.get()
             and (name not in gfx950_only_verify or is_gfx95_supported())
+            and (name not in gfx1250_only_verify or is_gfx1250_supported())
         )
         if self.use_muse_attention_paths:
             logger.info(
