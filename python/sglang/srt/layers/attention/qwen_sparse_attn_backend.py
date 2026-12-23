@@ -42,6 +42,7 @@ from sglang.srt.layers.attention.qsa.prefill_tables import (
     build_qsa_prefill_tables,
 )
 from sglang.srt.layers.attention.qsa.sparse_attn import (
+    QSA_BLOCK_RATIO,
     pack_qsa_prefill_kv,
     qsa_token_rows,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -2090,6 +2091,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 out = out.view(q.shape)
             else:
                 out = None
+            # The indexer expands whole blocks; a KV shard's scratch has no pages.
+            whole_blocks = (
+                self.qsa_profile is not None
+                and self.compress_ratio == QSA_BLOCK_RATIO
+                and self._kv_shard_pool is None
+            )
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
                 kv_layer.key(),
@@ -2101,6 +2108,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
                 out=out,
+                page_size=pool.page_size if whole_blocks else None,
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -2802,6 +2810,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                page_size=pool.page_size,
             )
             return output.reshape(q.shape[0], -1)
 

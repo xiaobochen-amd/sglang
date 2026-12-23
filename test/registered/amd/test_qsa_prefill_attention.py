@@ -203,6 +203,93 @@ class TestQSASparsePrefillTDM(CustomTestCase):
                 self.assertEqual(spy.call_count, int(takes_tdm))
                 self.assertTrue(_bits_equal(got, _triton_at_tdm_tile(c)))
 
+    def test_whole_blocks_read_as_one_piece(self):
+        """The rows the indexer selects from a paged pool, from rows of one token on: the
+        bits of the kernel that looks up every token, or in few rows, which are split
+        and added up in another order, its values."""
+        blocks_tdm = sparse_attn._sparse_blocks_tdm_module()
+        launch = "launch_sparse_prefill_blocks_tdm"
+        fp8, bf16 = torch.float8_e4m3fn, torch.bfloat16
+        for seed, (entries, dtype, page_size, splits) in enumerate(
+            (
+                ([(0, 2600)], fp8, PAGE, 1),
+                ([(9000, 700), (0, 3), (2045, 900), (511, 1)], fp8, PAGE, 1),
+                ([(9000, 700), (30, 900)], bf16, PAGE, 1),
+                ([(9000, 300), (2045, 90), (0, 9)], fp8, PAGE, 2),
+                ([(9000, 40), (2, 8)], fp8, PAGE, 16),
+                ([(9000, 1)], fp8, PAGE, 16),
+                ([(0, 1)], fp8, PAGE, 16),
+                ([(9000, 700)], fp8, None, None),
+                ([(9000, 700)], fp8, 6, None),
+            )
+        ):
+            with self.subTest(entries=entries, dtype=dtype, page_size=page_size):
+                c = _block_case(entries, dtype, seed=seed)
+                with patch.object(
+                    blocks_tdm, launch, wraps=getattr(blocks_tdm, launch)
+                ) as spy:
+                    got = sparse_attn.sparse_gqa_paged_prefill_triton(
+                        **c, page_size=page_size
+                    )
+                self.assertEqual(spy.called, splits is not None)
+                with patch.object(
+                    sparse_attn, "_get_best_config", return_value=TDM_TILE
+                ):
+                    want = sparse_attn.sparse_gqa_paged_prefill_triton(**c)
+                self.assertFalse(torch.isnan(got.float()).any().item())
+                if splits is not None and splits > 1:
+                    self.assertEqual(spy.call_args.kwargs["out"].shape[2], splits)
+                    row_error = (got.float() - want.float()).norm(dim=(1, 2))
+                    row_error /= want.float().norm(dim=(1, 2))
+                    self.assertLess(row_error.max().item(), 1e-2)
+                else:
+                    self.assertTrue(_bits_equal(got, want))
+
+
+PAGE = 64
+
+
+def _block_case(entries, dtype, *, seed):
+    """entries: [(prefix, rows)] over a pool of pages in random order, with the rows the
+    indexer selects: whole blocks, then the tokens past the last one, then -1."""
+    from sglang.srt.layers.attention.qsa.kernel import triton_expand_qsa_block_indices
+
+    torch.manual_seed(seed)
+    lengths = [prefix + rows for prefix, rows in entries]
+    pages = [length // PAGE + 1 for length in lengths]
+    order = torch.randperm(sum(pages) + 8, device="cuda").to(torch.int32)
+    offsets = torch.arange(PAGE, dtype=torch.int32, device="cuda")
+    table = torch.zeros(
+        (len(entries), max(pages) * PAGE), dtype=torch.int32, device="cuda"
+    )
+    for i, own in enumerate(order[: sum(pages)].split(pages)):
+        table[i, : own.numel() * PAGE] = (own[:, None] * PAGE + offsets).flatten()
+    pool = order.numel() * PAGE
+    k, v = (
+        torch.randn((pool, KV_HEADS, HEAD_DIM), device="cuda").to(dtype)
+        for _ in range(2)
+    )
+    visible = torch.cat([torch.arange(p + 1, p + r + 1) for p, r in entries]).cuda()
+    blocks = visible // 4
+    pick = torch.rand((visible.numel(), int(blocks.max()) + TOPK // 4), device="cuda")
+    column = torch.arange(pick.shape[1], device="cuda")[None]
+    pick = pick.masked_fill_(column >= blocks[:, None], 2)
+    pick = pick.topk(TOPK // 4, dim=1, largest=False)
+    pick = torch.where(pick.values < 1, pick.indices, -1).to(torch.int32)
+    news = torch.tensor([rows for _, rows in entries])
+    total = torch.tensor(lengths).repeat_interleave(news).to(torch.int32).cuda()
+    return dict(
+        q=torch.randn((visible.numel(), Q_HEADS, HEAD_DIM), device="cuda").bfloat16(),
+        k_cache=k,
+        v_cache=v,
+        slot_table=table,
+        indices=triton_expand_qsa_block_indices(pick, visible - 1, total, 4, TOPK),
+        cu_q=F.pad(news.cumsum(0), (1, 0)).to(torch.int32).cuda(),
+        kv_lens=torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        scale=SCALE,
+        max_q=int(news.max()),
+    )
+
 
 def _qkv(tokens, heads, kv_heads, pad, seed):
     """q_gate and k as the model gets them: column slices of the qkv projection."""
