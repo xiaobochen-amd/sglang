@@ -2802,6 +2802,10 @@ class Envs:
     # (rocm_muse_spark/configs/gfx1250_tp4_ep4_a8w4_fmoe.csv), any other value is the path of a CSV in the same
     # format. aiter caches the rows per process: a change needs a fresh server.
     SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
+    # gfx1250, TP4 shapes: the target and draft-candidate LM head at 17..256 rows and the DFlash draft MLP at 17..128
+    # rows on aiter's FlyDSL GEMM with at most one workgroup per CU (kernels/ops/gemm/tp4_flydsl_launches_gfx1250).
+    # Not measured yet.
+    SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the

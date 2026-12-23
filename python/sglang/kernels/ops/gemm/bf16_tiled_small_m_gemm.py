@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm import tp4_flydsl_launches_gfx1250 as tp4_launches
+
 MIN_M = 17
 MAX_M = 64
 
@@ -259,6 +261,11 @@ try:
         torch.cuda.is_available()
         and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
     ):
+        if tp4_launches.enabled():
+            FLYDSL.update(
+                (shape, (torch.bfloat16, launch))
+                for shape, launch in tp4_launches.DRAFT_MLP_LAUNCHES.items()
+            )
         ROW_MAJOR.update(_GFX1250_ROW_MAJOR)
         ROW_MAJOR_ROT.update(_GFX1250_ROW_MAJOR_ROT)
         # The TP4 attention O projection [8192, 2048] at 65..128 rows runs faster on aiter's tgemm (6.1-7.3 us)

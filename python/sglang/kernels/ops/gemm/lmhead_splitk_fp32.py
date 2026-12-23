@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.tp4_flydsl_launches_gfx1250 import head_launch
+
 
 @triton.jit
 def _lmhead_partial(
@@ -196,6 +198,11 @@ def lmhead_fp32(
     """``x @ w.T`` with FP32 accumulate, stored as ``out_dtype`` (FP32 for the head, BF16 for the DFlash candidates)."""
     m, k = x.shape
     n = w.shape[0]
+    launch = head_launch(m, n, k) if cfg is None else None
+    if launch is not None:
+        from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
+
+        return gemm_a16w16(x, w, dtype=out_dtype, **launch)
     if m > MAX_M:
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
