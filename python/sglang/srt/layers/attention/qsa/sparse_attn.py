@@ -157,6 +157,8 @@ def sparse_gqa_fwd_interface_triton(q, k, v, max_seqlen_k, indices, cu_seqlens, 
     block_m = max(16, triton.next_power_of_2(group_size))
     out = torch.empty_like(q)
     if _use_sparse_prefill_tdm(q, k, v, out, indices, fresh=True):
+        # One build whatever the dtype of the caller's bounds.
+        cu_seqlens = cu_seqlens.to(torch.int32)
         return _sparse_prefill_tdm_module().sparse_prefill_tdm(
             q, k, v, out, indices, cu_seqlens, None, scale, max_q=max_seqlen_k
         )
@@ -1346,6 +1348,8 @@ def sparse_gqa_paged_prefill_triton(
     if _use_sparse_prefill_blocks_tdm(
         q, k_cache, v_cache, out, slot_table, indices, page_size
     ):
+        # One build for each number of splits whatever the dtype of the caller's bounds.
+        cu_q, kv_lens = cu_q.to(torch.int32), kv_lens.to(torch.int32)
         return _launch_blocks_tdm(
             _sparse_blocks_tdm_module().launch_sparse_prefill_blocks_tdm,
             (q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale),
@@ -1414,6 +1418,58 @@ def sparse_gqa_paged_prefill_triton(
         num_stages=stages,
     )
     return out
+
+
+def prewarm_sparse_prefill(k_cache, v_cache, *, num_q_heads, scale, page_size) -> int:
+    """Launch once every build of the gfx1250 prefill attention that a batch can ask
+    for: selected blocks of a cached context in each number of splits, and fresh prompts
+    in each tile. Graph capture runs fresh prompts only, so the builds for a cached
+    context would come while serving. Decode needs no prewarm: block rows exist only in
+    graphs, whose capture builds them. Reads the pool, writes nothing to it. Returns the
+    number of launches."""
+    if not _is_gfx1250() or is_batch_invariant_mode_enabled():
+        return 0
+    device = k_cache.device
+    num_kv_heads, head_dim = k_cache.shape[1:]
+
+    def batch(rows):
+        q = torch.zeros(
+            (rows, num_q_heads, head_dim), dtype=torch.bfloat16, device=device
+        )
+        indices = torch.zeros((rows, 2051), dtype=torch.int32, device=device)
+        return q, indices, torch.tensor([0, rows], dtype=torch.int32, device=device)
+
+    launches = 0
+    tdm = _sparse_blocks_tdm_module()
+    for rows in tdm.rows_for_every_block_split(k_cache) if tdm is not None else ():
+        q, indices, cu_q = batch(rows)
+        table = torch.zeros((1, rows), dtype=torch.int32, device=device)
+        if not _use_sparse_prefill_blocks_tdm(
+            q, k_cache, v_cache, q, table, indices, page_size
+        ):
+            break
+        # A tensor of its own: Triton builds for the alignment of a pointer, too.
+        kv_lens = torch.tensor([rows], dtype=torch.int32, device=device)
+        sparse_gqa_paged_prefill_triton(
+            q,
+            k_cache,
+            v_cache,
+            table,
+            indices,
+            cu_q,
+            kv_lens,
+            scale,
+            max_q=rows,
+            page_size=page_size,
+        )
+        launches += 1
+    tiles = [rows for rows, _ in _config_table(True) if rows < _TDM_MIN_FRESH_ROWS]
+    for rows in (*tiles, _TDM_MIN_FRESH_ROWS - 1, _TDM_MIN_FRESH_ROWS):
+        q, indices, cu_q = batch(rows)
+        k = torch.zeros((rows, num_kv_heads, head_dim), dtype=q.dtype, device=device)
+        sparse_gqa_fwd_interface_triton(q, k, k, rows, indices, cu_q, scale)
+        launches += 1
+    return launches
 
 
 @triton.jit

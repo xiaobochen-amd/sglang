@@ -16,6 +16,7 @@ last CTAs, an odd token stride, and below its threshold.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -279,6 +280,7 @@ class TestQSASparsePrefillTDM(CustomTestCase):
 
 FRESH_TILE = (32, 1, 2)
 PAGE = 64
+DEVICE = "cuda"
 
 
 def _block_case(entries, dtype, *, seed):
@@ -343,6 +345,157 @@ def _fresh_case(news, *, seed):
     q = torch.randn((rows, Q_HEADS, HEAD_DIM), device="cuda").to(torch.bfloat16)
     bounds = F.pad(torch.tensor(news).cumsum(0), (1, 0)).to(torch.int32).cuda()
     return q, k, v, max(news), indices, bounds, SCALE
+
+
+_ATTENTION_KERNELS = (
+    "_sparse_blocks_tdm_kernel",
+    "_sparse_gqa_decode_combine",
+    "_sparse_prefill_tdm_kernel",
+)
+_MOST = 16384
+
+
+def _serving_backend(kv_dtype):
+    """A QSA backend over an empty pool, and the attention layer it serves."""
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QwenSparseAttnBackend,
+    )
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.test.mem_cache_utils import routed
+
+    kv = torch.zeros((PAGE, KV_HEADS, HEAD_DIM), dtype=kv_dtype, device=DEVICE)
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(
+        SimpleNamespace(
+            get_key_buffer=lambda layer_id: kv,
+            get_value_buffer=lambda layer_id: kv,
+            set_kv_buffer=lambda *args: None,
+            page_size=PAGE,
+        )
+    )
+    backend.qsa_profile = SimpleNamespace(block_topk=TOPK // 4)
+    backend.compress_ratio = 4
+    backend.req_to_token_pool = SimpleNamespace(
+        req_to_token=torch.zeros((17, _MOST + 64), dtype=torch.int32, device=DEVICE)
+    )
+    attention = RadixAttention(
+        num_heads=Q_HEADS,
+        head_dim=HEAD_DIM,
+        scaling=SCALE,
+        num_kv_heads=KV_HEADS,
+        layer_id=0,
+    )
+    return backend, attention
+
+
+def _forward_extend(backend, attention, *, rows, prefix):
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    requests = min(rows, 1 + rows % 17)
+    news = [rows - requests + 1] + [1] * (requests - 1)
+    lengths = [prefix + n for n in news]
+
+    def empty(*shape, dtype=torch.bfloat16):
+        return torch.empty((rows, *shape), dtype=dtype, device=DEVICE)
+
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        token_to_kv_pool=backend.token_to_kv_pool,
+        out_cache_loc=None,
+        extend_seq_lens=torch.tensor(news, dtype=torch.int32),
+        extend_seq_lens_cpu=news,
+        seq_lens=torch.tensor(lengths),
+        seq_lens_cpu=lengths,
+        req_pool_indices=torch.arange(requests, device=DEVICE),
+    )
+    backend.forward_extend(
+        empty(Q_HEADS * HEAD_DIM),
+        empty(KV_HEADS, HEAD_DIM),
+        empty(KV_HEADS, HEAD_DIM),
+        attention,
+        batch,
+        topk_indices=empty(TOPK + 3, dtype=torch.int32),
+    )
+
+
+class _Builds:
+    """Within ``recorded``, Triton launches only leave the key of the build they need."""
+
+    def __init__(self):
+        self.keys = set()
+
+    def recorded(self):
+        from triton.runtime import jit
+
+        def run(kernel, *args, grid, warmup, **kwargs):
+            device = jit.driver.active.get_current_device()
+            _, key_cache, _, _, binder = kernel.device_caches[device]
+            _, specialization, options = binder(*args, **kwargs)
+            key = jit.compute_cache_key(key_cache, specialization, options)
+            self.keys.add((kernel.fn.__name__, key))
+
+        return patch.object(jit.JITFunction, "run", run)
+
+
+@unittest.skipUnless(
+    _gfx1250() and sparse_attn._sparse_blocks_tdm_module() is not None,
+    "gfx1250 with Gluon's cdna5 ops",
+)
+class TestQSASparsePrefillPrewarm(CustomTestCase):
+    """A build made while serving stalls every request for more than a second."""
+
+    def _check(self, at_init, serving):
+        asked = {build for build in serving.keys if build[0] in _ATTENTION_KERNELS}
+        self.assertEqual(asked - at_init.keys, set())
+        # Every number of splits was asked for.
+        names = [name for name, _ in asked]
+        self.assertEqual(names.count("_sparse_blocks_tdm_kernel"), 5)
+
+    def test_every_number_of_rows(self):
+        """Behind a cached prefix and without one, in batches whose number of requests,
+        slot table, and dtype and alignment of the bounds change too."""
+        q = torch.empty((_MOST, Q_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=DEVICE)
+        fresh = torch.empty((_MOST, KV_HEADS, HEAD_DIM), dtype=q.dtype, device=DEVICE)
+        indices = torch.empty((_MOST, TOPK + 3), dtype=torch.int32, device=DEVICE)
+        bounds = [
+            torch.empty(32, dtype=dtype, device=DEVICE)[start:]
+            for dtype in (torch.int32, torch.int64)
+            for start in (0, 1)
+        ]
+        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            backend, attention = _serving_backend(kv_dtype)
+            pool = backend.token_to_kv_pool.layer_router.read(0).key()
+            at_init, serving = _Builds(), _Builds()
+            with at_init.recorded():
+                backend.prewarm_prefill_kernels(torch.nn.ModuleList([attention]))
+            with serving.recorded():
+                for rows in range(1, _MOST + 1):
+                    requests, lens = 1 + rows % 17, bounds[rows % 4]
+                    table = indices[:requests, : 1 + rows % 2050]
+                    x = (q[:rows], pool, pool, table, indices[:rows])
+                    x += (lens[: requests + 1], lens[:requests], SCALE)
+                    sparse_attn.sparse_gqa_paged_prefill_triton(
+                        *x, max_q=rows, page_size=PAGE
+                    )
+                    k, tokens = fresh[:rows], indices[:rows]
+                    x = (q[:rows], k, k, rows, tokens, lens[: requests + 1], SCALE)
+                    sparse_attn.sparse_gqa_fwd_interface_triton(*x)
+            with self.subTest(kv_dtype=kv_dtype):
+                self._check(at_init, serving)
+
+    def test_the_calls_of_the_backend(self):
+        limits = [2**i + j for i in range(14) for j in (-1, 0, 1)]
+        for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
+            backend, attention = _serving_backend(kv_dtype)
+            at_init, serving = _Builds(), _Builds()
+            with at_init.recorded():
+                backend.prewarm_prefill_kernels(torch.nn.ModuleList([attention]))
+            with serving.recorded():
+                for rows in (*limits[1:], 777, 5001, _MOST):
+                    for prefix in (rows % 50 + 1, 0):
+                        _forward_extend(backend, attention, rows=rows, prefix=prefix)
+            with self.subTest(kv_dtype=kv_dtype):
+                self._check(at_init, serving)
 
 
 def _qkv(tokens, heads, kv_heads, pad, seed):

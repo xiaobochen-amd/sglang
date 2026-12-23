@@ -29,6 +29,7 @@ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
@@ -302,6 +303,16 @@ class BaseRunner(ABC):
             )
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
+
+        if is_qwen_qsa(mr.model_config.hf_config):
+            from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+                prewarm_qsa_prefill_kernels,
+            )
+
+            with torch.inference_mode():
+                prewarm_qsa_prefill_kernels(
+                    attn_backend=mr.attn_backend, model=mr.model
+                )
 
         if should_run_flashinfer_tuning_pass(self.model_runner):
             buffers, batch_size = self._autotune_buffers()

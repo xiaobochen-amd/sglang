@@ -30,9 +30,12 @@ MIN_DECODE_ROW_BYTES = 24
 _NEG_INF = gl.constexpr(float("-inf"))
 
 
-# Sizes that change from batch to batch: a build for each kind of value would compile
-# while serving.
-@gluon.jit(do_not_specialize=["slot_tables", "sr_m"])
+# Sizes and alignments that change from batch to batch: a build for each kind of value
+# would compile while serving.
+@gluon.jit(
+    do_not_specialize=["slot_tables", "sr_m"],
+    do_not_specialize_on_alignment=["req_to_token", "row_req", "seq_lens"],
+)
 def _sparse_blocks_tdm_kernel(
     q_ptr,
     k_ptr,
@@ -270,6 +273,17 @@ def sparse_block_splits(rows: int, k_cache: torch.Tensor) -> int:
     ):
         splits //= 2
     return splits
+
+
+def rows_for_every_block_split(k_cache: torch.Tensor) -> list[int]:
+    """A number of rows for each number of splits ``sparse_block_splits`` can return."""
+    programs = _CU_PROGRAM_BYTES * _num_cus(k_cache.device.index)
+    programs //= k_cache.element_size()
+    rows, splits = [programs // 2 + 1], 2
+    while splits <= _MAX_SPLITS:
+        rows.append(max(programs // splits, 1))
+        splits *= 2
+    return rows
 
 
 def sparse_blocks_tdm_supported(q, k_cache, v_cache, req_to_token, blocks) -> bool:

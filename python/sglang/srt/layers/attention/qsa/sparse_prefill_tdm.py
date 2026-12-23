@@ -41,9 +41,12 @@ def _load_slots(idx_row, cols, topk, PARTIAL: gl.constexpr):
     return gl.load(idx_row + cols)
 
 
-# The rows of a batch of fresh prompts: a build for each kind of number would compile
-# while serving.
-@gluon.jit(do_not_specialize=["num_slots"])
+# The rows of a batch of fresh prompts and the alignment of its bounds: a build for each
+# kind of value would compile while serving.
+@gluon.jit(
+    do_not_specialize=["num_slots"],
+    do_not_specialize_on_alignment=["cu_q", "kv_lens"],
+)
 def _sparse_prefill_tdm_kernel(
     q_ptr,
     k_ptr,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from copy import copy
 from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
@@ -44,6 +45,7 @@ from sglang.srt.layers.attention.qsa.prefill_tables import (
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     QSA_BLOCK_RATIO,
     pack_qsa_prefill_kv,
+    prewarm_sparse_prefill,
     qsa_token_rows,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
@@ -1148,6 +1150,45 @@ class QwenSparseAttnBackend(AttentionBackend):
     @property
     def verify_mask(self) -> Optional[VerifyMask]:
         return self._verify_mask
+
+    def prewarm_prefill_kernels(self, model: torch.nn.Module) -> None:
+        """Build the prefill attention kernels serving can reach, for the model's
+        attention geometry, before the first batch needs them."""
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        pool = self.token_to_kv_pool
+        if (
+            pool is None
+            or self.qsa_profile is None
+            or self.compress_ratio != QSA_BLOCK_RATIO
+            or self._kv_shard_pool is not None
+        ):
+            return
+        # One layer of each geometry: the pool lays out all of its layers alike.
+        layers = {
+            (layer.tp_q_head_num, layer.scaling): layer.layer_id
+            for layer in model.modules()
+            if isinstance(layer, RadixAttention)
+        }
+        tic = time.perf_counter()
+        launches = 0
+        for (num_q_heads, scale), layer_id in layers.items():
+            if self._fp4_kv(layer_id) is not None:
+                continue
+            kv = pool.layer_router.read(layer_id)
+            launches += prewarm_sparse_prefill(
+                kv.key(),
+                kv.value(),
+                num_q_heads=num_q_heads,
+                scale=scale,
+                page_size=pool.page_size,
+            )
+        if launches:
+            logger.info(
+                "Prewarmed QSA sparse prefill with %d launches in %.1f s",
+                launches,
+                time.perf_counter() - tic,
+            )
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         if self.device is None:
@@ -3185,6 +3226,23 @@ class QwenSparseMultiStepDraftBackend:
 
     def init_forward_metadata_in_graph(self, forward_batch) -> None:
         pass
+
+
+def prewarm_qsa_prefill_kernels(
+    *, attn_backend: AttentionBackend, model: torch.nn.Module
+) -> None:
+    """Prewarm the sparse prefill attention behind a runner's attention backend."""
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if isinstance(attn_backend, HybridLinearAttnBackend):
+        attn_backend = attn_backend.full_attn_backend
+    if isinstance(attn_backend, QwenSparseAttnBackend):
+        attn_backend.prewarm_prefill_kernels(model)
 
 
 __all__ = [
