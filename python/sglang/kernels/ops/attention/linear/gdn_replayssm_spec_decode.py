@@ -40,7 +40,6 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
-import importlib
 from types import ModuleType
 from typing import NamedTuple
 
@@ -49,7 +48,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
-from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
 _IS_GFX95 = is_gfx95_supported()
@@ -109,17 +108,8 @@ def _use_row_commit(checkpoint_state, d_cache, K) -> bool:
     )
 
 
-@functools.lru_cache(maxsize=1)
 def _gfx1250_verify() -> ModuleType | None:
-    """The Gluon verify, or None on another GPU or a Triton without the ops it needs."""
-    if not (torch.version.hip is not None and is_gfx1250_supported()):
-        return None
-    try:
-        return importlib.import_module(
-            "sglang.kernels.ops.attention.linear.gdn_replayssm_verify_gfx1250"
-        )
-    except ImportError:
-        return None
+    return gfx1250_kernels("gdn_replayssm_verify_gfx1250", "attention.linear")
 
 
 class _TiledCommitLaunch(NamedTuple):
