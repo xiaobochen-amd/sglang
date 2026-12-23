@@ -10,7 +10,11 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import exp, safe_exp
-from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
+from sglang.kernels.ops.attention.fla.utils import (
+    check_shared_mem,
+    gfx1250_kernels,
+    is_nvidia_hopper,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx1250_supported, use_gfx115_kernels
 
@@ -288,10 +292,9 @@ def chunk_fwd_o(
     use_grouped = output_indices is None and _use_grouped_three_head(
         q, k, v, h, g, cu_seqlens, chunk_size, NT
     )
-    if use_grouped and is_gfx1250_supported():
-        from sglang.kernels.ops.attention.fla import chunk_o_gfx1250
-
-        chunk_o_gfx1250.launch(
+    gluon = gfx1250_kernels("chunk_o_gfx1250") if use_grouped else None
+    if gluon is not None:
+        gluon.launch(
             q=q,
             k=k,
             v=v,
@@ -304,7 +307,9 @@ def chunk_fwd_o(
             chunk_size=chunk_size,
         )
     elif use_grouped:
-        chunk_fwd_kernel_o_grouped_three_head[(triton.cdiv(V, 64), 16, NT)](
+        # (value columns a program, warps, stages)
+        bv, warps, stages = (128, 8, 2) if is_gfx1250_supported() else (64, 4, 1)
+        chunk_fwd_kernel_o_grouped_three_head[(triton.cdiv(V, bv), 16, NT)](
             q,
             k,
             v,
@@ -317,9 +322,9 @@ def chunk_fwd_o(
             T=T,
             BT=BT,
             BK=64,
-            BV=64,
-            num_warps=4,
-            num_stages=1,
+            BV=bv,
+            num_warps=warps,
+            num_stages=stages,
         )
     else:
 

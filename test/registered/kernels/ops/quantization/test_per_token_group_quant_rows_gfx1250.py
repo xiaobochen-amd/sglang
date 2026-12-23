@@ -31,8 +31,8 @@ def _tokens(rows: int, columns: int) -> torch.Tensor:
     return x
 
 
-# in_proj and qkv_proj, out_proj, a power of two, an uneven rest
-@pytest.mark.parametrize("columns", [2560, 6144, 1024, 1300])
+# in_proj and qkv_proj, out_proj, a power of two, a rest that needs padding
+@pytest.mark.parametrize("columns", [2560, 6144, 1024, 1344])
 @pytest.mark.parametrize("rows", [MIN_GROUPS, MIN_GROUPS + 1, 16384])
 def test_rows_kernel_has_the_bits_of_the_group_kernel(rows: int, columns: int) -> None:
     x = _tokens(rows, columns)
@@ -47,6 +47,17 @@ def test_rows_kernel_has_the_bits_of_the_group_kernel(rows: int, columns: int) -
         q0, scale0 = fp8_kernel.per_token_group_quant_fp8(x, group_size=columns)
     assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8))
     assert torch.equal(scale, scale0)
+
+
+@pytest.mark.parametrize(
+    "rows, columns", [(MIN_GROUPS - 1, 2560), (MIN_GROUPS, 3000), (MIN_GROUPS, 6208)]
+)
+def test_other_batches_keep_the_group_kernel(rows: int, columns: int) -> None:
+    x = _tokens(rows, columns)
+    with patch.object(fp8_kernel, "_per_token_group_quant_8bit_rows") as rows_kernel:
+        q, scale = fp8_kernel.per_token_group_quant_fp8(x, group_size=columns)
+    assert not rows_kernel.mock_calls
+    assert scale[rows // 2] < 1e-9 and q[rows // 2].eq(0).all()
 
 
 def test_gdn_input_projections_share_one_quantization() -> None:

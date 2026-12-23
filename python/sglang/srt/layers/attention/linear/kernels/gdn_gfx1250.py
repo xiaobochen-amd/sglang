@@ -24,14 +24,13 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.fla import chunk_o_gfx1250
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from sglang.kernels.ops.attention.fla.chunk_fwd import _MERGE_DOT_PRECISION as _PREC
 from sglang.kernels.ops.attention.fla.chunk_fwd import chunk_gated_delta_rule_fwd_intra
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.op import safe_exp
-from sglang.kernels.ops.attention.fla.utils import has_packed_slots
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels, has_packed_slots
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
     _gdn_gating_values,
     fused_gdn_gating,
@@ -528,7 +527,7 @@ def _state_then_output(
     )
     if o is None:
         o = torch.empty_like(v_new)
-    chunk_o_gfx1250.launch(
+    gfx1250_kernels("chunk_o_gfx1250").launch(
         q=q,
         k=k,
         v=v_new,
@@ -563,8 +562,9 @@ def chunk_gated_delta_rule_gfx1250(
     dt_bias), use_qk_l2norm_in_kernel=True) for the inputs Gfx1250GDNKernel checks."""
     chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
     g, beta = gdn_gate_cumsum(A_log, a, b, dt_bias, cu_seqlens, chunk_indices)
-    split = len(chunk_indices) >= _SPLIT_MIN_CHUNKS
-    split_output = split and v.shape[2] == chunk_o_gfx1250.HEADS_PER_KEY * k.shape[2]
+    output_kernel = gfx1250_kernels("chunk_o_gfx1250")
+    split = output_kernel is not None and len(chunk_indices) >= _SPLIT_MIN_CHUNKS
+    split_output = split and v.shape[2] == output_kernel.HEADS_PER_KEY * k.shape[2]
     if split_output:
         q, k = l2norm_fwd(q), l2norm_fwd(k)
     else:

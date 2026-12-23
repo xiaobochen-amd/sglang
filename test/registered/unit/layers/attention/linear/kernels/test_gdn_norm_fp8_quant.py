@@ -3,6 +3,7 @@
 followed by per_token_group_quant_fp8, up to rare rounding ties (the token block reduces
 in another layout): at most one FP8 step on at most 1e-4 of the elements."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm, _layer_norm_fwd
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen3_5
@@ -56,6 +58,17 @@ def test_fused_quant_equals_norm_then_quant(t: int) -> None:
     one_step = diff <= torch.maximum(a.abs(), b.abs()) / 8 + 2.0**-9
     assert bool(one_step.all())
     assert int((diff > 0).sum()) <= max(1, int(1e-4 * diff.numel()))
+
+
+@pytest.mark.skipif(not is_gfx1250_supported(), reason="kernel for gfx1250")
+def test_triton_without_cdna5_keeps_the_triton_fold() -> None:
+    gfx1250_kernels.cache_clear()
+    try:
+        with patch.dict(sys.modules, {layernorm_gated_gfx1250.__name__: None}):
+            test_fused_quant_equals_norm_then_quant(40)
+            assert gfx1250_kernels("layernorm_gated_gfx1250") is None
+    finally:
+        gfx1250_kernels.cache_clear()
 
 
 @pytest.mark.skipif(not is_gfx1250_supported(), reason="kernel for gfx1250")

@@ -401,6 +401,9 @@ def _per_token_group_quant_8bit_rows(
 # Groups from which gfx1250 runs _per_token_group_quant_8bit_rows. Measured; with fewer
 # groups a program each finds a free CU and is as fast.
 _GFX1250_ROWS_MIN_GROUPS = 2048
+# The widest group for which its one warp needs at most 512 registers a lane. Measured, as
+# is the multiple of 64: with other widths most rows start inside a cache line.
+_GFX1250_ROWS_MAX_GROUP = 6144
 
 
 @triton.jit
@@ -543,7 +546,12 @@ def _per_token_group_quant_8bit_raw(
             num_stages=num_stages,
             SCALE_UE8M0=scale_ue8m0,
         )
-    elif _is_gfx1250 and M >= _GFX1250_ROWS_MIN_GROUPS and N > 1:
+    elif (
+        _is_gfx1250
+        and M >= _GFX1250_ROWS_MIN_GROUPS
+        and N <= _GFX1250_ROWS_MAX_GROUP
+        and N % 64 == 0
+    ):
         assert not scale_ue8m0
         tile_a = triton.next_power_of_2(N + 1) // 2
         rest = N - tile_a

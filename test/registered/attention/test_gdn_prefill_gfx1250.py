@@ -9,6 +9,7 @@ current default.
 """
 
 import contextlib
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,7 +25,9 @@ from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_indices,
     prepare_chunk_offsets,
 )
+from sglang.kernels.ops.attention.fla.kda import chunk_kda
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
@@ -91,6 +94,25 @@ def _gates(x):
 
 def _pinned_output_kernel():
     return patch.object(chunk_o, "_use_grouped_three_head", lambda *a, **kw: False)
+
+
+@contextlib.contextmanager
+def _triton_without_cdna5():
+    """The kernel modules that import Gluon's cdna5 cannot be imported."""
+    modules = (
+        chunk_delta_h_gfx1250,
+        chunk_fwd_gfx1250,
+        chunk_o_gfx1250,
+        wy_fast_gfx1250,
+    )
+    gfx1250_kernels.cache_clear()
+    try:
+        with patch.dict(sys.modules, {module.__name__: None for module in modules}):
+            for module in modules:
+                assert gfx1250_kernels(module.__name__.rpartition(".")[2]) is None
+            yield
+    finally:
+        gfx1250_kernels.cache_clear()
 
 
 def _error(got, want):
@@ -408,6 +430,66 @@ class TestGfx1250GDNPrefill(CustomTestCase):
             with self.subTest(missing=name):
                 with patch.object(target, name, SimpleNamespace()):
                     self.assertIs(type(extend_kernel()), TritonGDNKernel)
+
+    def test_triton_without_cdna5_keeps_the_triton_kernels(self):
+        """The same states bit for bit, and the same outputs up to the order in which the
+        grouped Triton output kernel adds."""
+
+        def fused(x, state):
+            return gdn_gfx1250.Gfx1250GDNKernel().extend(
+                x.q,
+                x.k,
+                x.v,
+                g=None,
+                beta=None,
+                ssm_states=state,
+                cache_indices=x.idx,
+                query_start_loc=x.cu,
+                **_gates(x),
+            )[0]
+
+        def triton(x, state):
+            g, beta = fused_gdn_gating(x.A_log, x.a, x.b, x.dt_bias)
+            return TritonGDNKernel().extend(
+                x.q,
+                x.k,
+                x.v,
+                g=g,
+                beta=beta,
+                ssm_states=state,
+                cache_indices=x.idx,
+                query_start_loc=x.cu,
+            )[0]
+
+        def kda(x, state):
+            kda_state = state[:, :HK].contiguous()
+            o = chunk_kda(
+                q=x.q[:, :, :HK],
+                k=x.k,
+                v=x.v[:, :, :HK],
+                g=-x.k.abs(),
+                beta=x.b[None, :, :HK].sigmoid(),
+                initial_state=kda_state,
+                initial_state_indices=x.idx.to(torch.int32),
+                use_qk_l2norm_in_kernel=True,
+                cu_seqlens=x.cu,
+            )
+            state[:, :HK] = kda_state
+            return o
+
+        for extend in (fused, triton, kda):
+            for lens in ((65, 100), LONG[1]):
+                with self.subTest(extend.__name__, tokens=sum(lens)):
+                    x = _inputs(lens)
+                    results = []
+                    for hidden in (_triton_without_cdna5(), contextlib.nullcontext()):
+                        state = x.pool.clone()
+                        with hidden:
+                            results.append((extend(x, state), state))
+                    (got, got_state), (want, want_state) = results
+                    self.assertFalse(torch.equal(want_state, x.pool))
+                    self.assertTrue(torch.equal(got_state, want_state))
+                    self.assertLess(_error(got, want.double()), 1e-5)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
-from sglang.srt.utils import is_gfx1250_supported, use_gfx115_kernels
+from sglang.kernels.ops.attention.fla.utils import gfx1250_kernels
+from sglang.srt.utils import use_gfx115_kernels
 
 
 # @triton.autotune(
@@ -127,24 +128,22 @@ def recompute_w_u_fwd(
     assert v.stride(-1) == 1 and (B == 1 or v.is_contiguous())
     u = torch.empty(v.shape, dtype=v.dtype, device=v.device)
     w = k.new_empty(B, T, H, K)
-    if is_gfx1250_supported():
-        from sglang.kernels.ops.attention.fla import wy_fast_gfx1250
-
-        if wy_fast_gfx1250.supports(
-            k=k, v=v, beta=beta, g_cumsum=g_cumsum, A=A, cu_seqlens=cu_seqlens
-        ):
-            wy_fast_gfx1250.launch(
-                k=k,
-                v=v,
-                beta=beta,
-                w=w,
-                u=u,
-                A=A,
-                g_cumsum=g_cumsum,
-                cu_seqlens=cu_seqlens,
-                chunk_indices=chunk_indices,
-            )
-            return w, u
+    gluon = gfx1250_kernels("wy_fast_gfx1250")
+    if gluon is not None and gluon.supports(
+        k=k, v=v, beta=beta, g_cumsum=g_cumsum, A=A, cu_seqlens=cu_seqlens
+    ):
+        gluon.launch(
+            k=k,
+            v=v,
+            beta=beta,
+            w=w,
+            u=u,
+            A=A,
+            g_cumsum=g_cumsum,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        return w, u
 
     head_major = use_gfx115_kernels()
     recompute_w_u_fwd_kernel[(B * H, NT) if head_major else (NT, B * H)](

@@ -9,10 +9,11 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
 from sglang.kernels.ops.attention.fla.op import safe_exp
 from sglang.kernels.ops.attention.fla.utils import (
     autotune_cache_kwargs,
+    gfx1250_kernels,
     is_tf32_supported,
 )
 from sglang.kernels.ops.attention.fla.wy_fast import recompute_w_u_fwd
-from sglang.srt.utils import is_gfx1250_supported, use_gfx115_kernels
+from sglang.srt.utils import use_gfx115_kernels
 
 # TF32 for the block-merge dot products (16x16 matmuls) is safe and ~2x faster on SM90.
 # The numerically sensitive forward-substitution uses scalar ops, not tl.dot.
@@ -384,16 +385,13 @@ def _solve_gfx1250(
 ) -> torch.Tensor | None:
     """The solved A from the gfx1250 kernel, None where the Triton kernel has to run. Rows
     past the last sequence stay unwritten; recompute_w_u does not read them."""
-    if not is_gfx1250_supported():
-        return None
-    from sglang.kernels.ops.attention.fla import chunk_fwd_gfx1250
-
-    if not chunk_fwd_gfx1250.supports(
+    gluon = gfx1250_kernels("chunk_fwd_gfx1250")
+    if gluon is None or not gluon.supports(
         k=k, g=g, beta=beta, cu_seqlens=cu_seqlens, chunk_size=chunk_size
     ):
         return None
     A = k.new_empty(1, k.shape[1], beta.shape[-1], chunk_size)
-    chunk_fwd_gfx1250.launch(
+    gluon.launch(
         k=k,
         g=g,
         beta=beta,

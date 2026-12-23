@@ -1348,7 +1348,7 @@ def test_qsa_mtp_extend_capture_seeds_last_rows_without_a_sync():
     assert state.indices[0, 2].eq(0).all() and state.captured_len[0, 2].item() == 1
 
 
-@pytest.mark.parametrize("lengths", [[5, 0, 1, 2], [0, 3], [4, 0], [1]])
+@pytest.mark.parametrize("lengths", [[5, 0, 1, 2], [0, 3], [4, 0], [1], [0, 0]])
 def test_last_row_of_each_request(lengths):
     row_to_req = torch.repeat_interleave(
         torch.arange(len(lengths), dtype=torch.int32), torch.tensor(lengths)

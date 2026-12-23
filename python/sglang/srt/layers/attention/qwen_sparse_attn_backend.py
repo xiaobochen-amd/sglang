@@ -157,6 +157,8 @@ def _last_row_of_each_request(row_to_req: torch.Tensor, requests: int) -> torch.
     non-decreasing (_extend_token_to_batch_idx). A scatter-max gives the same, but there
     all rows of a request contend for its slot."""
     ids = torch.arange(requests, device=row_to_req.device, dtype=row_to_req.dtype)
+    if row_to_req.shape[0] == 0:
+        return torch.full_like(ids, -1, dtype=torch.long)
     last = torch.searchsorted(row_to_req, ids, right=True) - 1
     return torch.where(row_to_req[last.clamp(min=0)] == ids, last, -1)
 
