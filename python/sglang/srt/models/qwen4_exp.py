@@ -2407,7 +2407,19 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
-        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+        # A prefill graph replays the attention as an eager break. On gfx1250 the gate then
+        # stays in the graph, where its FP8 output reaches o_proj without the BF16 one.
+        gate_in_graph = (
+            _is_gfx1250
+            and is_in_breakable_cuda_graph()
+            and per_token_fp8_linear_applies(self.o_proj)
+        )
+        if (
+            gate is not None
+            and "topk_indices" in attention_kwargs
+            and q.is_cuda
+            and not gate_in_graph
+        ):
             attention_kwargs["output_gate"] = gate
             gate = None
         # When the attention backend applies the gate and o_proj takes per-token FP8, its
@@ -2423,6 +2435,11 @@ class Qwen4ExpAttentionDecoderLayer(
                 return apply_per_token_fp8_linear(
                     *fp8, self.o_proj, output_dtype=attn_output.dtype
                 )
+        if gate is not None and gate_in_graph:
+            fp8 = fused_sigmoid_mul(attn_output, gate, quant=True)
+            return apply_per_token_fp8_linear(
+                *fp8, self.o_proj, output_dtype=attn_output.dtype
+            )
         if gate is not None:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the

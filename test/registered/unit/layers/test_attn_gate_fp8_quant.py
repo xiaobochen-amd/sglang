@@ -2,6 +2,8 @@
 inside per_token_fp8_gate_output): FP8 bytes and scales must equal the unfused sigmoid-mul
 followed by per_token_group_quant_fp8, for bf16 and FP8 attention output."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -89,3 +91,28 @@ def test_gfx1250_leaves_the_attention_output_alone(t: int) -> None:
     q, s = ew.take_per_token_fp8(y)
     q_ref, s_ref = ew.fused_sigmoid_mul(before, gate, quant=True)
     assert torch.equal(_bits(q), _bits(q_ref)) and torch.equal(s, s_ref)
+
+
+@pytest.mark.skipif(not is_gfx1250_supported(), reason="two-tile kernel of gfx1250")
+@pytest.mark.parametrize("fp8_attn", [False, True])
+@pytest.mark.parametrize("t", [1, 48, 680, 3001])
+def test_gfx1250_flat_gate_takes_two_tiles(t: int, fp8_attn: bool) -> None:
+    """A gate with contiguous rows, as a flat tensor and as [T, heads, head_dim] in a
+    wider buffer, against the strided gate, which keeps the one-tile kernel."""
+    attn, strided = _inputs(t, fp8_attn)
+    wide = torch.zeros(t, HID + 1024, dtype=torch.bfloat16, device="cuda")
+    wide[:, 1024:] = strided.reshape(t, HID)
+    kernel = ew._sigmoid_gate_quant_kernel
+    results = []
+    for gate, taken in (
+        (strided, 0),
+        (strided.reshape(t, HID), 1),
+        (wide[:, 1024:].view(t, HEADS, DIM), 1),
+    ):
+        with patch.object(ew, "_sigmoid_gate_quant_kernel", wraps=kernel) as spy:
+            spy.__getitem__.side_effect = kernel.__getitem__
+            results.append(ew.fused_sigmoid_mul(attn, gate, quant=True))
+        assert spy.__getitem__.call_count == taken
+    for q, s in results[1:]:
+        assert torch.equal(_bits(q), _bits(results[0][0]))
+        assert torch.equal(s, results[0][1])
