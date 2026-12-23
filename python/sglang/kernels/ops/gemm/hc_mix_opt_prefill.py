@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm.hc_mix_opt import gfx1250_gluon_available
+
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
 
@@ -155,6 +157,7 @@ def hc_mix_opt_prefill_supported(
         and (
             pending is None or (_tdm_readable(pending[0]) and _tdm_readable(pending[1]))
         )
+        and gfx1250_gluon_available()
     )
 
 

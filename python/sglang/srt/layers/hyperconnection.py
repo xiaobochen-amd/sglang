@@ -524,15 +524,18 @@ class GatedResidual(nn.Module):
             )
         else:
             mix_fn = hc_mix_opt_prefill
-            supported = hc_mix_opt_prefill_supported(
-                hyper_input,
-                down,
-                up,
-                norm_weight,
-                self.hc_count,
-                self.hidden_size,
-                inject_weight=inject,
-                pending=pending,
+            supported = (
+                envs.SGLANG_HIP_HC_MIX_PREFILL.get()
+                and hc_mix_opt_prefill_supported(
+                    hyper_input,
+                    down,
+                    up,
+                    norm_weight,
+                    self.hc_count,
+                    self.hidden_size,
+                    inject_weight=inject,
+                    pending=pending,
+                )
             )
         if not supported:
             return None

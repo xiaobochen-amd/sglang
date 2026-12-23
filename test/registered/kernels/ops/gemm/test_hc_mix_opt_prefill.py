@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.gemm import hc_mix_opt
+from sglang.kernels.ops.gemm import hc_mix_opt, hc_mix_twopass
 from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
     hc_mix_opt_prefill,
     hc_mix_opt_prefill_supported,
@@ -308,6 +308,66 @@ def test_gated_residual_elsewhere_keeps_the_2048_row_limit(reason):
         prefill.assert_not_called()
         assert layer.mix(_bf16(2048, K))[1][2] is None
         prefill.assert_called_once()
+
+
+@pytest.mark.parametrize("hs", [HS, 1536, 512])
+@pytest.mark.parametrize("rows", [1, 7, 256, 257, 2048, 4101])
+def test_combine_that_is_not_deferred(rows, hs):
+    """The combine before a PLE layer, which no mix takes over: the same bits whatever
+    rows and columns a program holds, and nothing behind the last row."""
+    torch.manual_seed(rows)
+    h, y, g = _pending(rows, hs)
+    out = hc_mix_twopass.hc_apply_inject(h, y, g, HC)
+    torch.testing.assert_close(
+        out.double(), _exact_combine(h, y, g), rtol=8e-3, atol=1e-4
+    )
+    guarded = torch.full((rows + 40, HC * hs), 7.0, dtype=h.dtype, device="cuda")
+    for tile in ((1, 1024), (16, 256)):
+        with (
+            patch.object(hc_mix_twopass, "_inject_tile", return_value=tile),
+            patch.object(hc_mix_twopass.torch, "empty_like", return_value=guarded),
+        ):
+            hc_mix_twopass.hc_apply_inject(h, y, g, HC)
+        assert torch.equal(guarded[:rows], out)
+        assert (guarded[rows:] == 7).all()
+
+
+@pytest.mark.parametrize("rows", [385, 2048])
+def test_switch_turns_the_prefill_mix_off(rows):
+    layer = _gated_residual()
+    streams = _bf16(rows, K)
+    want = layer.mix(streams)[0]
+    with (
+        hyperconnection.envs.SGLANG_HIP_HC_MIX_PREFILL.override(False),
+        patch.object(hyperconnection, "hc_mix_opt_prefill") as prefill,
+        patch.object(hyperconnection, "hc_mix_prefill") as blas,
+    ):
+        mixed, residuals = layer.mix(streams)
+        prefill.assert_not_called()
+        blas.assert_not_called()
+    assert residuals[2] is None
+    torch.testing.assert_close(mixed, want, rtol=3e-2, atol=3e-3)
+
+
+def test_declines_without_the_gfx1250_backend():
+    """A Triton without that Gluon backend: other mixes serve both row ranges."""
+    backend = "triton.experimental.gluon.language.amd.cdna5"
+    layer = _gated_residual()
+    available = hc_mix_opt.gfx1250_gluon_available
+    streams = {rows: _bf16(rows, K) for rows in (32, 200, 400)}
+    want = {rows: layer.mix(x)[0] for rows, x in streams.items()}
+    available.cache_clear()
+    try:
+        with patch.dict(sys.modules, {backend: None}):
+            args = (*_layer_weights(layer)[:3], HC, HS)
+            assert not hc_mix_opt.hc_mix_opt_supported(streams[32], *args)
+            assert not hc_mix_opt_prefill_supported(streams[400], *args)
+            for rows, x in streams.items():
+                mixed, _ = layer.mix(x)
+                torch.testing.assert_close(mixed, want[rows], rtol=3e-2, atol=3e-3)
+    finally:
+        available.cache_clear()
+    assert available()
 
 
 @pytest.mark.parametrize("operand", ["fp32 block output", "misaligned block output"])
