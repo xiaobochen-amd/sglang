@@ -2,8 +2,8 @@
 (+ the previous combine) in three launches that pass the residual streams through memory
 once.
 
-* down: grid (row block, K split). A program walks the K chunks of its split,
-  Tensor Data Mover copies one chunk ahead: it forms the pending combine
+* down: grid (row block, K split, part of the columns). A program walks the K chunks of
+  its split, Tensor Data Mover copies one chunk ahead: it forms the pending combine
   ``h + 2 sigmoid(g / HC) * y``, writes it back, and multiplies ``x * (1 + w)`` by the down
   and inject weights. The sum of squares of the raw residual comes out of the same pass, so
   the RMSNorm needs none of its own.
@@ -22,9 +22,6 @@ import triton
 
 from sglang.kernels.ops.gemm.hc_mix_opt import gfx1250_gluon_available
 
-# Below, ``hc_mix_opt`` is faster (16 vs 17 us per stage at 128 rows, 19 vs 18 at 160).
-MIN_ROWS = 129
-
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
 
@@ -40,6 +37,14 @@ def _block_k(r: int) -> int:
     return 128 if r <= 320 else 64
 
 
+def hc_mix_opt_prefill_min_rows(r: int) -> int:
+    """From how many rows on this mix is faster than ``hc_mix_opt`` for a mix of rank r."""
+    if r < 128:
+        return 385  # Programs so small that all of hc_mix_opt's fit on the GPU at once.
+    # Three column parts of 128-wide chunks fill the GPU with fewer rows than two.
+    return 97 if r > 256 and _block_k(r) == 128 else 129
+
+
 def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[int, int]:
     """(row block, K splits per branch): the first tile that gives no WGP a second
     program. Deep row blocks reload the weights less often, so many rows take the last."""
@@ -48,6 +53,23 @@ def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[in
         if splits_fit and triton.cdiv(rows, block_m) * hc * spb <= wgps:
             return block_m, spb
     return 128, 1
+
+
+def _column_parts(
+    r: int, ni: int, block_m: int, block_k: int, programs: int, wgps: int
+) -> tuple:
+    """(first column, n1, n2, inject columns) of each part of the down projection.
+
+    Two programs of narrow parts fit the LDS of a WGP and overlap their waits for memory.
+    The narrowest parts win that leave no WGP a third program."""
+    for width in (128, triton.cdiv(r, 128) * 64, r):
+        starts = range(0, r, width)
+        two_fit = (2 * block_m + width) * block_k <= 256 * 128
+        if two_fit and programs * len(starts) <= 2 * wgps:
+            break
+    parts = [[n0, *_split_rank(min(width, r - n0)), 0] for n0 in starts]
+    parts[-1][-1] = ni
+    return tuple(map(tuple, parts))
 
 
 def _up_tile(rows: int) -> tuple[int, int, int]:
@@ -128,12 +150,12 @@ def hc_mix_opt_prefill(
     """Same contract as ``hc_mix_opt``."""
     m, k = x.shape
     r = w_down.shape[0]
-    n1, n2 = _split_rank(r)
     ni = 0 if inject_weight is None else hc
     np_ = r + _pad4(ni)
     wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
     block_k = _block_k(r)
     down_m, spb = _down_tile(m, hc, hs, block_k, wgps)
+    programs = triton.cdiv(m, down_m) * hc * spb
     new = lambda shape, dtype: torch.empty(shape, dtype=dtype, device=x.device)
     part = new((m, hc * spb, np_), torch.float32)
     ss = new((m, hc * spb), torch.float32)
@@ -167,8 +189,8 @@ def hc_mix_opt_prefill(
         ss,
         hc=hc,
         hs=hs,
-        n1=n1,
-        n2=n2,
+        r=r,
+        parts=_column_parts(r, ni, down_m, block_k, programs, wgps),
         spb=spb,
         pending=pending is not None,
         block_m=down_m,

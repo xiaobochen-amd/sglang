@@ -14,9 +14,9 @@ from sglang.kernels.ops.elementwise.hc_triton import (
 )
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.kernels.ops.gemm.hc_mix_opt import hc_mix_opt, hc_mix_opt_supported
-from sglang.kernels.ops.gemm.hc_mix_opt_prefill import MIN_ROWS as _HCX_PREFILL_MIN_ROWS
 from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
     hc_mix_opt_prefill,
+    hc_mix_opt_prefill_min_rows,
     hc_mix_opt_prefill_supported,
 )
 from sglang.kernels.ops.gemm.hc_mix_twopass import (
@@ -511,7 +511,7 @@ class GatedResidual(nn.Module):
                 return None
             pending = (residual, block_output, logits)
         if (
-            hyper_input.shape[0] >= _HCX_PREFILL_MIN_ROWS
+            hyper_input.shape[0] >= hc_mix_opt_prefill_min_rows(down.shape[0])
             and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
             and hc_mix_opt_prefill_supported(
                 hyper_input,

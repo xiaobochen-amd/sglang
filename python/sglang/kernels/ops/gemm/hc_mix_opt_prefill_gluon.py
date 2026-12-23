@@ -14,6 +14,22 @@ from triton.experimental.gluon.language.amd import cdna5
 _NI_PAD = 16  # Narrowest WMMA tile; holds the inject columns of every branch.
 
 
+@gluon.constexpr_function
+def _smem(*shape: int, pad: int = 8):
+    """Rows of the tile ``pad`` elements out of step, so that a wave's lanes hit
+    different LDS banks."""
+    order = list(range(len(shape)))[::-1]
+    return ttgl.PaddedSharedLayout.with_identity_for([[shape[-1], pad]], shape, order)
+
+
+@gluon.constexpr_function
+def _smem_f32(rows: int, cols: int):
+    """``_smem`` for FP32; the Data Mover cannot skip padding behind more than 256 of them."""
+    if cols > 256:
+        return ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    return _smem(rows, cols, pad=4)
+
+
 @gluon.jit
 def _sigmoid(x):
     # 1 / d as rsqrt(d * d): the division expands to a scaled sequence per element.
@@ -41,6 +57,7 @@ def _down_chunk(
     N2: ttgl.constexpr,
     NI: ttgl.constexpr,
     PENDING: ttgl.constexpr,
+    FIRST: ttgl.constexpr,
     BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     BLK: ttgl.constexpr,
@@ -55,12 +72,13 @@ def _down_chunk(
     if PENDING:
         y = y_buf.load(layout=BLK)
         x = (x.to(ttgl.float32) + gate[:, None] * y.to(ttgl.float32)).to(dt)
-        cdna5.buffer_store(
-            x,
-            x_ptr,
-            (offs_m * stride_x)[:, None] + offs_k[None, :],
-            mask=mask_m[:, None],
-        )
+        if FIRST:
+            cdna5.buffer_store(
+                x,
+                x_ptr,
+                (offs_m * stride_x)[:, None] + offs_k[None, :],
+                mask=mask_m[:, None],
+            )
     xf = x.to(ttgl.float32)
     ss += ttgl.sum(xf * xf, axis=1)
     x_buf.store((xf * (1.0 + norm_w)).to(dt))
@@ -91,7 +109,7 @@ def _down_chunk(
 
 
 @gluon.jit
-def _hc_prefill_down_kernel(
+def _down_columns(
     h_ptr,
     y_ptr,
     g_ptr,
@@ -110,9 +128,6 @@ def _hc_prefill_down_kernel(
     HS: ttgl.constexpr,
     HC: ttgl.constexpr,
     R: ttgl.constexpr,
-    N1: ttgl.constexpr,
-    N2: ttgl.constexpr,
-    NI: ttgl.constexpr,
     NI_PAD: ttgl.constexpr,
     NP: ttgl.constexpr,
     SPB: ttgl.constexpr,
@@ -121,21 +136,24 @@ def _hc_prefill_down_kernel(
     BLOCK_K: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
     X_SMEM: ttgl.constexpr,
-    W1_SMEM: ttgl.constexpr,
-    W2_SMEM: ttgl.constexpr,
     WI_SMEM: ttgl.constexpr,
     NORM_SMEM: ttgl.constexpr,
-    P1_SMEM: ttgl.constexpr,
-    P2_SMEM: ttgl.constexpr,
     PI_SMEM: ttgl.constexpr,
     BLK: ttgl.constexpr,
     ACC: ttgl.constexpr,
     ACC_I: ttgl.constexpr,
+    N0: ttgl.constexpr,
+    N1: ttgl.constexpr,
+    N2: ttgl.constexpr,
+    NI: ttgl.constexpr,
+    FIRST: ttgl.constexpr,
 ):
-    """part[m, s, :] = (x * (1 + w))[m, split s] @ [w_down, w_inject].T of that split and
-    ss[m, s] = sum(x[m, split s]^2), split s = s % SPB of branch s // SPB."""
+    """Columns [N0, N0 + N1 + N2) of the down projection and, with NI, the inject columns;
+    the FIRST part of the columns also writes the streams and their square sums."""
     KS: ttgl.constexpr = HS // SPB
     NUM_K: ttgl.constexpr = KS // BLOCK_K
+    W1_SMEM: ttgl.constexpr = _smem(N1, BLOCK_K)
+    P1_SMEM: ttgl.constexpr = _smem_f32(BLOCK_M, N1)
     LAST: ttgl.constexpr = NUM_BUFFERS - 1
     COPIES: ttgl.constexpr = (
         3 + (1 if PENDING else 0) + (1 if N2 > 0 else 0) + (1 if NI > 0 else 0)
@@ -160,16 +178,17 @@ def _hc_prefill_down_kernel(
         layout=X_SMEM,
     )
     w1_desc = cdna5.tdm.make_tensor_descriptor(
-        base=w_down_ptr + k0,
+        base=w_down_ptr + N0 * K + k0,
         shape=(N1, KS),
         strides=(K, 1),
         block_shape=(N1, BLOCK_K),
         layout=W1_SMEM,
     )
     if N2 > 0:
+        W2_SMEM: ttgl.constexpr = _smem(N2, BLOCK_K)
         w2_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, N2, BLOCK_K], W2_SMEM)
         w2_desc = cdna5.tdm.make_tensor_descriptor(
-            base=w_down_ptr + N1 * K + k0,
+            base=w_down_ptr + (N0 + N1) * K + k0,
             shape=(N2, KS),
             strides=(K, 1),
             block_shape=(N2, BLOCK_K),
@@ -261,6 +280,7 @@ def _hc_prefill_down_kernel(
             N2,
             NI,
             PENDING,
+            FIRST,
             BLOCK_M,
             BLOCK_K,
             BLK,
@@ -289,6 +309,7 @@ def _hc_prefill_down_kernel(
             N2,
             NI,
             PENDING,
+            FIRST,
             BLOCK_M,
             BLOCK_K,
             BLK,
@@ -297,11 +318,13 @@ def _hc_prefill_down_kernel(
         )
 
     S: ttgl.constexpr = HC * SPB
-    ttgl.store(ss_ptr + (m0 + offs_m) * S + s, ss, mask=mask_m)
+    if FIRST:
+        ttgl.store(ss_ptr + (m0 + offs_m) * S + s, ss, mask=mask_m)
     # All tiles are in LDS before the first copy starts: they share no buffer.
     p1_buf = ttgl.allocate_shared_memory(ttgl.float32, [BLOCK_M, N1], P1_SMEM)
     p1_buf.store(acc1)
     if N2 > 0:
+        P2_SMEM: ttgl.constexpr = _smem_f32(BLOCK_M, N2)
         p2_buf = ttgl.allocate_shared_memory(ttgl.float32, [BLOCK_M, N2], P2_SMEM)
         p2_buf.store(acc2)
     if NI > 0:
@@ -315,7 +338,7 @@ def _hc_prefill_down_kernel(
         block_shape=(BLOCK_M, N1),
         layout=P1_SMEM,
     )
-    cdna5.tdm.async_store(p1_desc, [0, 0], p1_buf)
+    cdna5.tdm.async_store(p1_desc, [0, N0], p1_buf)
     if N2 > 0:
         p2_desc = cdna5.tdm.make_tensor_descriptor(
             base=part,
@@ -324,7 +347,7 @@ def _hc_prefill_down_kernel(
             block_shape=(BLOCK_M, N2),
             layout=P2_SMEM,
         )
-        cdna5.tdm.async_store(p2_desc, [0, N1], p2_buf)
+        cdna5.tdm.async_store(p2_desc, [0, N0 + N1], p2_buf)
     if NI > 0:
         p_i_desc = cdna5.tdm.make_tensor_descriptor(
             base=part,
@@ -335,6 +358,88 @@ def _hc_prefill_down_kernel(
         )
         cdna5.tdm.async_store(p_i_desc, [0, R], p_i_buf)
     cdna5.tdm.async_wait(0)
+
+
+@gluon.jit
+def _hc_prefill_down_kernel(
+    h_ptr,
+    y_ptr,
+    g_ptr,
+    x_ptr,
+    w_down_ptr,
+    w_inject_ptr,
+    norm_w_ptr,
+    part_ptr,
+    ss_ptr,
+    num_rows,
+    stride_h,
+    stride_y,
+    stride_x,
+    inv_hc,
+    K: ttgl.constexpr,
+    HS: ttgl.constexpr,
+    HC: ttgl.constexpr,
+    R: ttgl.constexpr,
+    NI_PAD: ttgl.constexpr,
+    NP: ttgl.constexpr,
+    SPB: ttgl.constexpr,
+    PENDING: ttgl.constexpr,
+    BLOCK_M: ttgl.constexpr,
+    BLOCK_K: ttgl.constexpr,
+    NUM_BUFFERS: ttgl.constexpr,
+    X_SMEM: ttgl.constexpr,
+    WI_SMEM: ttgl.constexpr,
+    NORM_SMEM: ttgl.constexpr,
+    PI_SMEM: ttgl.constexpr,
+    BLK: ttgl.constexpr,
+    ACC: ttgl.constexpr,
+    ACC_I: ttgl.constexpr,
+    PARTS: ttgl.constexpr,
+):
+    """part[m, s, :] = (x * (1 + w))[m, split s] @ [w_down, w_inject].T of that split and
+    ss[m, s] = sum(x[m, split s]^2), split s = s % SPB of branch s // SPB.
+    PARTS: (first column, widths N1 and N2, inject columns) of each part of the columns."""
+    for p in ttgl.static_range(len(PARTS)):
+        if ttgl.program_id(2) == p:
+            _down_columns(
+                h_ptr,
+                y_ptr,
+                g_ptr,
+                x_ptr,
+                w_down_ptr,
+                w_inject_ptr,
+                norm_w_ptr,
+                part_ptr,
+                ss_ptr,
+                num_rows,
+                stride_h,
+                stride_y,
+                stride_x,
+                inv_hc,
+                K,
+                HS,
+                HC,
+                R,
+                NI_PAD,
+                NP,
+                SPB,
+                PENDING,
+                BLOCK_M,
+                BLOCK_K,
+                NUM_BUFFERS,
+                X_SMEM,
+                WI_SMEM,
+                NORM_SMEM,
+                PI_SMEM,
+                BLK,
+                ACC,
+                ACC_I,
+                PARTS[p][0],
+                PARTS[p][1],
+                PARTS[p][2],
+                PARTS[p][3],
+                p == 0,
+            )
 
 
 @gluon.jit
@@ -650,20 +755,6 @@ def _hc_prefill_up_kernel(
     cdna5.tdm.async_wait(0)
 
 
-def _smem(*shape: int, pad: int = 8):
-    """Rows of the tile ``pad`` elements out of step, so that a wave's lanes hit
-    different LDS banks."""
-    order = list(range(len(shape)))[::-1]
-    return ttgl.PaddedSharedLayout.with_identity_for([[shape[-1], pad]], shape, order)
-
-
-def _smem_f32(rows: int, cols: int):
-    """``_smem`` for FP32; the Data Mover cannot skip padding behind more than 256 of them."""
-    if cols > 256:
-        return ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
-    return _smem(rows, cols, pad=4)
-
-
 def _wmma_layout(bases: list):
     return ttgl.amd.AMDWMMALayout(3, True, bases, [], [16, 16, 32])
 
@@ -676,16 +767,12 @@ def _warps_over(axis: int, warps: int) -> list:
 
 # Building layouts takes longer than launching with them: an eager prefill makes each once.
 @lru_cache(maxsize=None)
-def _down_layouts(block_m: int, block_k: int, n1: int, n2: int, warps: int) -> dict:
+def _down_layouts(block_m: int, block_k: int, warps: int) -> dict:
     lanes_k = block_k // 8
     return dict(
         X_SMEM=_smem(block_m, block_k),
-        W1_SMEM=_smem(n1, block_k),
-        W2_SMEM=_smem(max(n2, 1), block_k),
         WI_SMEM=_smem(_NI_PAD, block_k),
         NORM_SMEM=ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]),
-        P1_SMEM=_smem_f32(block_m, n1),
-        P2_SMEM=_smem_f32(block_m, max(n2, 1)),
         PI_SMEM=_smem_f32(block_m, _NI_PAD),
         BLK=ttgl.BlockedLayout([1, 8], [32 // lanes_k, lanes_k], [warps, 1], [1, 0]),
         # Four warps along N, the rest along M; the inject columns over all rows' warps.
@@ -723,8 +810,8 @@ def launch_down(
     *,
     hc: int,
     hs: int,
-    n1: int,
-    n2: int,
+    r: int,
+    parts: tuple,
     spb: int,
     pending: bool,
     block_m: int,
@@ -732,11 +819,11 @@ def launch_down(
     num_buffers: int,
 ):
     """part [rows, hc * spb, rank (+ hc, padded)] and ss [rows, hc * spb]; ``w_inject`` may
-    be None."""
+    be None. ``parts``: (first column, N1, N2, inject columns) of the programs that share the
+    columns; N1 and N2 are widths of WMMA tiles."""
     rows = x.shape[0]
-    ni = 0 if w_inject is None else hc
     warps = 8
-    _hc_prefill_down_kernel[(triton.cdiv(rows, block_m), hc * spb)](
+    _hc_prefill_down_kernel[(triton.cdiv(rows, block_m), hc * spb, len(parts))](
         h,
         y,
         g,
@@ -754,10 +841,8 @@ def launch_down(
         K=hc * hs,
         HS=hs,
         HC=hc,
-        R=n1 + n2,
-        N1=n1,
-        N2=n2,
-        NI=ni,
+        R=r,
+        PARTS=parts,
         NI_PAD=_NI_PAD,
         NP=part.shape[2],
         SPB=spb,
@@ -765,7 +850,7 @@ def launch_down(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         NUM_BUFFERS=num_buffers,
-        **_down_layouts(block_m, block_k, n1, n2, warps),
+        **_down_layouts(block_m, block_k, warps),
         num_warps=warps,
     )
 

@@ -8,8 +8,8 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm import hc_mix_opt, hc_mix_twopass
 from sglang.kernels.ops.gemm.hc_mix_opt_prefill import (
-    MIN_ROWS,
     hc_mix_opt_prefill,
+    hc_mix_opt_prefill_min_rows,
     hc_mix_opt_prefill_supported,
 )
 from sglang.srt.layers import hyperconnection
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 HC, HS, R, EPS = 4, 2560, 320, 1e-6
 K = HC * HS
 # Both sides of every tile size, full and partial row blocks.
-ROWS = [1, 7, 129, 256, 320, 321, 512, 513, 768, 769, 1024, 1025, 2048, 2049]
+ROWS = [1, 7, 97, 256, 320, 321, 512, 513, 768, 769, 1024, 1025, 2048, 2049]
 ROWS += [3001, 4096, 4097, 5000]
 
 
@@ -252,7 +252,7 @@ def _layer_weights(layer):
 
 
 @pytest.mark.parametrize("deferred", [False, True])
-@pytest.mark.parametrize("rows", [140, 385, 2047, 2048, 3001])
+@pytest.mark.parametrize("rows", [100, 385, 2047, 2048, 3001])
 @pytest.mark.parametrize("hs, r, hc", [(HS, R, HC), (512, 64, 4), (1024, 128, 2)])
 def test_gated_residual(hs, r, hc, rows, deferred):
     """Two sublayers as their callers run them, against FP64: ``combine`` right away
@@ -282,17 +282,19 @@ def test_gated_residual(hs, r, hc, rows, deferred):
     assert _error(mixed, exact) < 1.1 * _error(plain, exact)
 
 
-def test_gated_residual_starts_at_the_row_limit():
+@pytest.mark.parametrize("hs, r", [(HS, R), (HS, 256), (512, 64)])
+def test_gated_residual_starts_at_the_row_limit(hs, r):
     torch.manual_seed(0)
-    layer, mixer = _gated_residual(), _gated_residual(use_combine=False)
+    layer, mixer = (_gated_residual(hs, r, use_combine=c) for c in (True, False))
+    limit, k = hc_mix_opt_prefill_min_rows(r), HC * hs
     with patch.object(
         hyperconnection, "hc_mix_opt_prefill", wraps=hc_mix_opt_prefill
     ) as prefill:
-        layer.mix(_bf16(MIN_ROWS - 1, K))
-        mixer.mix(_bf16(MIN_ROWS - 1, K))
+        layer.mix(_bf16(limit - 1, k))
+        mixer.mix(_bf16(limit - 1, k))
         prefill.assert_not_called()
-        layer.mix(_bf16(MIN_ROWS, K))
-        assert mixer.mix(_bf16(MIN_ROWS, K))[1][2] is None
+        layer.mix(_bf16(limit, k))
+        assert mixer.mix(_bf16(limit, k))[1][2] is None
         assert prefill.call_count == 2
 
 
