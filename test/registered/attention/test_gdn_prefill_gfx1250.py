@@ -8,6 +8,7 @@ in a different order); the extend must also be as close to fp64 as the Triton ex
 current default.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -35,6 +36,12 @@ from sglang.test.test_utils import CustomTestCase
 if is_gfx1250_supported():
     from triton.experimental.gluon import language as gl
 
+    from sglang.kernels.ops.attention.fla import (
+        chunk_delta_h_gfx1250,
+        chunk_fwd_gfx1250,
+        chunk_o_gfx1250,
+        wy_fast_gfx1250,
+    )
     from sglang.srt.layers.attention.linear.kernels import (
         gdn_gfx1250,
         gdn_gfx1250_gluon,
@@ -44,7 +51,7 @@ register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd")
 
 HK, HV, D, BT = 16, 48, 128, 64
 SHORT = (64, 65, 100, 1000, 1024, (1, 63, 64, 65, 200, 1000))
-# at least 128 chunks: the Gluon gate kernel
+# at least 128 chunks
 LONG = (8192, (1, 63, 64, 65, 200, 1000, 7000))
 
 
@@ -264,6 +271,80 @@ class TestGfx1250GDNPrefill(CustomTestCase):
                     stock_error = _error(stock, ref)
                     self.assertLess(stock_error, 2e-2, name)
                     self.assertLess(_error(got, ref), 1.05 * stock_error, name)
+
+    def test_backend_call_launches_the_gfx1250_kernels(self):
+        """GDNAttnBackend.forward_extend's call, eager and captured: packed projection
+        views, fused_gdn_gating's fp32 beta and a bf16 pool. A kernel whose conditions
+        stop covering that call falls back silently and correctly; here it fails."""
+        kernels = (
+            chunk_fwd_gfx1250,
+            wy_fast_gfx1250,
+            chunk_delta_h_gfx1250,
+            chunk_o_gfx1250,
+        )
+        triton = LinearAttnKernelBackend.TRITON
+        dispatcher = GDNKernelDispatcher(
+            triton, triton, triton, ssm_state_dtype=torch.bfloat16
+        )
+        # The eager call splits its steps from _SPLIT_MIN_CHUNKS chunks on.
+        for lens, eager_launches in ((6000, 1), ((3000, 65, 3000), 1), ((700, 65), 0)):
+            x = _inputs(lens, pool_dtype=torch.bfloat16)
+            checkpoints = dict(
+                state_checkpoint_cu_starts=None,
+                num_state_checkpoints=0,
+                state_checkpoint_every_n_tokens=0,
+            )
+            eager = dict(
+                g=None,
+                beta=None,
+                output=None,
+                prefill_metadata=None,
+                layer_id=0,
+                extend_prefix_lens=torch.ones(len(x.lens), device="cuda"),
+                track_state=None,
+                needs_track_state=False,
+                track_chunk_idx=None,
+                **checkpoints,
+                **_gates(x),
+            )
+            g, beta = fused_gdn_gating(x.A_log, x.a, x.b, x.dt_bias)
+            self.assertEqual(beta.dtype, torch.float32)
+            captured = dict(
+                g=g,
+                beta=beta,
+                chunk_indices=prepare_chunk_indices(x.cu, BT),
+                chunk_offsets=prepare_chunk_offsets(x.cu, BT),
+                track_state=None,
+                needs_track_state=True,
+                track_chunk_idx=None,
+            )
+            results = []
+            for name, call, expected in (
+                ("eager", eager, eager_launches),
+                ("captured", captured, 1),
+            ):
+                with self.subTest(lens=lens, call=name), contextlib.ExitStack() as es:
+                    launches = [
+                        es.enter_context(
+                            patch.object(kernel, "launch", wraps=kernel.launch)
+                        )
+                        for kernel in kernels
+                    ]
+                    state = x.pool.clone()
+                    o, _, _ = dispatcher.extend(
+                        q=x.q,
+                        k=x.k,
+                        v=x.v,
+                        ssm_states=state,
+                        cache_indices=x.idx,
+                        query_start_loc=x.cu,
+                        **call,
+                    )
+                    counts = [launch.call_count for launch in launches]
+                    self.assertEqual(counts, [expected] * len(kernels))
+                    results.append((o, state))
+            for got, want in zip(*results):
+                self.assertTrue(torch.equal(got, want))
 
     def test_other_calls_take_the_triton_extend(self):
         """Bitwise the Triton extend with fused_gdn_gating's gates: a captured prefill
