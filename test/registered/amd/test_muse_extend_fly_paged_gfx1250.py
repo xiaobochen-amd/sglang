@@ -163,6 +163,7 @@ class TestRouting(unittest.TestCase):
         q = torch.randn(sum(new), _HQ * _D).to(torch.bfloat16)
         with mock.patch.multiple(
             aiter_backend,
+            create=True,  # without a GPU aiter does not import and the backend lacks its kernels' names
             fp8_dtype=_FP8,
             _unified_extend_q=lambda q, h, d: q.view(-1, h, d),
             quantize_q_fp8=lambda q, h: (
