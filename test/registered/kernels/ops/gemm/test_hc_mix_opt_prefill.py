@@ -190,6 +190,10 @@ def test_declines_operands_the_data_mover_cannot_read():
     assert hc_mix_opt_prefill_supported(h, *args, pending=(h, y, g))
     assert not hc_mix_opt_prefill_supported(shifted, *args)
     assert not hc_mix_opt_prefill_supported(h, *args, pending=(shifted, y, g))
+    norm = _bf16(K + 1)[1:]
+    assert not hc_mix_opt_prefill_supported(h, w_down, w_up, norm, *args[3:])
+    inject = _bf16(HC * K + 1)[1:].view(HC, K)
+    assert not hc_mix_opt_prefill_supported(h, *args[:-1], inject)
 
 
 def test_graphs_with_changing_rows_repeat_bitwise():

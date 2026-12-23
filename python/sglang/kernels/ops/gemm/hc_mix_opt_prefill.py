@@ -26,7 +26,7 @@ _NUM_BUFFERS = 2
 _BLOCK_R = 64
 
 
-@triton.jit(do_not_specialize=["num_rows"])
+@triton.jit(do_not_specialize=["num_rows", "stride_rstd"])
 def _hc_prefill_reduce_kernel(
     part_ptr,
     ss_ptr,
@@ -34,6 +34,7 @@ def _hc_prefill_reduce_kernel(
     g_ptr,
     rstd_ptr,
     num_rows,
+    stride_rstd,
     inv_hc,
     eps,
     HC: tl.constexpr,
@@ -73,7 +74,7 @@ def _hc_prefill_reduce_kernel(
         )
     else:
         tl.store(
-            rstd_ptr + rows[:, None] * HC + offs_c[None, :],
+            rstd_ptr + offs_c[None, :] * stride_rstd + rows[:, None],
             rstd,
             mask=mask_m[:, None],
         )
@@ -81,7 +82,7 @@ def _hc_prefill_reduce_kernel(
             tl.store(
                 g_ptr + rows[:, None] * NI + (r - R)[None, :],
                 a,
-                mask=mask_m[:, None] & (r < NP)[None, :],
+                mask=mask_m[:, None] & (r - R < NI)[None, :],
             )
 
 
@@ -106,11 +107,18 @@ def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[in
     return 128, 1
 
 
-def _up_tile(rows: int) -> tuple[int, int, int]:
+def _up_tile(rows: int, r: int) -> tuple[int, int, int]:
     """(row block, column block, warps), tuned on MI455 at HS=2560."""
     if rows <= 768:
-        return 64, 32, 4
-    return (256, 64, 16) if rows > 4096 else (128, 128, 16)
+        return 64, 64, 8
+    if r > 320:  # The accumulators of larger tiles leave too few registers.
+        return 128, 64, 8
+    return (256, 64, 8) if rows > 4096 else (128, 128, 8)
+
+
+def _pad4(n: int) -> int:
+    """TDM copies of 4-byte elements get 16-byte rows."""
+    return triton.cdiv(n, 4) * 4
 
 
 def _tdm_readable(t: torch.Tensor) -> bool:
@@ -147,7 +155,11 @@ def hc_mix_opt_prefill_supported(
         and norm_weight.shape == (k,)
         and w_down.data_ptr() % 16 == 0
         and w_up.data_ptr() % 16 == 0
-        and (inject_weight is None or inject_weight.shape == (hc, k))
+        and norm_weight.data_ptr() % 16 == 0
+        and (
+            inject_weight is None
+            or (inject_weight.shape == (hc, k) and inject_weight.data_ptr() % 16 == 0)
+        )
         and hc in (2, 4)
         and hs % 128 == 0
         and hs // _block_k(r) >= _NUM_BUFFERS
@@ -177,14 +189,14 @@ def hc_mix_opt_prefill(
     r = w_down.shape[0]
     n1, n2 = _split_rank(r)
     ni = 0 if inject_weight is None else hc
-    np_ = r + ni
+    np_ = r + _pad4(ni)
     wgps = torch.cuda.get_device_properties(x.device).multi_processor_count
     block_k = _block_k(r)
     down_m, spb = _down_tile(m, hc, hs, block_k, wgps)
     new = lambda shape, dtype: torch.empty(shape, dtype=dtype, device=x.device)
     part = new((m, hc * spb, np_), torch.float32)
     ss = new((m, hc * spb), torch.float32)
-    rstd = new((m, hc), torch.float32)
+    rstd = new((hc, _pad4(m)), torch.float32)
     t = new((m, r), x.dtype)
     g = new((m, hc), torch.float32) if ni else None
     out = new((m, hs), x.dtype)
@@ -226,6 +238,7 @@ def hc_mix_opt_prefill(
         g if ni else part,
         rstd,
         m,
+        rstd.stride(0),
         1.0 / hc,
         eps,
         HC=hc,
@@ -238,7 +251,7 @@ def hc_mix_opt_prefill(
         BLOCK_R=red_r,
         num_warps=4,
     )
-    up_m, up_j, up_warps = _up_tile(m)
+    up_m, up_j, up_warps = _up_tile(m, r)
     launch_up(
         t,
         w_up,
