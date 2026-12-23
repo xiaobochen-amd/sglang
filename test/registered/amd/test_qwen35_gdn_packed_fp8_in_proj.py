@@ -65,6 +65,7 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
         processed=True,
         widths=(20480, 128),
         columns=4096,
+        monokernel=False,
     ):
         qkvz, ba = (_FP8Linear(width // tp, processed, columns) for width in widths)
         gdn = types.SimpleNamespace(
@@ -93,6 +94,13 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                 self.module,
                 "get_lora",
                 return_value=types.SimpleNamespace(enable_lora=False, lora_paths=None),
+            ),
+            patch.object(
+                self.module,
+                "get_exec",
+                return_value=types.SimpleNamespace(
+                    kernel=types.SimpleNamespace(enable_amd_monokernel=monokernel)
+                ),
             ),
             patch.dict(os.environ, {"SGLANG_QWEN35_PACKED_IN_PROJ": "1"}),
         ):
@@ -188,6 +196,41 @@ class TestQwen35GDNPackedFP8InProj(CustomTestCase):
                     self.assertEqual(got[0]._base.shape, (m, 16640))
                     for actual, reference in zip(got, expected):
                         self.assertTrue(torch.equal(actual, reference))
+
+    def test_monokernel_keeps_the_width_it_reads(self):
+        """The AMD monokernel launches on the packed weight in place and takes 16384 + 96
+        columns at 16512 only: with it no 256-column padding, and the same outputs."""
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        from sglang.srt.utils.aiter_tuned_tables import install_aiter_tuned_tables
+
+        if not self.module._is_gfx1250 or get_cu_num() != 256:
+            self.skipTest("the rows are tuned for gfx1250 with 256 CUs")
+        install_aiter_tuned_tables()
+        packed = {}
+        for monokernel, width in ((True, 16512), (False, 16640)):
+            torch.manual_seed(0)
+            gdn = self.make_gdn(
+                1,
+                model_type="qwen4_exp_text",
+                widths=(16384, 96),
+                columns=2560,
+                monokernel=monokernel,
+            )
+            self.assertEqual(gdn._fused_in_proj_weight.shape, (width, 2560))
+            self.assertEqual(gdn._fused_in_proj_scale.shape, (width, 1))
+            packed[monokernel] = gdn
+        for name in ("_fused_in_proj_weight", "_fused_in_proj_scale"):
+            on, off = (getattr(packed[key], name) for key in (True, False))
+            self.assertTrue(torch.equal(on.float(), off[:16512].float()))
+        for m in (1, 4, 48, 256, 400, 768, 1025):
+            with self.subTest(tokens=m):
+                x = torch.randn(m, 2560, device="cuda", dtype=torch.bfloat16)
+                on, off = (
+                    self.gdn_cls._forward_input_proj(packed[key], x)
+                    for key in (True, False)
+                )
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(on, off)))
 
     def test_replaced_parameters_disable_cached_projection(self):
         gdn = self.make_gdn(self.tp_sizes[-1])

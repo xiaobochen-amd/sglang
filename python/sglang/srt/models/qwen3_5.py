@@ -143,6 +143,7 @@ from sglang.srt.models.qwen2_moe import (
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -866,10 +867,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # so pad only the packed result, preserving the original Linear sizes.
         padded_width = (sum(widths) + 63) // 64 * 64
         # gfx1250's compute-bound GEMM tiles are 256 columns wide. An untuned wide shape
-        # would run them for decode batches too.
+        # would run them for decode batches too, and the AMD monokernel reads this weight
+        # at the multiple of 64.
         wide = (padded_width + 255) // 256 * 256
-        if _is_gfx1250 and get_GEMM_config_with_quant_type(
-            1, wide, projections[0].weight.shape[0], torch.float8_e4m3fn
+        if (
+            _is_gfx1250
+            and not get_exec().kernel.enable_amd_monokernel
+            and get_GEMM_config_with_quant_type(
+                1, wide, projections[0].weight.shape[0], torch.float8_e4m3fn
+            )
         ):
             padded_width = wide
         weight = torch.zeros(
