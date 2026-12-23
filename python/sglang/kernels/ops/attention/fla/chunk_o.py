@@ -288,10 +288,23 @@ def chunk_fwd_o(
     use_grouped = output_indices is None and _use_grouped_three_head(
         q, k, v, h, g, cu_seqlens, chunk_size, NT
     )
-    if use_grouped:
-        # (value columns a program, warps, stages)
-        bv, warps, stages = (128, 8, 2) if is_gfx1250_supported() else (64, 4, 1)
-        chunk_fwd_kernel_o_grouped_three_head[(triton.cdiv(V, bv), 16, NT)](
+    if use_grouped and is_gfx1250_supported():
+        from sglang.kernels.ops.attention.fla import chunk_o_gfx1250
+
+        chunk_o_gfx1250.launch(
+            q=q,
+            k=k,
+            v=v,
+            h=h,
+            g=g,
+            o=o,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            scale=scale,
+            chunk_size=chunk_size,
+        )
+    elif use_grouped:
+        chunk_fwd_kernel_o_grouped_three_head[(triton.cdiv(V, 64), 16, NT)](
             q,
             k,
             v,
@@ -304,9 +317,9 @@ def chunk_fwd_o(
             T=T,
             BT=BT,
             BK=64,
-            BV=bv,
-            num_warps=warps,
-            num_stages=stages,
+            BV=64,
+            num_warps=4,
+            num_stages=1,
         )
     else:
 
