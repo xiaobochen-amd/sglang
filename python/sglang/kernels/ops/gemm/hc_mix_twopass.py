@@ -100,7 +100,8 @@ def _hc_down_kernel(
 
     tile = (pid_m * NB + nb) * SPLIT
     tl.store(
-        part_ptr + (tile + sp) * (BLOCK_M * BLOCK_N)
+        part_ptr
+        + (tile + sp) * (BLOCK_M * BLOCK_N)
         + offs_m[:, None] * BLOCK_N
         + offs_n[None, :],
         acc,

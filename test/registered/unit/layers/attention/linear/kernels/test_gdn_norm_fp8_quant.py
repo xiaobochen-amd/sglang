@@ -35,7 +35,9 @@ def test_fused_quant_equals_norm_then_quant(t: int) -> None:
     z = rows[:, 10240 : 10240 + NV * DV].unflatten(-1, (NV, DV))
     w = (1.0 + 0.1 * torch.randn(DV, device="cuda", generator=g)).bfloat16()
 
-    y, _, _ = _layer_norm_fwd(x, w, None, EPS, z=z, is_rms_norm=True, activation="sigmoid")
+    y, _, _ = _layer_norm_fwd(
+        x, w, None, EPS, z=z, is_rms_norm=True, activation="sigmoid"
+    )
     q0, s0 = per_token_group_quant_fp8(y.view(t, NV * DV), group_size=NV * DV)
     (q1, s1), _, _ = _layer_norm_fwd(
         x, w, None, EPS, z=z, is_rms_norm=True, activation="sigmoid", quant_heads=NV
