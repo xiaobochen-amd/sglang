@@ -50,7 +50,7 @@ def supports(
 
 
 @gluon.jit
-def _load_columns(p, n: ttgl.constexpr, G: ttgl.constexpr, TILE: ttgl.constexpr):
+def load_columns(p, n: ttgl.constexpr, G: ttgl.constexpr, TILE: ttgl.constexpr):
     """``n`` interleaved columns of G x C channels, one [G, C] tile each."""
     C: ttgl.constexpr = TILE.size_per_thread[1]
     o_g = ttgl.arange(0, G, layout=ttgl.SliceLayout(1, TILE))
@@ -93,10 +93,10 @@ def _column(
 
 
 @gluon.jit
-def _store_columns(
+def store_columns(
     p, columns, first: ttgl.constexpr, n: ttgl.constexpr, TILE: ttgl.constexpr
 ):
-    """Interleave ``n`` of the columns from ``first`` on: the inverse of _load_columns."""
+    """Interleave ``n`` of the columns from ``first`` on: the inverse of load_columns."""
     G: ttgl.constexpr = columns[0].shape[0]
     C: ttgl.constexpr = columns[0].shape[1]
     o_g = ttgl.arange(0, G, layout=ttgl.SliceLayout(1, TILE))
@@ -109,6 +109,17 @@ def _store_columns(
             column = columns[first + k].gather(at // n, axis=1)
             word = ttgl.where(at % n == k, column, word)
         ttgl.store(p + i * C, word)
+
+
+@gluon.jit
+def filter_token(
+    history, b_w, t: ttgl.constexpr, W: ttgl.constexpr, TILE: ttgl.constexpr
+):
+    """Token ``t`` from columns t .. t + W - 1 of the history (state, then inputs)."""
+    acc = ttgl.zeros(history[t].shape, ttgl.float32, TILE)
+    for j in ttgl.static_range(W):
+        acc += history[t + j] * b_w[j]
+    return acc / (1 + ttgl.exp(-acc))
 
 
 @gluon.jit
@@ -150,21 +161,18 @@ def _conv_update_kernel(
     x_1 = ttgl.load(p_x + stride_x_token)
     x_2 = ttgl.load(p_x + 2 * stride_x_token)
     x_3 = ttgl.load(p_x + 3 * stride_x_token)
-    past = _load_columns(p_state, W - 1, G, TILE)
-    b_w = _load_columns(weight + channel * W, W, G, TILE)
+    past = load_columns(p_state, W - 1, G, TILE)
+    b_w = load_columns(weight + channel * W, W, G, TILE)
     history = (past[0], past[1], past[2], x_0, x_1, x_2, x_3)
 
     p_o = o + i_n * stride_o + channels
     for t in ttgl.static_range(S):
-        acc = ttgl.zeros([G, C], ttgl.float32, TILE)
-        for j in ttgl.static_range(W):
-            acc += history[t + j] * b_w[j]
-        acc = acc / (1 + ttgl.exp(-acc))
-        ttgl.store(p_o + t * stride_o_token, acc.to(o.dtype.element_ty))
+        y = filter_token(history, b_w, t, W, TILE)
+        ttgl.store(p_o + t * stride_o_token, y.to(o.dtype.element_ty))
     # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
     p_window = window + row * stride_window + channel * (S + W - 2)
-    _store_columns(p_window, history, 1, S + W - 2, TILE)
-    _store_columns(p_state, history, S, W - 1, TILE)
+    store_columns(p_window, history, 1, S + W - 2, TILE)
+    store_columns(p_state, history, S, W - 1, TILE)
 
 
 def launch(

@@ -1782,6 +1782,8 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    # What gdn_replayssm_verify_conv returned: q / k / v are from before the convolution.
+    conv: NamedTuple | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1850,8 +1852,10 @@ def gdn_replayssm_spec_decode(
             is_flush=is_flush,
             scale=scale,
             null_block_id=null_block_id,
+            conv=conv,
         )
         return out
+    assert conv is None, "only the gfx1250 verify convolves"
 
     if launch_mode in ("both", "flush"):
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
@@ -1947,6 +1951,67 @@ def gdn_replayssm_spec_decode(
             dot_precision,
         )
     return out
+
+
+def gdn_replayssm_verify_conv(
+    *,
+    mixed_qkv: torch.Tensor,  # [total_tokens, (2 * H + HV) * K]  pre-conv
+    num_k_heads: int,
+    num_v_heads: int,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    activation: str,
+    conv_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    window: torch.Tensor,
+    window_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    checkpoint_state: torch.Tensor,
+    d_cache: torch.Tensor,
+    k_cache: torch.Tensor,
+    rawv_cache: torch.Tensor | None,
+    rawk_cache: torch.Tensor | None,
+    beta_cache: torch.Tensor | None,
+    max_spec_len: int,
+) -> NamedTuple | None:
+    """The ``conv`` argument with which the verify of a linear chain also runs the causal
+    convolution in front of it, or None where the caller has to convolve.
+
+    Such a verify stores the conv window but leaves ``conv_states`` to the commit, which
+    rolls them to the accepted step either way."""
+    verify = _gfx1250_verify()
+    update = gfx1250_kernels("causal_conv1d_gfx1250", "mamba")
+    if verify is None or update is None:
+        return None
+    tokens, key_width = mixed_qkv.shape[0], num_k_heads * checkpoint_state.shape[-1]
+    if not (
+        verify.supports(
+            q=mixed_qkv[:, :key_width].view(tokens, num_k_heads, -1),
+            v=mixed_qkv[:, 2 * key_width :].view(tokens, num_v_heads, -1),
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            beta_cache=beta_cache,
+            query_start_loc=query_start_loc,
+            max_spec_len=max_spec_len,
+            use_qk_l2norm_in_kernel=True,
+        )
+        and update.supports(
+            x=mixed_qkv.view(-1, max_spec_len, mixed_qkv.shape[1]).transpose(1, 2),
+            conv_state=conv_states,
+            weight=weight,
+            bias=bias,
+            activation=activation,
+            conv_state_indices=state_indices,
+            num_accept_tokens=None,
+            window=window,
+            window_indices=window_indices,
+        )
+    ):
+        return None
+    return verify.ConvInputs(weight, conv_states, window, window_indices)
 
 
 def commit_gdn_replayssm_spec(

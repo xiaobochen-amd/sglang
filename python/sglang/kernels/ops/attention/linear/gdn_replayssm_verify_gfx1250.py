@@ -1,4 +1,5 @@
-"""ReplaySSM verify of GDN for gfx1250, in Gluon: ``gdn_replayssm_spec_circular_kernel``.
+"""ReplaySSM verify of GDN for gfx1250, in Gluon: ``gdn_replayssm_spec_circular_kernel``,
+on request with the causal convolution of q / k / v in front of it.
 
 One wave a (request, value head). Its checkpoint tile streams into LDS through the Tensor
 Data Mover while the wave normalizes q / k and inverts the window's 4 x 4 system. The keys,
@@ -8,14 +9,25 @@ on all of them.
 Covers full windows of four tokens, bf16 states of 128 x 128 a head and 16-record rings
 with low parts. The committed history is added in fp32, low parts included; the Triton
 kernel adds it in bf16.
+
+With the convolution, a wave filters the channels of its own heads and stores the verify
+window, but leaves the conv state to the commit: the value heads of a key head read the
+same channels.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
 from triton.experimental.gluon.language.amd import cdna5
+
+from sglang.kernels.ops.mamba.causal_conv1d_gfx1250 import WIDTH as CONV_WIDTH
+from sglang.kernels.ops.mamba.causal_conv1d_gfx1250 import (
+    filter_token,
+    load_columns,
+    store_columns,
+)
 
 WINDOW = 4
 RING = 16
@@ -111,6 +123,47 @@ def _project_history(
 
 
 @gluon.jit
+def _load_window(p, stride: ttgl.constexpr):
+    return (
+        ttgl.load(p),
+        ttgl.load(p + stride),
+        ttgl.load(p + 2 * stride),
+        ttgl.load(p + 3 * stride),
+    )
+
+
+@gluon.jit
+def _convolve(
+    x,
+    states,
+    weight,
+    stride_x: ttgl.constexpr,
+    W: ttgl.constexpr,
+    N: ttgl.constexpr,
+    CHANNELS: ttgl.constexpr,
+    VEC: ttgl.constexpr,
+):
+    """The four tokens of ``N`` channels after the convolution, and their history. The
+    pointers address the first channel."""
+    G: ttgl.constexpr = N // 4
+    o_g = ttgl.arange(0, G, layout=ttgl.SliceLayout(1, CHANNELS))
+    o_c = ttgl.arange(0, 4, layout=ttgl.SliceLayout(0, CHANNELS))
+    x = _load_window(x + o_g[:, None] * 4 + o_c[None, :], stride_x)
+    history = load_columns(states, W - 1, G, CHANNELS) + x
+    b_w = load_columns(weight, W, G, CHANNELS)
+    out = ()
+    for t in ttgl.static_range(4):
+        y = filter_token(history, b_w, t, W, CHANNELS).to(x[0].dtype)
+        out += (ttgl.convert_layout(ttgl.reshape(y, [N]), VEC),)
+    return out, history
+
+
+@gluon.jit
+def _rnorm(x):
+    return 1.0 / ttgl.sqrt(ttgl.sum(x * x, axis=0) + 1e-6)
+
+
+@gluon.jit
 def _verify_kernel(
     q,
     k,
@@ -132,6 +185,10 @@ def _verify_kernel(
     write_pos,
     cache_base,
     is_flush,
+    conv_weight,
+    conv_states,
+    conv_window,
+    window_indices,
     scale,
     stride_q: ttgl.constexpr,
     stride_k: ttgl.constexpr,
@@ -151,6 +208,12 @@ def _verify_kernel(
     stride_write_pos: ttgl.constexpr,
     stride_cache_base: ttgl.constexpr,
     stride_is_flush: ttgl.constexpr,
+    stride_conv: ttgl.constexpr,
+    stride_window: ttgl.constexpr,
+    stride_window_indices: ttgl.constexpr,
+    CONV: ttgl.constexpr,
+    CW: ttgl.constexpr,
+    H: ttgl.constexpr,
     R: ttgl.constexpr,
     N: ttgl.constexpr,
     S: ttgl.constexpr,
@@ -173,9 +236,11 @@ def _verify_kernel(
     ACC_F32: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, False, [], [], [16, 16, 4])
     LHS: ttgl.constexpr = ttgl.DotOperandLayout(0, ACC, 8)
     RHS: ttgl.constexpr = ttgl.DotOperandLayout(1, ACC, 8)
-    # Half a token's row over eight threads; a thread holds the whole small matrices and
-    # four columns of every value row.
-    KEYS: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [S, 8], [1, 1], [1, 0])
+    # A thread holds four channels of every token, and the whole small matrices.
+    VEC: ttgl.constexpr = ttgl.SliceLayout(
+        0, ttgl.BlockedLayout([1, 4], [1, 32], [1, 1], [1, 0])
+    )
+    CHANNELS: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [32, 1], [1, 1], [1, 0])
     ROWS: ttgl.constexpr = ttgl.BlockedLayout([S, 4], [1, 32], [1, 1], [1, 0])
     RECORDS: ttgl.constexpr = ttgl.BlockedLayout([P, 4], [1, 32], [1, 1], [1, 0])
     SMALL: ttgl.constexpr = ttgl.BlockedLayout([S, S], [1, 32], [1, 1], [1, 0])
@@ -212,43 +277,78 @@ def _verify_kernel(
     n_history = ttgl.load(write_pos + replay_idx * stride_write_pos).to(ttgl.int32)
     base = ttgl.load(cache_base + replay_idx * stride_cache_base).to(ttgl.int32)
 
-    key_token = bos + ttgl.arange(0, S, layout=ttgl.SliceLayout(1, KEYS))
-    o_k = ttgl.arange(0, HALF, layout=ttgl.SliceLayout(0, KEYS))
-    p_q = q + (key_token * stride_q + i_h * N)[:, None] + o_k[None, :]
-    p_k = k + (key_token * stride_k + i_h * N)[:, None] + o_k[None, :]
-    q_0 = ttgl.load(p_q).to(f32)
-    k_0 = ttgl.load(p_k).to(f32)
-    q_1 = ttgl.load(p_q + HALF).to(f32)
-    k_1 = ttgl.load(p_k + HALF).to(f32)
-    b_v = ttgl.load(v + (token * stride_v + i_hv * N)[:, None] + o_v[None, :]).to(f32)
+    o_k = ttgl.arange(0, N, layout=VEC)
+    # First channels of the wave's heads in the packed q / k / v projection.
+    c_q = i_h * N
+    c_k = (H + i_h) * N
+    c_v = (2 * H + i_hv) * N
+    if CONV:
+        window_idx = ttgl.load(window_indices + i_n * stride_window_indices)
+        p_window = conv_window + window_idx.to(ttgl.int64) * stride_window
+        p_x = q + bos * stride_q
+        p_c = conv_states + state_idx * stride_conv
+        qs, q_history = _convolve(
+            p_x + c_q,
+            p_c + c_q * (CW - 1),
+            conv_weight + c_q * CW,
+            stride_q,
+            CW,
+            N,
+            CHANNELS,
+            VEC,
+        )
+        ks, k_history = _convolve(
+            p_x + c_k,
+            p_c + c_k * (CW - 1),
+            conv_weight + c_k * CW,
+            stride_q,
+            CW,
+            N,
+            CHANNELS,
+            VEC,
+        )
+        vs, v_history = _convolve(
+            p_x + c_v,
+            p_c + c_v * (CW - 1),
+            conv_weight + c_v * CW,
+            stride_q,
+            CW,
+            N,
+            CHANNELS,
+            VEC,
+        )
+    else:
+        qs = _load_window(q + bos * stride_q + c_q + o_k, stride_q)
+        ks = _load_window(k + bos * stride_k + c_q + o_k, stride_k)
+        vs = _load_window(v + bos * stride_v + i_hv * N + o_k, stride_v)
     b_a = ttgl.load(a + token * stride_a + i_hv).to(f32)
     b_b = ttgl.load(b + token * stride_b + i_hv).to(f32)
     b_A = ttgl.load(A_log + i_hv).to(f32)
     b_dt = ttgl.load(dt_bias + i_hv).to(f32)
 
-    q_norm = ttgl.sum(q_0 * q_0, axis=1) + ttgl.sum(q_1 * q_1, axis=1)
-    k_norm = ttgl.sum(k_0 * k_0, axis=1) + ttgl.sum(k_1 * k_1, axis=1)
-    q_scale = (1.0 / ttgl.sqrt(q_norm + 1e-6) * scale)[:, None]
-    k_scale = (1.0 / ttgl.sqrt(k_norm + 1e-6))[:, None]
-    k_0 *= k_scale
-    k_1 *= k_scale
-    k_hi_0 = k_0.to(dt)
-    k_hi_1 = k_1.to(dt)
-    k_lo_0 = (k_0 - k_hi_0.to(f32)).to(dt)
-    k_lo_1 = (k_1 - k_hi_1.to(f32)).to(dt)
-    # Rows [k high, q, k low, unused] of each half; the last ones reach no result.
-    keys = ttgl.allocate_shared_memory(dt, [2, BLOCK, HALF], PLAIN)
-    keys.index(0).slice(0, S).store(k_hi_0)
-    keys.index(0).slice(S, S).store((q_0 * q_scale).to(dt))
-    keys.index(0).slice(2 * S, S).store(k_lo_0)
-    keys.index(1).slice(0, S).store(k_hi_1)
-    keys.index(1).slice(S, S).store((q_1 * q_scale).to(dt))
-    keys.index(1).slice(2 * S, S).store(k_lo_1)
+    # Rows [k high, q, k low, unused]; the last ones reach no result.
+    keys = ttgl.allocate_shared_memory(dt, [BLOCK, N], PLAIN)
+    b_v = ttgl.zeros([S, N], f32, ROWS)
+    o_s = ttgl.arange(0, S, layout=TOKEN)
+    k_hi = ()
+    k_lo = ()
+    for t in ttgl.static_range(S):
+        q_t = qs[t].to(f32)
+        k_t = ks[t].to(f32)
+        k_t *= _rnorm(k_t)
+        k_hi += (k_t.to(dt),)
+        k_lo += ((k_t - k_hi[t].to(f32)).to(dt),)
+        q_t *= _rnorm(q_t) * scale
+        keys.slice(t, 1).store(k_hi[t][None, :])
+        keys.slice(S + t, 1).store(q_t.to(dt)[None, :])
+        keys.slice(2 * S + t, 1).store(k_lo[t][None, :])
+        v_t = ttgl.convert_layout(vs[t].to(f32), ttgl.SliceLayout(0, ROWS))
+        b_v = ttgl.where((o_s == t)[:, None], v_t[None, :], b_v)
     products = ttgl.allocate_shared_memory(f32, [BLOCK, BLOCK], PLAIN)
     acc = ttgl.zeros([BLOCK, BLOCK], f32, ACC)
     for i in ttgl.static_range(2):
-        rhs = keys.index(i).permute([1, 0]).load(layout=RHS)
-        acc = cdna5.wmma(keys.index(i).load(layout=LHS), rhs, acc)
+        rhs = keys.slice(i * HALF, HALF, dim=1).permute([1, 0]).load(layout=RHS)
+        acc = cdna5.wmma(keys.slice(i * HALF, HALF, dim=1).load(layout=LHS), rhs, acc)
     products.store(acc)
 
     # Gates of the window and (I + A)^-1, A strictly lower.
@@ -256,7 +356,6 @@ def _verify_kernel(
     softplus = ttgl.where(x <= SOFTPLUS_THRESHOLD, ttgl.log(1.0 + ttgl.exp(x)), x)
     g = -ttgl.exp(b_A) * softplus
     beta = 1.0 / (1.0 + ttgl.exp(-b_b))
-    o_s = ttgl.arange(0, S, layout=TOKEN)
     G = ttgl.zeros([S], f32, TOKEN)
     for j in ttgl.static_range(S):
         G = ttgl.where(o_s >= j, G + ttgl.sum(ttgl.where(o_s == j, g, 0.0), axis=0), G)
@@ -307,7 +406,7 @@ def _verify_kernel(
         records = ttgl.where((rec < n_history)[:, None], records, 0.0)
         acc = ttgl.zeros([BLOCK, BLOCK], f32, ACC)
         for i in ttgl.static_range(2):
-            rhs = keys.index(i).permute([1, 0]).load(layout=RHS)
+            rhs = keys.slice(i * HALF, HALF, dim=1).permute([1, 0]).load(layout=RHS)
             acc = cdna5.wmma(past_k[i], rhs, acc)
         used = ttgl.arange(0, BLOCK, layout=ttgl.SliceLayout(1, ACC)) < n_history
         scores.store(ttgl.where(used[:, None], acc, 0.0))
@@ -315,7 +414,7 @@ def _verify_kernel(
     cdna5.tdm.async_wait(0)
     acc = ttgl.zeros([N, BLOCK], f32, ACC)
     for i in ttgl.static_range(2):
-        rhs = keys.index(i).permute([1, 0]).load(layout=RHS)
+        rhs = keys.slice(i * HALF, HALF, dim=1).permute([1, 0]).load(layout=RHS)
         lhs = state_buf.slice(i * HALF, HALF, dim=1).load(layout=LHS)
         acc = cdna5.wmma(lhs, rhs, acc)
     projected = ttgl.allocate_shared_memory(f32, [N, BLOCK], PLAIN)
@@ -350,23 +449,34 @@ def _verify_kernel(
     p_d = d_cache + replay_idx * stride_d + off_v
     p_d_low = d_low_cache + replay_idx * stride_d_low + off_v
     p_g = g_cache + replay_idx * stride_g + slot
-    key_slot = i_h * L + (
-        (base + n_history + ttgl.arange(0, S, layout=ttgl.SliceLayout(1, KEYS)))
-        & (L - 1)
-    )
-    off_k = (key_slot * N)[:, None] + o_k[None, :]
-    p_hi = k_cache + replay_idx * stride_k_cache + off_k
-    p_lo = k_low_cache + replay_idx * stride_k_low + off_k
+    p_hi = k_cache + replay_idx * stride_k_cache + i_h * L * N + o_k
+    p_lo = k_low_cache + replay_idx * stride_k_low + i_h * L * N + o_k
     # The commit folds early enough for the window to fit.
     if n_history + S <= L:
         ttgl.store(p_d, d_hi)
         ttgl.store(p_d_low, d_lo)
         ttgl.store(p_g, g)
         if i_hv == i_h * R:
-            ttgl.store(p_hi, k_hi_0)
-            ttgl.store(p_hi + HALF, k_hi_1)
-            ttgl.store(p_lo, k_lo_0)
-            ttgl.store(p_lo + HALF, k_lo_1)
+            for t in ttgl.static_range(S):
+                at = ((base + n_history + t) & (L - 1)) * N
+                ttgl.store(p_hi + at, k_hi[t])
+                ttgl.store(p_lo + at, k_lo[t])
+    if CONV:
+        # Step t's window is columns t + 1 .. t + 3 of the history: one row holds them all.
+        columns: ttgl.constexpr = S + CW - 2
+        store_columns(p_window + c_v * columns, v_history, 1, columns, CHANNELS)
+        if i_hv == i_h * R:
+            store_columns(p_window + c_q * columns, q_history, 1, columns, CHANNELS)
+            store_columns(p_window + c_k * columns, k_history, 1, columns, CHANNELS)
+
+
+class ConvInputs(NamedTuple):
+    """The causal convolution for the verify to run on its q / k / v itself."""
+
+    weight: torch.Tensor  # [dim, width]
+    states: torch.Tensor  # [slots, dim, width - 1], read at the SSM state's slots
+    window: torch.Tensor  # [rows, tokens, dim, width - 1], deduplicated view
+    window_indices: torch.Tensor
 
 
 def launch(
@@ -393,7 +503,10 @@ def launch(
     is_flush: torch.Tensor,
     scale: float,
     null_block_id: int,
+    conv: Optional[ConvInputs] = None,
 ) -> None:
+    """With ``conv``, q / k / v are neighbouring views of one packed projection from before
+    the convolution."""
     value_heads = v.shape[1]
     _verify_kernel[(query_start_loc.shape[0] - 1, value_heads)](
         q,
@@ -416,6 +529,7 @@ def launch(
         write_pos,
         cache_base,
         is_flush,
+        *(conv or (None, None, None, None)),
         scale,
         q.stride(0),
         k.stride(0),
@@ -435,6 +549,12 @@ def launch(
         write_pos.stride(0),
         cache_base.stride(0),
         is_flush.stride(0),
+        0 if conv is None else conv.states.stride(0),
+        0 if conv is None else conv.window.stride(0),
+        0 if conv is None else conv.window_indices.stride(0),
+        CONV=conv is not None,
+        CW=CONV_WIDTH,
+        H=k.shape[1],
         R=value_heads // k.shape[1],
         N=HEAD_DIM,
         S=WINDOW,

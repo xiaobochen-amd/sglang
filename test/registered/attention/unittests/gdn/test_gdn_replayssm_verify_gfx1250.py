@@ -1,5 +1,6 @@
 """The Gluon ReplaySSM verify of gfx1250, called as the GDN backend calls it."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -50,8 +51,10 @@ def _case(rows, seed):
         replayssm_rawk=(key - key.to(DTYPE).float()).to(DTYPE),
         replayssm_beta=None,
     )
-    units = torch.randperm(rows + 1, device=DEVICE)[:rows] + 1
-    state_ids = torch.randperm(rows + 1, device=DEVICE)[:rows].int()
+    units, state_ids = (
+        torch.randperm(rows + 1, device=DEVICE, generator=gen)[:rows] for _ in range(2)
+    )
+    units, state_ids = units + 1, state_ids.int()
     if rows > 1:
         state_ids[1] = -1
     history = torch.zeros(slots, dtype=torch.int32, device=DEVICE)
@@ -191,6 +194,106 @@ def test_backend_call_takes_the_kernel_and_is_as_exact_as_triton(rows):
         gluon,
         triton,
     )
+
+
+def _forward_extend(rows):
+    """The backend's whole target verify, the packed projection to the output, with the
+    conv window it leaves for the commit."""
+    from sglang.srt.layers.attention.linear.gdn_backend import (
+        GDNAttnBackend,
+        causal_conv1d_update,
+    )
+    from sglang.srt.mem_cache.memory_pool import MambaPool
+
+    call = _case(rows, seed=rows)
+    gen = torch.Generator(DEVICE).manual_seed(1)
+    layer, pool = call["layer"], call["mamba_pool"]
+    dim, slots = (2 * H + HV) * D, call["layer_cache"].temporal.shape[0]
+    storage = torch.zeros(slots, dim, WINDOW + 2, device=DEVICE, dtype=DTYPE)
+    slot, channel, _ = storage.stride()
+    cache = MambaPool.SpeculativeState(
+        **vars(call["layer_cache"]),
+        conv=[torch.randn(slots, dim, 3, device=DEVICE, generator=gen).to(DTYPE)],
+        intermediate_ssm=None,
+        intermediate_conv_window=[
+            storage.as_strided((slots, WINDOW, dim, 3), (slot, 1, channel, 1))
+        ],
+    )
+    vars(layer).update(
+        layer_id=0,
+        q_dim=H * D,
+        k_dim=H * D,
+        v_dim=HV * D,
+        num_q_heads=H,
+        head_q_dim=D,
+        activation="silu",
+        bias=None,
+        conv_weights=torch.randn(dim, 4, device=DEVICE, generator=gen).to(DTYPE) * 0.5,
+    )
+    vars(pool).update(replayssm_spec_fold=False, replayssm_is_kda=False)
+    convolve = mock.Mock(side_effect=causal_conv1d_update)
+    backend = SimpleNamespace(
+        prefill_graph_metadata=None,
+        mis_metadata=None,
+        forward_metadata=SimpleNamespace(
+            query_start_loc=call["query_start_loc"],
+            mamba_cache_indices=call["cache_indices"],
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+            retrieve_parent_token=None,
+            verify_scratch_rows=call["replay_indices"],
+            request_units=call["replay_indices"],
+        ),
+        state_layer_cache=lambda layer_id: cache,
+        state_pool=pool,
+        verify_intermediate_state_indices=None,
+        req_to_token_pool=SimpleNamespace(size=slots),
+        requires_contiguous_prefill_state=False,
+        kernel_dispatcher=SimpleNamespace(verify_conv_update=convolve),
+        _use_strided_target_verify_qkv=False,
+        _replayssm_verify_cuda=False,
+        _replayssm_verify_num_stages=3,
+        _replayssm_verify_conv=GDNAttnBackend._replayssm_verify_conv,
+    )
+    backend._replayssm_target_verify = partial(
+        GDNAttnBackend._replayssm_target_verify, backend
+    )
+    tokens = rows * WINDOW
+    batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_target_verify=lambda: True),
+        req_pool_indices=None,
+        spec_info=SimpleNamespace(draft_token_num=WINDOW),
+    )
+    out = GDNAttnBackend.forward_extend(
+        backend,
+        layer,
+        batch,
+        torch.randn(tokens, dim, device=DEVICE, generator=gen).to(DTYPE),
+        call["a"],
+        call["b"],
+    )
+    torch.cuda.synchronize()
+    assert out.shape == (1, tokens, HV, D)
+    rings = [getattr(cache, name) for name in RINGS]
+    return convolve.call_count, storage, [out, *rings]
+
+
+@pytest.mark.parametrize("rows", [1, 12])
+def test_verify_with_its_convolution_equals_two_launches(rows):
+    """The window for the commit bit for bit; the norms of q and k add in another order."""
+    from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode as gdn
+
+    launches, window, results = _forward_extend(rows)
+    assert launches == 0
+    with mock.patch.object(gdn, "gdn_replayssm_verify_conv", return_value=None):
+        launches, two_window, two_results = _forward_extend(rows)
+    assert launches == 1
+    assert torch.equal(window.view(torch.int16), two_window.view(torch.int16))
+    for a, b in zip(results[:4], two_results[:4]):
+        a, b = a.float(), b.float()
+        assert torch.equal(a.isnan(), b.isnan())
+        a, b = a.nan_to_num(), b.nan_to_num()
+        assert (a - b).norm() <= 1e-3 * b.norm()
 
 
 def test_short_windows_and_other_states_keep_the_triton_kernel():

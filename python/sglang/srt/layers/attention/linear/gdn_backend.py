@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Tuple, Union
+from typing import NamedTuple, Optional, Tuple, Union
 
 import msgspec
 import torch
@@ -1711,23 +1711,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if is_target_verify:
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
-            mixed_qkv_reshaped = mixed_qkv.view(
-                batch_size, draft_token_num, -1
-            ).transpose(1, 2)
-            mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-            )
-            mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
+            verify_conv = None
+            if use_replayssm_spec and retrieve_next_token is None:
+                verify_conv = self._replayssm_verify_conv(
+                    layer=layer,
+                    mixed_qkv=mixed_qkv,
+                    layer_cache=mamba_cache_params,
+                    cache_indices=cache_indices[:batch_size],
+                    window_indices=intermediate_state_indices[:batch_size],
+                    query_start_loc=query_start_loc,
+                    draft_token_num=draft_token_num,
+                )
+            if verify_conv is None:
+                mixed_qkv_reshaped = mixed_qkv.view(
+                    batch_size, draft_token_num, -1
+                ).transpose(1, 2)
+                mixed_qkv_processed = self.kernel_dispatcher.verify_conv_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
+                mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             if forward_metadata.has_mamba_track_mask:
                 mixed_qkv_to_track = mixed_qkv[
@@ -1753,6 +1765,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             (is_cuda() or is_hip() or is_xpu())
             and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
             and not self._use_strided_target_verify_qkv
+            and not (is_target_verify and verify_conv is not None)
         ):
             query, key, value = fused_qkv_split_gdn_prefill(
                 mixed_qkv,
@@ -1805,6 +1818,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    conv=verify_conv,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -2219,6 +2233,43 @@ class GDNAttnBackend(MambaAttnBackendBase):
         )
         return True
 
+    @staticmethod
+    def _replayssm_verify_conv(
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        layer_cache: "MambaPool.SpeculativeState",
+        cache_indices: torch.Tensor,
+        window_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        draft_token_num: int,
+    ) -> Optional[NamedTuple]:
+        """What the verify needs to run the convolution itself; None where it cannot."""
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            gdn_replayssm_verify_conv,
+        )
+
+        return gdn_replayssm_verify_conv(
+            mixed_qkv=mixed_qkv,
+            num_k_heads=layer.num_k_heads,
+            num_v_heads=layer.num_v_heads,
+            weight=layer.conv_weights,
+            bias=layer.bias,
+            activation=layer.activation,
+            conv_states=layer_cache.conv[0],
+            state_indices=cache_indices,
+            window=layer_cache.intermediate_conv_window[0],
+            window_indices=window_indices,
+            query_start_loc=query_start_loc,
+            checkpoint_state=layer_cache.temporal,
+            d_cache=layer_cache.replayssm_d,
+            k_cache=layer_cache.replayssm_k,
+            rawv_cache=layer_cache.replayssm_rawv,
+            rawk_cache=layer_cache.replayssm_rawk,
+            beta_cache=layer_cache.replayssm_beta,
+            max_spec_len=draft_token_num,
+        )
+
     def _replayssm_target_verify(
         self,
         *,
@@ -2234,6 +2285,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
+        conv: Optional[NamedTuple] = None,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -2322,6 +2374,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
             num_stages=self._replayssm_verify_num_stages,
+            conv=conv,
         )
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)
