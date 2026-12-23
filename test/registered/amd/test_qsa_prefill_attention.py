@@ -15,6 +15,9 @@ The q / k Gemma RMSNorm + gate split runs 8 rows per CTA from 9216 q rows
 last CTAs, an odd token stride, and below its threshold.
 """
 
+import contextlib
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,8 +25,10 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.jit.utils import tlx_runtime
 from sglang.srt.layers import qk_norm
 from sglang.srt.layers.attention.qsa import sparse_attn
+from sglang.srt.model_executor.runner import base_runner
 from sglang.srt.utils import is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -418,8 +423,12 @@ def _forward_extend(backend, attention, *, rows, prefix):
     )
 
 
+class _Recorded(Exception):
+    pass
+
+
 class _Builds:
-    """Within ``recorded``, Triton launches only leave the key of the build they need."""
+    """Within ``recorded``, Triton launches stop at the key of the build they need."""
 
     def __init__(self):
         self.keys = set()
@@ -427,14 +436,20 @@ class _Builds:
     def recorded(self):
         from triton.runtime import jit
 
-        def run(kernel, *args, grid, warmup, **kwargs):
-            device = jit.driver.active.get_current_device()
-            _, key_cache, _, _, binder = kernel.device_caches[device]
-            _, specialization, options = binder(*args, **kwargs)
-            key = jit.compute_cache_key(key_cache, specialization, options)
-            self.keys.add((kernel.fn.__name__, key))
+        launch, key_of = jit.JITFunction.run, jit.compute_cache_key
 
-        return patch.object(jit.JITFunction, "run", run)
+        def run(kernel, *args, **kwargs):
+            try:
+                launch(kernel, *args, **kwargs)
+            except _Recorded as key:
+                self.keys.add((kernel.fn.__name__, *key.args))
+
+        def stop(*args):
+            raise _Recorded(key_of(*args))
+
+        return patch.multiple(jit, compute_cache_key=stop), patch.object(
+            jit.JITFunction, "run", run
+        )
 
 
 @unittest.skipUnless(
@@ -443,6 +458,13 @@ class _Builds:
 )
 class TestQSASparsePrefillPrewarm(CustomTestCase):
     """A build made while serving stalls every request for more than a second."""
+
+    def _warmup(self, at_init, backend, attention):
+        """The part of ``BaseRunner._warmup`` that builds these kernels."""
+        tlx_runtime.load_utlx_plugin()
+        key, run = at_init.recorded()
+        with key, run:
+            backend.prewarm_prefill_kernels(torch.nn.ModuleList([attention]))
 
     def _check(self, at_init, serving):
         asked = {build for build in serving.keys if build[0] in _ATTENTION_KERNELS}
@@ -456,7 +478,7 @@ class TestQSASparsePrefillPrewarm(CustomTestCase):
         slot table, and dtype and alignment of the bounds change too."""
         q = torch.empty((_MOST, Q_HEADS, HEAD_DIM), dtype=torch.bfloat16, device=DEVICE)
         fresh = torch.empty((_MOST, KV_HEADS, HEAD_DIM), dtype=q.dtype, device=DEVICE)
-        indices = torch.empty((_MOST, TOPK + 3), dtype=torch.int32, device=DEVICE)
+        indices = torch.empty((_MOST + 3, TOPK + 3), dtype=torch.int32, device=DEVICE)
         bounds = [
             torch.empty(32, dtype=dtype, device=DEVICE)[start:]
             for dtype in (torch.int32, torch.int64)
@@ -466,13 +488,19 @@ class TestQSASparsePrefillPrewarm(CustomTestCase):
             backend, attention = _serving_backend(kv_dtype)
             pool = backend.token_to_kv_pool.layer_router.read(0).key()
             at_init, serving = _Builds(), _Builds()
-            with at_init.recorded():
-                backend.prewarm_prefill_kernels(torch.nn.ModuleList([attention]))
-            with serving.recorded():
+            self._warmup(at_init, backend, attention)
+            # What Inductor does when torch.compile first generates Triton code.
+            with contextlib.suppress(ImportError):
+                import triton.language.extra.tlx  # noqa: F401
+            key, run = serving.recorded()
+            with key, run:
                 for rows in range(1, _MOST + 1):
                     requests, lens = 1 + rows % 17, bounds[rows % 4]
-                    table = indices[:requests, : 1 + rows % 2050]
-                    x = (q[:rows], pool, pool, table, indices[:rows])
+                    table = indices[rows % 3 :, rows % 2 :][
+                        :requests, : 1 + rows % 2049
+                    ]
+                    tokens = indices[rows % 3 : rows % 3 + rows]
+                    x = (q[:rows], pool, pool, table, tokens)
                     x += (lens[: requests + 1], lens[:requests], SCALE)
                     sparse_attn.sparse_gqa_paged_prefill_triton(
                         *x, max_q=rows, page_size=PAGE
@@ -483,14 +511,49 @@ class TestQSASparsePrefillPrewarm(CustomTestCase):
             with self.subTest(kv_dtype=kv_dtype):
                 self._check(at_init, serving)
 
+    def test_warmup_loads_the_plugin_before_it_builds(self):
+        """uTLX changes the key of every Triton build once it is loaded."""
+        loaded = []
+        runner = SimpleNamespace(model_runner=SimpleNamespace(device="cuda"))
+        with (
+            patch.object(tlx_runtime, "load_utlx_plugin", lambda: loaded.append(1)),
+            patch.object(
+                base_runner,
+                "attach_flashinfer_managed_autotune_cache",
+                side_effect=_Recorded,
+            ),
+            self.assertRaises(_Recorded),
+        ):
+            base_runner.BaseRunner._warmup(runner)
+        self.assertEqual(loaded, [1])
+
+    def test_torch_compile_changes_no_key_after_warmup(self):
+        """In a fresh interpreter: loading uTLX is all that torch.compile does to them."""
+        code = """
+import torch
+from sglang.kernels.jit.utils.tlx_runtime import load_utlx_plugin
+load_utlx_plugin()
+import triton.backends.amd.compiler as hip
+from triton import knobs
+state = lambda: (knobs.runtime.add_stages_inspection_hook, hip.HIPOptions)
+before = state()
+torch.compile(lambda x: (x * 2).sum())(torch.ones(64, device="cuda"))
+assert "triton.language.extra" in __import__("sys").modules
+assert state() == before
+"""
+        subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+
     def test_the_calls_of_the_backend(self):
         limits = [2**i + j for i in range(14) for j in (-1, 0, 1)]
         for kv_dtype in (torch.float8_e4m3fn, torch.bfloat16):
             backend, attention = _serving_backend(kv_dtype)
             at_init, serving = _Builds(), _Builds()
-            with at_init.recorded():
-                backend.prewarm_prefill_kernels(torch.nn.ModuleList([attention]))
-            with serving.recorded():
+            self._warmup(at_init, backend, attention)
+            # What Inductor does when torch.compile first generates Triton code.
+            with contextlib.suppress(ImportError):
+                import triton.language.extra.tlx  # noqa: F401
+            key, run = serving.recorded()
+            with key, run:
                 for rows in (*limits[1:], 777, 5001, _MOST):
                     for prefix in (rows % 50 + 1, 0):
                         _forward_extend(backend, attention, rows=rows, prefix=prefix)

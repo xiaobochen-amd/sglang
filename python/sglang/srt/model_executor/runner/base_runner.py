@@ -69,6 +69,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
 from sglang.srt.utils import empty_context, log_info_on_rank0
+from sglang.srt.utils.device import is_gfx1250_supported, is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -278,6 +279,12 @@ class BaseRunner(ABC):
 
         if mr.device != "cuda":
             return
+
+        if is_hip() and is_gfx1250_supported():
+            from sglang.kernels.jit.utils.tlx_runtime import load_utlx_plugin
+
+            # Ahead of every launch below, whose builds serving is to find again.
+            load_utlx_plugin()
 
         # First, so that everything below tunes into the store serving reads.
         attach_flashinfer_managed_autotune_cache(mr)

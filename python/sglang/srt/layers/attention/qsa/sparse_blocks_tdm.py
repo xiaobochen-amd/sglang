@@ -34,7 +34,12 @@ _NEG_INF = gl.constexpr(float("-inf"))
 # would compile while serving.
 @gluon.jit(
     do_not_specialize=["slot_tables", "sr_m"],
-    do_not_specialize_on_alignment=["req_to_token", "row_req", "seq_lens"],
+    do_not_specialize_on_alignment=[
+        "req_to_token",
+        "row_req",
+        "block_rows",
+        "seq_lens",
+    ],
 )
 def _sparse_blocks_tdm_kernel(
     q_ptr,
