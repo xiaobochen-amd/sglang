@@ -50,15 +50,11 @@ def _down_tile(rows: int, hc: int, hs: int, block_k: int, wgps: int) -> tuple[in
     return 128, 1
 
 
-def _up_tile(rows: int, r: int) -> tuple[int, int, int]:
+def _up_tile(rows: int) -> tuple[int, int, int]:
     """(row block, column block, warps), tuned on MI455 at HS=2560."""
     if rows <= 320:
         return 32, 64, 4
-    if rows <= 768:
-        return 64, 64, 8
-    if r > 320:  # The accumulators of larger tiles leave too few registers.
-        return 128, 64, 8
-    return (256, 64, 8) if rows > 4096 else (128, 128, 8)
+    return (64, 64, 8) if rows <= 768 else (128, 64, 8)
 
 
 def _pad4(n: int) -> int:
@@ -192,7 +188,7 @@ def hc_mix_opt_prefill(
         block_m=8 if spb == 4 else 16,
         block_r=_BLOCK_R,
     )
-    up_m, up_j, up_warps = _up_tile(m, r)
+    up_m, up_j, up_warps = _up_tile(m)
     launch_up(
         t,
         w_up,
@@ -207,5 +203,6 @@ def hc_mix_opt_prefill(
         block_r=_BLOCK_R,
         num_buffers=_NUM_BUFFERS,
         num_warps=up_warps,
+        x_last=up_m > 64,
     )
     return out, g

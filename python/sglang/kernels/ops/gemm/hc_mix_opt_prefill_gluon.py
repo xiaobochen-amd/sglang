@@ -504,6 +504,7 @@ def _hc_prefill_up_kernel(
     BLOCK_J: ttgl.constexpr,
     BLOCK_R: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
+    X_LAST: ttgl.constexpr,
     T_SMEM: ttgl.constexpr,
     W_SMEM: ttgl.constexpr,
     X_SMEM: ttgl.constexpr,
@@ -512,16 +513,21 @@ def _hc_prefill_up_kernel(
     OUT_SMEM: ttgl.constexpr,
     ACC: ttgl.constexpr,
 ):
-    """out[m, j] = mean_c sigmoid(t[m] . w_up[c * HS + j]) * normed[m, c * HS + j]"""
+    """out[m, j] = mean_c sigmoid(t[m] . w_up[c * HS + j]) * normed[m, c * HS + j]
+
+    X_LAST: the residual tile takes the LDS of the weights when they are used up, and a
+    wave holds half a chunk of operands at a time. Two programs then share a WGP, and one
+    computes while the other waits for its first or last copies."""
     ttgl.static_assert(HC == 2 or HC == 4, "one accumulator per branch, written out")
     NUM_R: ttgl.constexpr = R // BLOCK_R
+    STEP_R: ttgl.constexpr = BLOCK_R // 2 if X_LAST else BLOCK_R
+    EARLY: ttgl.constexpr = 2 if X_LAST else 3
     dt: ttgl.constexpr = x_ptr.dtype.element_ty
     m0 = ttgl.program_id(0) * BLOCK_M
     j0 = ttgl.program_id(1) * BLOCK_J
     m64 = m0.to(ttgl.int64)
     t_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, BLOCK_M, BLOCK_R], T_SMEM)
     w_buf = ttgl.allocate_shared_memory(dt, [NUM_BUFFERS, HC, BLOCK_J, BLOCK_R], W_SMEM)
-    x_buf = ttgl.allocate_shared_memory(dt, [HC, BLOCK_M, BLOCK_J], X_SMEM)
     t_desc = cdna5.tdm.make_tensor_descriptor(
         base=t_ptr + m64 * R,
         shape=(num_rows - m0, R),
@@ -564,7 +570,9 @@ def _hc_prefill_up_kernel(
     for i in ttgl.static_range(min(NUM_BUFFERS, NUM_R)):
         cdna5.tdm.async_load(t_desc, [0, i * BLOCK_R], t_buf.index(i))
         cdna5.tdm.async_load(w_desc, [0, 0, i * BLOCK_R], w_buf.index(i))
-    cdna5.tdm.async_load(x_desc, [0, 0, 0], x_buf)
+    if not X_LAST:
+        x_buf = ttgl.allocate_shared_memory(dt, [HC, BLOCK_M, BLOCK_J], X_SMEM)
+        cdna5.tdm.async_load(x_desc, [0, 0, 0], x_buf)
     cdna5.tdm.async_load(rstd_desc, [0, 0], rstd_buf)
     cdna5.tdm.async_load(norm_w_desc, [0, 0], norm_w_buf)
 
@@ -575,27 +583,33 @@ def _hc_prefill_up_kernel(
     acc2 = ttgl.zeros([BLOCK_M, BLOCK_J], ttgl.float32, ACC)
     acc3 = ttgl.zeros([BLOCK_M, BLOCK_J], ttgl.float32, ACC)
     for i in ttgl.static_range(NUM_R):
-        # Copies complete in order: two for every later chunk, and the epilogue's three.
+        # Copies complete in order: two for every later chunk, and the epilogue's.
         if i < NUM_BUFFERS:
-            cdna5.tdm.async_wait((min(i + NUM_BUFFERS, NUM_R) - 1 - i) * 2 + 3)
+            cdna5.tdm.async_wait((min(i + NUM_BUFFERS, NUM_R) - 1 - i) * 2 + EARLY)
         else:
             cdna5.tdm.async_wait((min(i + NUM_BUFFERS, NUM_R) - 1 - i) * 2)
-        a = t_buf.index(i % NUM_BUFFERS).load(layout=OPA)
-        w = w_buf.index(i % NUM_BUFFERS).reshape([HC * BLOCK_J, BLOCK_R])
-        b0 = w.slice(0 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
-        b1 = w.slice(1 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
-        if HC == 4:
-            b2 = w.slice(2 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
-            b3 = w.slice(3 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
-        if i + NUM_BUFFERS < NUM_R:
-            r0 = (i + NUM_BUFFERS) * BLOCK_R
-            cdna5.tdm.async_load(t_desc, [0, r0], t_buf.index(i % NUM_BUFFERS))
-            cdna5.tdm.async_load(w_desc, [0, 0, r0], w_buf.index(i % NUM_BUFFERS))
-        acc0 = cdna5.wmma(a, b0, acc0)
-        acc1 = cdna5.wmma(a, b1, acc1)
-        if HC == 4:
-            acc2 = cdna5.wmma(a, b2, acc2)
-            acc3 = cdna5.wmma(a, b3, acc3)
+        t_chunk = t_buf.index(i % NUM_BUFFERS)
+        w_chunk = w_buf.index(i % NUM_BUFFERS).reshape([HC * BLOCK_J, BLOCK_R])
+        for r in ttgl.static_range(0, BLOCK_R, STEP_R):
+            a = t_chunk.slice(r, STEP_R, dim=1).load(layout=OPA)
+            w = w_chunk.slice(r, STEP_R, dim=1)
+            b0 = w.slice(0 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
+            b1 = w.slice(1 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
+            if HC == 4:
+                b2 = w.slice(2 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
+                b3 = w.slice(3 * BLOCK_J, BLOCK_J).permute([1, 0]).load(layout=OPB)
+            if r + STEP_R == BLOCK_R and i + NUM_BUFFERS < NUM_R:
+                r0 = (i + NUM_BUFFERS) * BLOCK_R
+                cdna5.tdm.async_load(t_desc, [0, r0], t_buf.index(i % NUM_BUFFERS))
+                cdna5.tdm.async_load(w_desc, [0, 0, r0], w_buf.index(i % NUM_BUFFERS))
+            acc0 = cdna5.wmma(a, b0, acc0)
+            acc1 = cdna5.wmma(a, b1, acc1)
+            if HC == 4:
+                acc2 = cdna5.wmma(a, b2, acc2)
+                acc3 = cdna5.wmma(a, b3, acc3)
+    if X_LAST:
+        x_buf = ttgl.allocate_shared_memory(dt, [HC, BLOCK_M, BLOCK_J], X_SMEM)
+        cdna5.tdm.async_load(x_desc, [0, 0, 0], x_buf)
     cdna5.tdm.async_wait(0)
 
     x = x_buf.reshape([HC * BLOCK_M, BLOCK_J])
@@ -812,6 +826,7 @@ def launch_up(
     block_r: int,
     num_buffers: int,
     num_warps: int,
+    x_last: bool,
 ):
     rows, r = t.shape
     _hc_prefill_up_kernel[(triton.cdiv(rows, block_m), hs // block_j)](
@@ -833,6 +848,7 @@ def launch_up(
         BLOCK_J=block_j,
         BLOCK_R=block_r,
         NUM_BUFFERS=num_buffers,
+        X_LAST=x_last,
         **_up_layouts(block_m, block_j, block_r, hc, num_warps),
         num_warps=num_warps,
     )
