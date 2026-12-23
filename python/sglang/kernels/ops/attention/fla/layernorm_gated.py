@@ -27,6 +27,7 @@ from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
     device_context,
+    is_gfx1250_supported,
     is_npu,
     next_power_of_2,
 )
@@ -307,6 +308,34 @@ def _layer_norm_fwd(
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
+    if quant_heads and is_gfx1250_supported():
+        from sglang.kernels.ops.attention.fla import layernorm_gated_gfx1250
+
+        if layernorm_gated_gfx1250.supports(
+            x=x,
+            weight=weight,
+            z=z,
+            heads=quant_heads,
+            has_bias=bias is not None,
+            is_rms_norm=is_rms_norm,
+            norm_before_gate=norm_before_gate,
+            activation=activation,
+        ):
+            assert ngroups == 1 and M % quant_heads == 0
+            tokens = M // quant_heads
+            q = x.new_empty(tokens, quant_heads * N, dtype=torch.float8_e4m3fn)
+            s = x.new_empty(tokens, 1, dtype=torch.float32)
+            layernorm_gated_gfx1250.launch(
+                x=x,
+                z=z,
+                weight=weight,
+                eps=eps,
+                heads=quant_heads,
+                activation=activation,
+                q=q,
+                s=s,
+            )
+            return (q, s), None, None
     # allocate output
     if out is not None:
         assert out.shape == x.shape

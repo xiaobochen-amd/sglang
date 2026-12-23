@@ -1201,8 +1201,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return self.out_proj(fp8)[0]
 
         if (
-            not use_strided_prefill_z
-            and core_attn_out.shape[0] > 0
+            core_attn_out.shape[0] > 0
             and core_attn_out.shape[0] % nv == 0
             and self.attn_tp_size == 1
             and self.norm.group_size is None
