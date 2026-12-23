@@ -36,7 +36,6 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     build_track_rows,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
-    FlyDSLGDNKernel,
     create_flydsl_gdn_kernel,
 )
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
@@ -60,6 +59,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -884,8 +884,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
     def supports_prefill_graph_extend(self) -> bool:
         # Read here, not in __init__: the support check reads model_config.
+        enabled = envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND
         return (
-            envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get()
+            (
+                enabled.get()
+                or (
+                    not enabled.is_set()
+                    and self.kernel_dispatcher.extend_kernel.prefers_prefill_graph
+                )
+            )
             # drafts keep their eager GDN extend; only the target's is captured
             and not self.is_draft_worker
             and self._prefill_graph_extend_supported()
@@ -948,6 +955,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def refresh_prefill_graph_metadata(
         self, meta: GDNPrefillGraphMetadata, forward_batch: ForwardBatch
     ) -> None:
+        # A replay does not repeat the layers' own waits for a host load-back.
+        self.token_to_kv_pool.layer_router.wait_for_part(STATE_PART)
         self._fill_prefill_graph_metadata(
             meta=meta,
             forward_batch=forward_batch,
@@ -1048,8 +1057,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # DP-attention padding can label a decode batch as extend; the linear
         # layers dispatch on the logical mode, so build no schedule for it.
         if (
-            isinstance(extend_kernel, FlyDSLGDNKernel)
-            and forward_batch.logical_forward_mode.is_extend()
+            forward_batch.logical_forward_mode.is_extend()
             and not forward_batch.forward_mode.is_target_verify()
             and not forward_batch.forward_mode.is_mixed()
             and not forward_batch.eager_mixed_as_extend
@@ -1513,10 +1521,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        output: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """forward_extend's plain-extend chain on a captured bucket's static
         tables, so every launch grid depends only on the bucket. Rows past the
-        batch belong to no sequence; chunk_fwd_o leaves them zero."""
+        batch belong to no sequence; the extend leaves them zero. ``output``: where
+        an extend that can write there puts its result."""
         if not isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel):
             raise RuntimeError("only an external prefill body captures this extend")
         meta = self.prefill_graph_metadata
@@ -1546,7 +1556,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
-        g, beta = self._prefill_gates(layer, a, b)
+        g = beta = None
+        if not self.kernel_dispatcher.extend_kernel.defers_prefill_gates:
+            g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
         h_track = None
@@ -1564,11 +1576,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             v=value,
             g=g,
             beta=beta,
+            a=a,
+            b=b,
+            A_log=layer.A_log,
+            dt_bias=layer.dt_bias,
+            output=output,
             ssm_states=ssm_states,
             cache_indices=meta.cache_indices,
             query_start_loc=meta.cu_seqlens,
             chunk_indices=meta.chunk_indices,
             chunk_offsets=meta.chunk_offsets,
+            cu_seqlens_by_count=(meta.cu_single, meta.cu_several),
             track_state=h_track,
             needs_track_state=meta.track and h_track is None,
             track_chunk_idx=meta.track_chunk_idx if h_track is not None else None,
@@ -1610,7 +1628,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         is_target_verify = forward_batch.forward_mode.is_target_verify()
         if self.prefill_graph_metadata is not None and not is_target_verify:
             return self._forward_extend_in_graph(
-                layer=layer, mixed_qkv=mixed_qkv, a=a, b=b
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                output=kwargs.get("linear_attn_output"),
             )
         forward_metadata = self.forward_metadata
 
