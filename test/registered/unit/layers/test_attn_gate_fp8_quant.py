@@ -60,7 +60,8 @@ def test_attached_copy(t: int, fp8_attn: bool) -> None:
     q_ref, s_ref = per_token_group_quant_fp8(y_ref, group_size=HID)
     with ew.per_token_fp8_gate_output():
         y = ew.fused_sigmoid_mul(attn.clone(), gate, inplace=inplace)
-    assert torch.equal(y, y_ref)
+    if not is_gfx1250_supported():  # there only the FP8 copy is written
+        assert torch.equal(y, y_ref)
     fp8 = ew.take_per_token_fp8(y)
     assert fp8 is not None
     assert torch.equal(_bits(fp8[0]), _bits(q_ref))
@@ -75,3 +76,16 @@ def test_inplace_call_outside_the_request_clears_a_stale_copy() -> None:
     assert y is attn
     ew.fused_sigmoid_mul(attn, gate, inplace=True)
     assert ew.take_per_token_fp8(attn) is None
+
+
+@pytest.mark.skipif(not is_gfx1250_supported(), reason="gfx1250 writes only the copy")
+@pytest.mark.parametrize("t", [4, 680])
+def test_gfx1250_leaves_the_attention_output_alone(t: int) -> None:
+    attn, gate = _inputs(t, False)
+    before = attn.clone()
+    with ew.per_token_fp8_gate_output():
+        y = ew.fused_sigmoid_mul(attn, gate.reshape(t, HID), inplace=True)
+    assert y is attn and torch.equal(attn, before)
+    q, s = ew.take_per_token_fp8(y)
+    q_ref, s_ref = ew.fused_sigmoid_mul(before, gate, quant=True)
+    assert torch.equal(_bits(q), _bits(q_ref)) and torch.equal(s, s_ref)

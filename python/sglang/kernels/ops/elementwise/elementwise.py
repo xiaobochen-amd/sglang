@@ -12,6 +12,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
 _is_hip = is_hip()
+_is_gfx1250 = _is_hip and is_gfx1250_supported()
 # Inside per_token_fp8_gate_output, fused_sigmoid_mul attaches the per-token FP8 copy of
 # its output under this attribute; take_per_token_fp8 removes it.
 _PER_TOKEN_FP8_ATTR = "_sglang_per_token_fp8"
@@ -28,7 +29,8 @@ def _is_e4m3fn_rocm() -> bool:
 def per_token_fp8_gate_output():
     """Inside, fused_sigmoid_mul also writes the per-token FP8 copy of its BF16 output
     and attaches it (take_per_token_fp8), for a caller whose next GEMM takes a per-token
-    FP8 input: the gated attention output feeding an FP8 o_proj."""
+    FP8 input: the gated attention output feeding an FP8 o_proj. The caller must take an
+    attached copy: on gfx1250 the BF16 output itself is then not written."""
     token = _attach_per_token_fp8.set(True)
     try:
         yield
@@ -158,7 +160,10 @@ def fused_sigmoid_mul(
         block_h = triton.next_power_of_2(hidden_dim)
         q = torch.empty(out.shape, dtype=torch.float8_e4m3fn, device=out.device)
         s = torch.empty((num_tokens, 1), dtype=torch.float32, device=q.device)
-        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": attach}
+        # On gfx1250 storing over the attention kernel's fresh output takes longer than the
+        # rest of the kernel, and nothing reads the result next to its FP8 copy.
+        store_out = attach and not _is_gfx1250
+        kwargs = {"q_ptr": q, "s_ptr": s, "QUANT": True, "STORE_OUT": store_out}
     grid = (num_tokens, triton.cdiv(hidden_dim, block_h))
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
