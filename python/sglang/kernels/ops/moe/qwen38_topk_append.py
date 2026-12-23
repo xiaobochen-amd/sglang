@@ -80,6 +80,7 @@ def _topk_append_kernel(
     HIDDEN: gl.constexpr,
     BLOCK_H: gl.constexpr,
     ROWS: gl.constexpr,
+    LOADS: gl.constexpr,
     H_LAYOUT: gl.constexpr,
     LANE_LAYOUT: gl.constexpr,
     SORT_PAIRS: gl.constexpr,
@@ -97,20 +98,21 @@ def _topk_append_kernel(
     first = r_in[:, None] * (stride_lm // 4) + lanes[None, :] * 4
     words = [gl.load(word_ptr + first + q) for q in (0, 1, 2, 3)]
 
-    # The shared-gate logit of each row, with the append kernel's layout and reduction.
+    # The shared-gate logit of each row, with the append kernel's layout and reduction. A
+    # reduction ends in a barrier, so the rows are loaded LOADS at a time ahead of theirs.
     offs_h = gl.arange(0, BLOCK_H, layout=H_LAYOUT)
     mask_h = offs_h < HIDDEN
-    w = gl.load(wg_ptr + offs_h, mask=mask_h, other=0.0).to(gl.float32)
+    w = gl.load(wg_ptr + offs_h, mask=mask_h, other=0.0)
     shared = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, LANE_LAYOUT))
-    for i in gl.static_range(ROWS):
-        ri = gl.minimum(r0 + i, M - 1)
-        h = gl.load(
-            x_ptr + ri.to(gl.int64) * stride_xm + offs_h,
-            mask=mask_h,
-            other=0.0,
-        ).to(gl.float32)
-        logit = gl.sum(h * w, axis=0)
-        shared = gl.where(rows == i, logit, shared)
+    for first_row in gl.static_range(0, ROWS, LOADS):
+        hidden = ()
+        for i in gl.static_range(LOADS):
+            ri = gl.minimum(r0 + first_row + i, M - 1).to(gl.int64)
+            h = gl.load(x_ptr + ri * stride_xm + offs_h, mask=mask_h, other=0.0)
+            hidden = hidden + (h,)
+        for i in gl.static_range(LOADS):
+            logit = gl.sum(hidden[i].to(gl.float32) * w.to(gl.float32), axis=0)
+            shared = gl.where(rows == first_row + i, logit, shared)
 
     # One int32 key per logit: the order-preserving 16-bit code of its BF16 value in the
     # high half, 65535 - id in the low half, so one max reduction yields the largest
@@ -180,7 +182,7 @@ def supported(router_logits, x, shared_weight) -> bool:
 
 
 def _rows_per_program(m: int) -> int:
-    return 2 if m <= 2048 else 4 if m <= 8192 else ROWS
+    return 2 if m <= 1536 else 4 if m <= 5120 else ROWS
 
 
 def qwen38_topk_append(router_logits, x, shared_weight, shared_scale, rows=None):
@@ -206,6 +208,7 @@ def qwen38_topk_append(router_logits, x, shared_weight, shared_scale, rows=None)
         HIDDEN=HIDDEN,
         BLOCK_H=triton.next_power_of_2(HIDDEN),
         ROWS=rows,
+        LOADS=min(rows, 4),
         H_LAYOUT=gl.BlockedLayout([8], [32], [NUM_WARPS], [0]),
         LANE_LAYOUT=gl.BlockedLayout([1, 1], [1, 32], [NUM_WARPS, 1], [1, 0]),
         SORT_PAIRS=_merge_exchange(16),
