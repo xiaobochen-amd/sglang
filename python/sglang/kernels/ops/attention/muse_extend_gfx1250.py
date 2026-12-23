@@ -268,6 +268,26 @@ def _muse_extend_gfx1250_kernel(
 # (BLOCK_Q, TILE, num_warps, STAGES, waves_per_eu, FP8_DOT)
 CONFIG = dict(BLOCK_Q=16, TILE=64, num_warps=4, STAGES=3, waves_per_eu=2, FP8_DOT=True)
 CONFIG_WINDOW = dict(STAGES=2)
+# MI455X TP4 (4 KV heads per rank), AgentX c64 prefill: 16K-token chunks of 1-6 requests on 30K..150K-token cached
+# prefixes. From this many query tokens a call runs 32-token query blocks (256-row Q tiles read every K / V tile for
+# twice the rows): 17-34% faster on full layers (16K tokens on a 131K prefix: 10.6 -> 8.1 ms; 4 x 4K on 100K:
+# 8.9 -> 5.8 ms) and 10-12% on sliding ones, same results bit for bit. Below it the 32-token grid no longer fills
+# the GPU: full layers keep 16-token blocks with 128-key tiles instead (512 tokens on a 150K prefix: 1.17 -> 1.00 ms).
+CONFIG_LARGE_MIN_TOKENS = 4096
+CONFIG_LARGE = dict(BLOCK_Q=32)
+CONFIG_SMALL_FULL = dict(TILE=128)
+
+
+def _launch_config(n_tokens: int, window: int, cfg=None) -> dict:
+    out = dict(CONFIG)
+    if window and window > 0:
+        out.update(CONFIG_WINDOW)
+    if n_tokens >= CONFIG_LARGE_MIN_TOKENS:
+        out.update(CONFIG_LARGE)
+    elif not (window and window > 0):
+        out.update(CONFIG_SMALL_FULL)
+    out.update(cfg or {})
+    return out
 
 
 @triton.jit
@@ -356,11 +376,10 @@ def muse_extend_attention_gfx1250(
     cfg=None,
 ):
     """Same contract as muse_extend_gluon.muse_extend_attention: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q``
-    and the paged FP8 cache; ``window`` > 0 = sliding (key visible when q - window < key <= q)."""
-    cfg = dict(
-        CONFIG, **(CONFIG_WINDOW if window and window > 0 else {}), **(cfg or {})
-    )
+    and the paged FP8 cache; ``window`` > 0 = sliding (key visible when q - window < key <= q). ``cfg`` overrides
+    the launch picked by the number of query tokens (``_launch_config``)."""
     n = q.shape[0]
+    cfg = _launch_config(n, window, cfg)
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
     bq = cfg["BLOCK_Q"]
