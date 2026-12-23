@@ -2392,3 +2392,60 @@ def prewarm_gdn_prefill_kernels(
         attn_backend.linear_attn_backend, GDNAttnBackend
     ):
         attn_backend.linear_attn_backend.prewarm_flashinfer_extend(model)
+
+
+def prewarm_gdn_verify_commit(
+    *,
+    attn_backend: AttentionBackend,
+    max_rows: int,
+    max_spec_len: Optional[int],
+    has_track: bool,
+) -> None:
+    """Build the kernels that commit a target verify's states behind a runner's attention
+    backend; verified on gfx1250 only."""
+    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+
+    if isinstance(attn_backend, TboAttnBackend):
+        attn_backend = attn_backend.primary
+    if not (
+        is_gfx1250_supported()
+        and max_spec_len is not None
+        and isinstance(attn_backend, HybridLinearAttnBackend)
+        and isinstance(attn_backend.linear_attn_backend, GDNAttnBackend)
+    ):
+        return
+    pool = attn_backend.linear_attn_backend.state_pool
+    if not isinstance(pool.mamba_cache, MambaPool.SpeculativeState):
+        return
+    if pool.replayssm_cache_base is not None:
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            prewarm_gdn_replayssm_commit,
+        )
+
+        prewarm_gdn_replayssm_commit(
+            spec_state=pool.mamba_cache,
+            write_pos=pool.replayssm_spec_write_pos,
+            cache_base=pool.replayssm_cache_base,
+            is_flush=pool.replayssm_is_flush,
+            max_rows=max_rows,
+            max_spec_len=max_spec_len,
+            has_track=has_track,
+            fold_every_commit=pool.mamba_cache.temporal.dtype != torch.float32,
+        )
+    else:
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            scatter_mamba_states_after_mtp_verify,
+        )
+
+        # Rows without a slot: the kernels skip them.
+        slots = torch.full((2,), -1, dtype=torch.int32, device=pool.device)
+        steps = torch.full((2,), -1, dtype=torch.int64, device=pool.device)
+        scatter_mamba_states_after_mtp_verify(
+            pool.mamba_cache,
+            slots,
+            steps,
+            steps if has_track else None,
+            steps if has_track else None,
+            skip_ssm=pool.mamba_cache.intermediate_ssm is None,
+            conv_raw_indices=attn_backend.conv_scatter_raw_indices,
+        )

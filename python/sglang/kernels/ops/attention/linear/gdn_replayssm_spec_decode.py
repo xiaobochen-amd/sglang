@@ -2300,3 +2300,49 @@ def commit_gdn_replayssm_after_verify(
                 src_indices_raw,
                 raw_indices=conv_raw_indices,
             )
+
+
+def _prewarm_row_counts(max_rows: int) -> list[int]:
+    """Batch sizes that reach every specialization of the cursor kernels: they are built
+    for the next power of two, and once more where the count is a multiple of 16."""
+    counts, size = {1}, 2
+    while size < 2 * max_rows:
+        last = min(size, max_rows)
+        counts |= {size // 2 + 1, max(last - last % 16, size // 2 + 1)}
+        size *= 2
+    return sorted(counts)
+
+
+def prewarm_gdn_replayssm_commit(
+    *,
+    spec_state,  # MambaPool.SpeculativeState (all layers)
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    max_rows: int,
+    max_spec_len: int,
+    has_track: bool,
+    fold_every_commit: bool,
+) -> None:
+    """Build the kernels of the commit before serving. It runs after the verify graph, so
+    no graph capture at init reaches it. Every row is a padding row: no state, no ring
+    and no cursor changes."""
+    device = write_pos.device
+    for rows in _prewarm_row_counts(max_rows):
+        # The dtypes a verify's metadata and its acceptance have.
+        slots = torch.full((rows,), -1, dtype=torch.int32, device=device)
+        steps = torch.zeros((rows,), dtype=torch.int64, device=device)
+        commit_gdn_replayssm_after_verify(
+            spec_state=spec_state,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            state_batch_indices=slots,
+            replay_indices=slots,
+            accept_lens=torch.ones_like(slots),
+            last_correct_step_indices=steps,
+            fold_every_commit=fold_every_commit,
+            max_spec_len=max_spec_len,
+            mamba_track_indices=steps - 1 if has_track else None,
+            mamba_steps_to_track=steps - 1 if has_track else None,
+        )

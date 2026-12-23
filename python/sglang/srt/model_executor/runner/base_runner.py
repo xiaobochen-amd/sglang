@@ -64,6 +64,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_parallel,
+    get_schedule,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
@@ -300,9 +301,16 @@ class BaseRunner(ABC):
         if hybrid_gdn_config(mr.model_config) is not None:
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 prewarm_gdn_prefill_kernels,
+                prewarm_gdn_verify_commit,
             )
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
+            prewarm_gdn_verify_commit(
+                attn_backend=mr.attn_backend,
+                max_rows=get_schedule().max_running_requests,
+                max_spec_len=max_speculative_num_draft_tokens(),
+                has_track=get_exec().mamba.enable_mamba_extra_buffer,
+            )
 
         if is_qwen_qsa(mr.model_config.hf_config):
             from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
