@@ -1344,6 +1344,18 @@ def test_qsa_mtp_extend_capture_seeds_last_rows_without_a_sync():
     assert state.indices[0, 2].eq(0).all() and state.captured_len[0, 2].item() == 1
 
 
+@pytest.mark.parametrize("lengths", [[5, 0, 1, 2], [0, 3], [4, 0], [1]])
+def test_last_row_of_each_request(lengths):
+    row_to_req = torch.repeat_interleave(
+        torch.arange(len(lengths), dtype=torch.int32), torch.tensor(lengths)
+    )
+    ends = list(accumulate(lengths))
+    expected = [end - 1 if n else -1 for end, n in zip(ends, lengths)]
+    last_row = qsa_backend_module._last_row_of_each_request(row_to_req, len(lengths))
+    assert last_row.tolist() == expected
+    assert last_row.dtype == torch.long
+
+
 def test_qsa_row_ranges_do_not_cross_sequences():
     sequence_lengths = torch.tensor([10, 7], dtype=torch.int32)
     query_positions = torch.tensor([8, 9, 4, 6], dtype=torch.int32)
