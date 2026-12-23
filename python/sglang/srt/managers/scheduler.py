@@ -1687,6 +1687,20 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_between_chunks = (
+            get_schedule().prefill_decode_interval_between_chunks
+        )
+        if (
+            self.prefill_decode_interval_between_chunks is not None
+            and self.require_mlp_sync
+        ):
+            # DP attention arms every rank from the synchronized prefill flag, so a
+            # rank between two chunks of its own request stays on that cadence.
+            logger.warning(
+                "--prefill-decode-interval-between-chunks is ignored: the "
+                "prefill/decode interval is synchronized across ranks here."
+            )
+            self.prefill_decode_interval_between_chunks = None
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1729,7 +1743,11 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    # Direct prefill-only callers bypass the decode gate.
+    _prefill_resume_only = False
+
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        self._prefill_resume_only = False
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1745,7 +1763,18 @@ class Scheduler(
             self._prefill_decode_interval_remaining = 0
             return False
 
+        # Count the full interval even when the chunk aborts or cannot fit.
+        # Only an unfinished request may spend a pass early, never its neighbors.
+        remaining = self._prefill_decode_interval_remaining
         self._prefill_decode_interval_remaining -= 1
+        between_chunks = self.prefill_decode_interval_between_chunks
+        if (
+            between_chunks is not None
+            and self.prefill_decode_interval - remaining >= between_chunks
+            and self.chunked_req is not None
+        ):
+            self._prefill_resume_only = True
+            return False
         return True
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
@@ -5631,7 +5660,7 @@ class Scheduler(
             if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
-                    self.waiting_queue,
+                    [] if self._prefill_resume_only else self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
@@ -5698,6 +5727,9 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        # Spare tokens on an early continuation cannot start a new prompt.
+        if self._prefill_resume_only:
+            candidates = ()
         enable_mis = get_exec().features.enable_mis
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
