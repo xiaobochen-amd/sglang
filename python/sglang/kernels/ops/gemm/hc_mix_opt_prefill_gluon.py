@@ -4,8 +4,6 @@ writes the results: a wave's own stores of a WMMA tile cover parts of cache line
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
@@ -28,6 +26,28 @@ def _smem_f32(rows: int, cols: int):
     if cols > 256:
         return ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     return _smem(rows, cols, pad=4)
+
+
+@gluon.constexpr_function
+def _tile_layout(cols: int, cols_per_lane: int, warps: int):
+    """Rows over the warps, neighbouring columns in a lane."""
+    lanes = cols // cols_per_lane
+    return ttgl.BlockedLayout(
+        [1, cols_per_lane], [32 // lanes, lanes], [warps, 1], [1, 0]
+    )
+
+
+@gluon.constexpr_function
+def _acc_layout(rows: int, cols: int, warps: int):
+    """The 16 x 16 WMMA tiles of [rows, cols] over the warps: up to four along the columns,
+    the others along the rows; warps left over repeat them."""
+    warps_n = min(4, cols // 16)
+    warps_m = min(warps // warps_n, rows // 16)
+    log2 = lambda n: n.bit_length() - 1
+    bases = [[0, 1 << b] for b in range(log2(warps_n))]
+    bases += [[1 << b, 0] for b in range(log2(warps_m))]
+    bases += [[0, 0]] * (log2(warps) - len(bases))
+    return ttgl.amd.AMDWMMALayout(3, True, bases, [], [16, 16, 32])
 
 
 @gluon.jit
@@ -135,13 +155,7 @@ def _down_columns(
     BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
-    X_SMEM: ttgl.constexpr,
-    WI_SMEM: ttgl.constexpr,
-    NORM_SMEM: ttgl.constexpr,
-    PI_SMEM: ttgl.constexpr,
-    BLK: ttgl.constexpr,
-    ACC: ttgl.constexpr,
-    ACC_I: ttgl.constexpr,
+    NUM_WARPS: ttgl.constexpr,
     N0: ttgl.constexpr,
     N1: ttgl.constexpr,
     N2: ttgl.constexpr,
@@ -152,6 +166,11 @@ def _down_columns(
     the FIRST part of the columns also writes the streams and their square sums."""
     KS: ttgl.constexpr = HS // SPB
     NUM_K: ttgl.constexpr = KS // BLOCK_K
+    BLK: ttgl.constexpr = _tile_layout(BLOCK_K, 8, NUM_WARPS)
+    ACC: ttgl.constexpr = _acc_layout(BLOCK_M, N1, NUM_WARPS)
+    ACC_I: ttgl.constexpr = _acc_layout(BLOCK_M, NI_PAD, NUM_WARPS)
+    X_SMEM: ttgl.constexpr = _smem(BLOCK_M, BLOCK_K)
+    NORM_SMEM: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     W1_SMEM: ttgl.constexpr = _smem(N1, BLOCK_K)
     P1_SMEM: ttgl.constexpr = _smem_f32(BLOCK_M, N1)
     LAST: ttgl.constexpr = NUM_BUFFERS - 1
@@ -197,6 +216,7 @@ def _down_columns(
     else:
         w2_buf = w1_buf
     if NI > 0:
+        WI_SMEM: ttgl.constexpr = _smem(NI_PAD, BLOCK_K)
         w_i_buf = ttgl.allocate_shared_memory(
             dt, [NUM_BUFFERS, NI_PAD, BLOCK_K], WI_SMEM
         )
@@ -328,6 +348,7 @@ def _down_columns(
         p2_buf = ttgl.allocate_shared_memory(ttgl.float32, [BLOCK_M, N2], P2_SMEM)
         p2_buf.store(acc2)
     if NI > 0:
+        PI_SMEM: ttgl.constexpr = _smem_f32(BLOCK_M, NI_PAD)
         p_i_buf = ttgl.allocate_shared_memory(ttgl.float32, [BLOCK_M, NI_PAD], PI_SMEM)
         p_i_buf.store(acc_i)
     part = part_ptr + (m64 * S + s) * NP
@@ -387,13 +408,7 @@ def _hc_prefill_down_kernel(
     BLOCK_M: ttgl.constexpr,
     BLOCK_K: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
-    X_SMEM: ttgl.constexpr,
-    WI_SMEM: ttgl.constexpr,
-    NORM_SMEM: ttgl.constexpr,
-    PI_SMEM: ttgl.constexpr,
-    BLK: ttgl.constexpr,
-    ACC: ttgl.constexpr,
-    ACC_I: ttgl.constexpr,
+    NUM_WARPS: ttgl.constexpr,
     PARTS: ttgl.constexpr,
 ):
     """part[m, s, :] = (x * (1 + w))[m, split s] @ [w_down, w_inject].T of that split and
@@ -427,13 +442,7 @@ def _hc_prefill_down_kernel(
                 BLOCK_M,
                 BLOCK_K,
                 NUM_BUFFERS,
-                X_SMEM,
-                WI_SMEM,
-                NORM_SMEM,
-                PI_SMEM,
-                BLK,
-                ACC,
-                ACC_I,
+                NUM_WARPS,
                 PARTS[p][0],
                 PARTS[p][1],
                 PARTS[p][2],
@@ -508,13 +517,14 @@ def _hc_prefill_reduce_kernel(
     SPB: ttgl.constexpr,
     BLOCK_M: ttgl.constexpr,
     BLOCK_R: ttgl.constexpr,
-    BLK: ttgl.constexpr,
+    NUM_WARPS: ttgl.constexpr,
 ):
     """grid (row block, R / BLOCK_R + 1): t chunks; the last column of programs writes the
     per-branch rstd and the inject logits. A lane holds all splits of its elements, so
     nothing passes between lanes."""
     ttgl.static_assert(HC == 2 or HC == 4, "one sum per branch, written out")
     ttgl.static_assert(SPB == 1 or SPB == 2 or SPB == 4)
+    BLK: ttgl.constexpr = _tile_layout(BLOCK_R, 4, NUM_WARPS)
     S: ttgl.constexpr = HC * SPB
     m0 = ttgl.program_id(0) * BLOCK_M
     m64 = m0.to(ttgl.int64)
@@ -610,13 +620,7 @@ def _hc_prefill_up_kernel(
     BLOCK_R: ttgl.constexpr,
     NUM_BUFFERS: ttgl.constexpr,
     X_LAST: ttgl.constexpr,
-    T_SMEM: ttgl.constexpr,
-    W_SMEM: ttgl.constexpr,
-    X_SMEM: ttgl.constexpr,
-    NORM_SMEM: ttgl.constexpr,
-    RSTD_SMEM: ttgl.constexpr,
-    OUT_SMEM: ttgl.constexpr,
-    ACC: ttgl.constexpr,
+    NUM_WARPS: ttgl.constexpr,
 ):
     """out[m, j] = mean_c sigmoid(t[m] . w_up[c * HS + j]) * normed[m, c * HS + j]
 
@@ -627,6 +631,13 @@ def _hc_prefill_up_kernel(
     NUM_R: ttgl.constexpr = R // BLOCK_R
     STEP_R: ttgl.constexpr = BLOCK_R // 2 if X_LAST else BLOCK_R
     EARLY: ttgl.constexpr = 2 if X_LAST else 3
+    ACC: ttgl.constexpr = _acc_layout(BLOCK_M, BLOCK_J, NUM_WARPS)
+    T_SMEM: ttgl.constexpr = _smem(BLOCK_M, BLOCK_R)
+    W_SMEM: ttgl.constexpr = _smem(HC, BLOCK_J, BLOCK_R)
+    X_SMEM: ttgl.constexpr = _smem(HC, BLOCK_M, BLOCK_J)
+    NORM_SMEM: ttgl.constexpr = _smem(HC, BLOCK_J)
+    RSTD_SMEM: ttgl.constexpr = _smem_f32(HC, BLOCK_M)
+    OUT_SMEM: ttgl.constexpr = _smem(BLOCK_M, BLOCK_J)
     dt: ttgl.constexpr = x_ptr.dtype.element_ty
     m0 = ttgl.program_id(0) * BLOCK_M
     j0 = ttgl.program_id(1) * BLOCK_J
@@ -755,48 +766,6 @@ def _hc_prefill_up_kernel(
     cdna5.tdm.async_wait(0)
 
 
-def _wmma_layout(bases: list):
-    return ttgl.amd.AMDWMMALayout(3, True, bases, [], [16, 16, 32])
-
-
-def _warps_over(axis: int, warps: int) -> list:
-    """Warp bases that walk the 16-wide WMMA tiles of one axis."""
-    unit = (lambda i: [i, 0]) if axis == 0 else (lambda i: [0, i])
-    return [unit(1 << b) for b in range(warps.bit_length() - 1)]
-
-
-# Building layouts takes longer than launching with them: an eager prefill makes each once.
-@lru_cache(maxsize=None)
-def _down_layouts(block_m: int, block_k: int, warps: int) -> dict:
-    lanes_k = block_k // 8
-    return dict(
-        X_SMEM=_smem(block_m, block_k),
-        WI_SMEM=_smem(_NI_PAD, block_k),
-        NORM_SMEM=ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]),
-        PI_SMEM=_smem_f32(block_m, _NI_PAD),
-        BLK=ttgl.BlockedLayout([1, 8], [32 // lanes_k, lanes_k], [warps, 1], [1, 0]),
-        # Four warps along N, the rest along M; the inject columns over all rows' warps.
-        ACC=_wmma_layout(_warps_over(1, 4) + _warps_over(0, warps // 4)),
-        ACC_I=_wmma_layout(
-            (_warps_over(0, min(warps, block_m // 16)) + [[0, 0]] * 3)[:3]
-        ),
-    )
-
-
-@lru_cache(maxsize=None)
-def _up_layouts(block_m: int, block_j: int, block_r: int, hc: int, warps: int) -> dict:
-    warps_j = min(4, block_j // 16)
-    return dict(
-        T_SMEM=_smem(block_m, block_r),
-        W_SMEM=_smem(hc, block_j, block_r),
-        X_SMEM=_smem(hc, block_m, block_j),
-        NORM_SMEM=_smem(hc, block_j),
-        RSTD_SMEM=_smem_f32(hc, block_m),
-        OUT_SMEM=_smem(block_m, block_j),
-        ACC=_wmma_layout(_warps_over(1, warps_j) + _warps_over(0, warps // warps_j)),
-    )
-
-
 def launch_down(
     h,
     y,
@@ -850,7 +819,7 @@ def launch_down(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         NUM_BUFFERS=num_buffers,
-        **_down_layouts(block_m, block_k, warps),
+        NUM_WARPS=warps,
         num_warps=warps,
     )
 
@@ -890,8 +859,7 @@ def launch_reduce(
         SPB=spb,
         BLOCK_M=block_m,
         BLOCK_R=block_r,
-        # Four neighbouring columns a lane.
-        BLK=ttgl.BlockedLayout([1, 4], [2, 16], [warps, 1], [1, 0]),
+        NUM_WARPS=warps,
         num_warps=warps,
     )
 
@@ -934,6 +902,6 @@ def launch_up(
         BLOCK_R=block_r,
         NUM_BUFFERS=num_buffers,
         X_LAST=x_last,
-        **_up_layouts(block_m, block_j, block_r, hc, num_warps),
+        NUM_WARPS=num_warps,
         num_warps=num_warps,
     )
