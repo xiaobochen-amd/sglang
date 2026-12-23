@@ -61,11 +61,11 @@ def _topk_append_kernel(
     slots = gl.arange(0, 16, layout=gl.SliceLayout(0, ROW_LAYOUT))
     r = r0 + rows
     rmask = r < M
-    logits = gl.load(
-        logit_ptr + r.to(gl.int64)[:, None] * stride_lm + cols[None, :],
-        mask=rmask[:, None],
-        other=0.0,
-    ).to(gl.float32)
+    # Rows past the last one repeat it and are not stored: a masked load costs a branch.
+    r_in = gl.minimum(r, M - 1).to(gl.int64)
+    logits = gl.load(logit_ptr + r_in[:, None] * stride_lm + cols[None, :]).to(
+        gl.float32
+    )
 
     # The shared-gate logit of each row, with the append kernel's layout and reduction.
     offs_h = gl.arange(0, BLOCK_H, layout=H_LAYOUT)
@@ -73,10 +73,10 @@ def _topk_append_kernel(
     w = gl.load(wg_ptr + offs_h, mask=mask_h, other=0.0).to(gl.float32)
     shared = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
     for i in gl.static_range(ROWS):
-        ri = r0 + i
+        ri = gl.minimum(r0 + i, M - 1)
         h = gl.load(
             x_ptr + ri.to(gl.int64) * stride_xm + offs_h,
-            mask=mask_h & (ri < M),
+            mask=mask_h,
             other=0.0,
         ).to(gl.float32)
         logit = gl.sum(h * w, axis=0)
@@ -91,7 +91,6 @@ def _topk_append_kernel(
     hb = gl.where((hb & 0x7F80) == 0, 0, hb)
     o = gl.where(hb >= 0x8000, 0xFFFF - hb, hb | 0x8000)
     key = (o - 0x8000) * 65536 + (65535 - cols[None, :])
-    key = gl.where(rmask[:, None], key, -2147483647)
     out_ids = gl.full([ROWS, 16], N_ROUTED, gl.int32, layout=ROW_LAYOUT)
     out_w = gl.zeros([ROWS, 16], gl.float32, layout=ROW_LAYOUT)
     denom = gl.zeros([ROWS], gl.float32, layout=gl.SliceLayout(1, ROW_LAYOUT))
