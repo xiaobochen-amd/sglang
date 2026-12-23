@@ -116,10 +116,10 @@ def _down_chunk(
     if NI > 0:
         b_i = w_i_buf.permute([1, 0]).load(layout=OPB_I)
     if BLOCK_M > 32:
-        # The scheduler may not move the loads past it: next to their products, a wave
-        # would wait for LDS every four products. The loads' order matters for a 128-row
-        # block: it just fits the registers.
-        ttgl.barrier()
+        # An empty instruction the compiler may not move the loads past: next to their
+        # products, a wave would wait for LDS every four products. The loads' order matters
+        # for a 128-row block: it just fits the registers.
+        ttgl.inline_asm("", "~{memory}")
     acc1 = cdna5.wmma(a, b1, acc1)
     if N2 > 0:
         acc2 = cdna5.wmma(a, b2, acc2)

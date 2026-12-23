@@ -286,7 +286,8 @@ def test_gated_residual(hs, r, hc, rows, deferred):
 def test_gated_residual_starts_at_the_row_limit(hs, r):
     torch.manual_seed(0)
     layer, mixer = (_gated_residual(hs, r, use_combine=c) for c in (True, False))
-    limit, k = hc_mix_opt_prefill_min_rows(r), HC * hs
+    k = HC * hs
+    limit = hc_mix_opt_prefill_min_rows(r, k)
     with patch.object(
         hyperconnection, "hc_mix_opt_prefill", wraps=hc_mix_opt_prefill
     ) as prefill:

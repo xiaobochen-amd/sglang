@@ -37,9 +37,9 @@ def _block_k(r: int) -> int:
     return 128 if r <= 320 else 64
 
 
-def hc_mix_opt_prefill_min_rows(r: int) -> int:
-    """From how many rows on this mix is faster than ``hc_mix_opt`` for a mix of rank r."""
-    if r < 128:
+def hc_mix_opt_prefill_min_rows(r: int, k: int) -> int:
+    """From how many rows on this mix is faster than ``hc_mix_opt``, for weights [r, k]."""
+    if r < 128 or r * k < 1 << 19:
         return 385  # Programs so small that all of hc_mix_opt's fit on the GPU at once.
     # Three column parts of 128-wide chunks fill the GPU with fewer rows than two.
     return 97 if r > 256 and _block_k(r) == 128 else 129

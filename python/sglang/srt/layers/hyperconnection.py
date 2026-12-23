@@ -511,7 +511,7 @@ class GatedResidual(nn.Module):
                 return None
             pending = (residual, block_output, logits)
         if (
-            hyper_input.shape[0] >= hc_mix_opt_prefill_min_rows(down.shape[0])
+            hyper_input.shape[0] >= hc_mix_opt_prefill_min_rows(*down.shape)
             and envs.SGLANG_HIP_HC_MIX_PREFILL.get()
             and hc_mix_opt_prefill_supported(
                 hyper_input,
