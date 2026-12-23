@@ -410,6 +410,36 @@ def chunk_gated_delta_rule_fwd_h(
     else:
         v_new = None
 
+    if is_gfx1250_supported() and v_new is not None:
+        from sglang.kernels.ops.attention.fla import chunk_delta_h_gfx1250
+
+        if chunk_delta_h_gfx1250.supports(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            gk=gk,
+            initial_state=initial_state,
+            cu_seqlens=cu_seqlens,
+        ):
+            chunk_delta_h_gfx1250.launch(
+                k=k,
+                w=w,
+                u=u,
+                v_new=v_new,
+                g=g,
+                h=h,
+                initial_state=initial_state,
+                initial_state_indices=initial_state_indices,
+                cu_seqlens=cu_seqlens,
+                chunk_offsets=chunk_offsets,
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
+                inplace_update=inplace_update,
+                chunk_size=BT,
+            )
+            return h, v_new
+
     def grid(meta):
         return (N * H, triton.cdiv(V, meta["BV"]))
 
