@@ -40,6 +40,8 @@ mask, so this kernel is valid only for linear draft chains
 from __future__ import annotations
 
 import functools
+import importlib
+from types import ModuleType
 from typing import NamedTuple
 
 import torch
@@ -105,6 +107,19 @@ def _use_row_commit(checkpoint_state, d_cache, K) -> bool:
         and d_cache.shape[-2] == _TILED_COMMIT_RING
         and K == triton.next_power_of_2(K)
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _gfx1250_verify() -> ModuleType | None:
+    """The Gluon verify, or None on another GPU or a Triton without the ops it needs."""
+    if not (torch.version.hip is not None and is_gfx1250_supported()):
+        return None
+    try:
+        return importlib.import_module(
+            "sglang.kernels.ops.attention.linear.gdn_replayssm_verify_gfx1250"
+        )
+    except ImportError:
+        return None
 
 
 class _TiledCommitLaunch(NamedTuple):
@@ -1807,6 +1822,46 @@ def gdn_replayssm_spec_decode(
         block_v, num_stages = 128, 1
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
+
+    gluon = _gfx1250_verify() if launch_mode == "verify" else None
+    if gluon is not None and gluon.supports(
+        q=q,
+        v=v,
+        checkpoint_state=checkpoint_state,
+        d_cache=d_cache,
+        k_cache=k_cache,
+        d_low_cache=rawv_cache,
+        k_low_cache=rawk_cache,
+        beta_cache=beta_cache,
+        query_start_loc=query_start_loc,
+        max_spec_len=max_spec_len,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    ):
+        gluon.launch(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            out=out,
+            checkpoint_state=checkpoint_state,
+            d_cache=d_cache,
+            k_cache=k_cache,
+            g_cache=g_cache,
+            d_low_cache=rawv_cache,
+            k_low_cache=rawk_cache,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=ssm_state_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            scale=scale,
+            null_block_id=null_block_id,
+        )
+        return out
 
     if launch_mode in ("both", "flush"):
         if rawv_cache is None or rawk_cache is None or beta_cache is None:
