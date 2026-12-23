@@ -195,6 +195,67 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
         # Read in place on gfx1250; other GPUs get packed copies of the views.
         self.assertEqual(len(copied), 0 if is_gfx1250_supported() else len(views))
 
+    def test_grouped_output_kernel_matches_fp64(self):
+        """The output kernel that shares q and k between three value heads sums in
+        another order than the generic one: both must be equally close to fp64, on
+        full and partial chunks of several sequences."""
+        device = get_device()
+        Hk, Hv, D, lens = 16, 48, 128, (1, 63, 64, 200)
+        L, NT = sum(lens), sum(-(-n // CHUNK_SIZE) for n in lens)
+        torch.manual_seed(0)
+        q, k = (
+            torch.nn.functional.normalize(
+                torch.randn(1, L, Hk, D, device=device), dim=-1
+            ).to(torch.bfloat16)
+            for _ in range(2)
+        )
+        v = torch.randn(1, L, Hv, D, dtype=torch.bfloat16, device=device)
+        h = torch.randn(1, NT, Hv, D, D, device=device).to(torch.bfloat16)
+        cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0)
+        # The kernel takes the gate summed up within each chunk.
+        g = chunk_local_cumsum(
+            -torch.rand(1, L, Hv, dtype=torch.float32, device=device) * 0.5,
+            chunk_size=CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+        )
+        args = dict(q=q, k=k, v=v, h=h, g=g, cu_seqlens=cu_seqlens)
+        if not chunk_o._use_grouped_three_head(q, k, v, h, g, cu_seqlens, 64, NT):
+            self.skipTest("this GPU runs the generic output kernel")
+
+        expected = torch.empty(L, Hv, D, dtype=torch.float64, device=device)
+        chunk, start = 0, 0
+        for length in lens:
+            for lo in range(0, length, CHUNK_SIZE):
+                rows = slice(start + lo, start + min(lo + CHUNK_SIZE, length))
+                qs, ks = (
+                    x[0, rows]
+                    .double()
+                    .repeat_interleave(Hv // Hk, dim=1)
+                    .transpose(0, 1)
+                    for x in (q, k)
+                )
+                decay = g[0, rows].double().T
+                scores = (qs @ ks.transpose(1, 2)).tril() * (
+                    decay[:, :, None] - decay[:, None, :]
+                ).exp()
+                state = qs @ h[0, chunk].double().transpose(1, 2)
+                values = v[0, rows].double().transpose(0, 1)
+                out = state * decay.exp()[:, :, None] + scores @ values
+                expected[rows] = out.transpose(0, 1) * D**-0.5
+                chunk += 1
+            start += length
+
+        def error(grouped):
+            with patch.object(
+                chunk_o, "_use_grouped_three_head", lambda *a, **kw: grouped
+            ):
+                out = chunk_o.chunk_fwd_o(**args)[0].double()
+            return float((out - expected).norm() / expected.norm())
+
+        generic = error(False)
+        self.assertLess(generic, 1e-2)
+        self.assertLess(error(True), 1.05 * generic)
+
     @patch.object(chunk_o, "is_batch_invariant_mode_enabled", lambda: True)
     def test_short_sequence_output_independent_of_batchmates(self):
         """In batch-invariant mode a short sequence must give bitwise the same output
