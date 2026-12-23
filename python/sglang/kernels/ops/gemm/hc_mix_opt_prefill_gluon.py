@@ -1,4 +1,4 @@
-"""Gluon (gfx1250) kernels of ``hc_mix_opt_prefill``: the down and up projections. The
+"""Gluon (gfx1250) kernels of ``hc_mix_opt_prefill``. In the down and up projections the
 Tensor Data Mover streams every operand into LDS while the chunk before is computed, and
 writes the results: a wave's own stores of a WMMA tile cover parts of cache lines."""
 
@@ -338,6 +338,143 @@ def _hc_prefill_down_kernel(
 
 
 @gluon.jit
+def _load_split(part, ss, off, off_s, mask, mask_m):
+    return (
+        cdna5.buffer_load(part, off, mask=mask, other=0.0),
+        cdna5.buffer_load(ss, off_s, mask=mask_m, other=0.0),
+    )
+
+
+@gluon.jit
+def _load_branch(
+    part,
+    ss,
+    off,
+    off_s,
+    mask,
+    mask_m,
+    SPB: ttgl.constexpr,
+    NP: ttgl.constexpr,
+):
+    """(partial products, square sums) of a branch's splits; absent ones repeat."""
+    s0 = _load_split(part, ss, off, off_s, mask, mask_m)
+    s1 = s0
+    s2 = s0
+    s3 = s0
+    if SPB > 1:
+        s1 = _load_split(part + NP, ss + 1, off, off_s, mask, mask_m)
+    if SPB > 2:
+        s2 = _load_split(part + 2 * NP, ss + 2, off, off_s, mask, mask_m)
+        s3 = _load_split(part + 3 * NP, ss + 3, off, off_s, mask, mask_m)
+    return s0, s1, s2, s3
+
+
+@gluon.jit
+def _reduce_branch(splits, eps, HS: ttgl.constexpr, SPB: ttgl.constexpr):
+    """(products summed over the splits, rstd of the branch)."""
+    s0, s1, s2, s3 = splits
+    p = s0[0]
+    ss = s0[1]
+    if SPB == 2:
+        p = s0[0] + s1[0]
+        ss = s0[1] + s1[1]
+    if SPB == 4:
+        p = (s0[0] + s1[0]) + (s2[0] + s3[0])
+        ss = (s0[1] + s2[1]) + (s1[1] + s3[1])
+    return p, ttgl.rsqrt(ss / HS + eps)
+
+
+@gluon.jit
+def _hc_prefill_reduce_kernel(
+    part_ptr,
+    ss_ptr,
+    t_ptr,
+    g_ptr,
+    rstd_ptr,
+    num_rows,
+    stride_rstd,
+    inv_hc,
+    eps,
+    HC: ttgl.constexpr,
+    HS: ttgl.constexpr,
+    R: ttgl.constexpr,
+    NI: ttgl.constexpr,
+    NP: ttgl.constexpr,
+    SPB: ttgl.constexpr,
+    BLOCK_M: ttgl.constexpr,
+    BLOCK_R: ttgl.constexpr,
+    BLK: ttgl.constexpr,
+):
+    """grid (row block, R / BLOCK_R + 1): t chunks; the last column of programs writes the
+    per-branch rstd and the inject logits. A lane holds all splits of its elements, so
+    nothing passes between lanes."""
+    ttgl.static_assert(HC == 2 or HC == 4, "one sum per branch, written out")
+    ttgl.static_assert(SPB == 1 or SPB == 2 or SPB == 4)
+    S: ttgl.constexpr = HC * SPB
+    m0 = ttgl.program_id(0) * BLOCK_M
+    m64 = m0.to(ttgl.int64)
+    r0 = ttgl.program_id(1) * BLOCK_R
+    offs_m = ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(1, BLK))
+    offs_r = ttgl.arange(0, BLOCK_R, layout=ttgl.SliceLayout(0, BLK))
+    mask_m = m0 + offs_m < num_rows
+    mask = mask_m[:, None] & (r0 + offs_r < NP)[None, :]
+    part = part_ptr + m64 * (S * NP) + r0
+    ss = ss_ptr + m64 * S
+    off = (offs_m * (S * NP))[:, None] + offs_r[None, :]
+    off_s = offs_m * S
+    BP: ttgl.constexpr = SPB * NP
+    b0 = _load_branch(part, ss, off, off_s, mask, mask_m, SPB, NP)
+    b1 = _load_branch(part + BP, ss + SPB, off, off_s, mask, mask_m, SPB, NP)
+    if HC == 4:
+        b2 = _load_branch(
+            part + 2 * BP, ss + 2 * SPB, off, off_s, mask, mask_m, SPB, NP
+        )
+        b3 = _load_branch(
+            part + 3 * BP, ss + 3 * SPB, off, off_s, mask, mask_m, SPB, NP
+        )
+    p0, rstd0 = _reduce_branch(b0, eps, HS, SPB)
+    p1, rstd1 = _reduce_branch(b1, eps, HS, SPB)
+    # The selects keep a product out of a fused multiply-add: every product is rounded.
+    a0 = ttgl.where(mask, p0 * rstd0[:, None], 0.0)
+    a1 = p1 * rstd1[:, None]
+    if HC == 4:
+        p2, rstd2 = _reduce_branch(b2, eps, HS, SPB)
+        p3, rstd3 = _reduce_branch(b3, eps, HS, SPB)
+        a2 = ttgl.where(mask, p2 * rstd2[:, None], 0.0)
+        a3 = p3 * rstd3[:, None]
+        if SPB == 1:
+            a = (a0 + a1) + (a2 + a3)
+        else:
+            a1 = ttgl.where(mask, a1, 0.0)
+            a3 = ttgl.where(mask, a3, 0.0)
+            a = (a0 + a2) + (a1 + a3)
+    else:
+        a = a0 + a1
+    if r0 < R:
+        a = a * inv_hc
+        cdna5.buffer_store(
+            (a * _sigmoid(a)).to(t_ptr.dtype.element_ty),
+            t_ptr + m64 * R + r0,
+            (offs_m * R)[:, None] + offs_r[None, :],
+            mask=mask_m[:, None],
+        )
+    else:
+        rstd = rstd_ptr + m0
+        cdna5.buffer_store(rstd0, rstd, offs_m, mask=mask_m)
+        cdna5.buffer_store(rstd1, rstd + stride_rstd, offs_m, mask=mask_m)
+        if HC == 4:
+            cdna5.buffer_store(rstd2, rstd + 2 * stride_rstd, offs_m, mask=mask_m)
+            cdna5.buffer_store(rstd3, rstd + 3 * stride_rstd, offs_m, mask=mask_m)
+        if NI > 0:
+            cdna5.buffer_store(
+                a,
+                g_ptr + m64 * NI,
+                (offs_m * NI)[:, None] + offs_r[None, :],
+                mask=mask_m[:, None] & (offs_r < NI)[None, :],
+            )
+
+
+@gluon.jit
 def _gated_branch(acc, x_buf, norm_w_buf, rstd_buf):
     """sigmoid(acc) * normed residual of one branch, in the accumulator's layout."""
     ACC: ttgl.constexpr = acc.type.layout
@@ -615,6 +752,47 @@ def launch_down(
         BLOCK_K=block_k,
         NUM_BUFFERS=num_buffers,
         **_down_layouts(block_m, block_k, n1, n2, warps),
+        num_warps=warps,
+    )
+
+
+def launch_reduce(
+    part,
+    ss,
+    t,
+    g,
+    rstd,
+    eps,
+    *,
+    hc: int,
+    hs: int,
+    spb: int,
+    block_m: int,
+    block_r: int,
+):
+    """``g`` may be None."""
+    rows, r = t.shape
+    warps = 4
+    _hc_prefill_reduce_kernel[(triton.cdiv(rows, block_m), r // block_r + 1)](
+        part,
+        ss,
+        t,
+        part if g is None else g,
+        rstd,
+        rows,
+        rstd.stride(0),
+        1.0 / hc,
+        eps,
+        HC=hc,
+        HS=hs,
+        R=r,
+        NI=0 if g is None else hc,
+        NP=part.shape[2],
+        SPB=spb,
+        BLOCK_M=block_m,
+        BLOCK_R=block_r,
+        # Four neighbouring columns a lane.
+        BLK=ttgl.BlockedLayout([1, 4], [2, 16], [warps, 1], [1, 0]),
         num_warps=warps,
     )
 

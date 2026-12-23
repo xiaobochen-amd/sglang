@@ -1,14 +1,14 @@
 """``hc_mix_opt`` for prefill-sized row counts: HC norm + low-rank mix (+ the previous
 combine) in three launches that pass the residual streams through memory once.
 
-* down (Gluon): grid (row block, K split). A program walks the K chunks of its split,
+* down: grid (row block, K split). A program walks the K chunks of its split,
   Tensor Data Mover copies one chunk ahead: it forms the pending combine
   ``h + 2 sigmoid(g / HC) * y``, writes it back, and multiplies ``x * (1 + w)`` by the down
   and inject weights. The sum of squares of the raw residual comes out of the same pass, so
   the RMSNorm needs none of its own.
-* reduce (Triton): scales each branch's partial products by its ``rsqrt(mean(x^2) + eps)``
+* reduce: scales each branch's partial products by its ``rsqrt(mean(x^2) + eps)``
   and sums them into ``t = SiLU(down / HC)`` (BF16) and the inject logits (FP32).
-* up (Gluon): grid (row block, column block): the up projection, one accumulator per branch,
+* up: grid (row block, column block): the up projection, one accumulator per branch,
   with the sigmoid gate, the norm and the branch mean in its epilogue.
 
 The rounding points are those of ``hc_mix_opt``.
@@ -18,72 +18,11 @@ from __future__ import annotations
 
 import torch
 import triton
-import triton.language as tl
 
 from sglang.kernels.ops.gemm.hc_mix_opt import gfx1250_gluon_available
 
 _NUM_BUFFERS = 2
 _BLOCK_R = 64
-
-
-@triton.jit(do_not_specialize=["num_rows", "stride_rstd"])
-def _hc_prefill_reduce_kernel(
-    part_ptr,
-    ss_ptr,
-    t_ptr,
-    g_ptr,
-    rstd_ptr,
-    num_rows,
-    stride_rstd,
-    inv_hc,
-    eps,
-    HC: tl.constexpr,
-    HS: tl.constexpr,
-    R: tl.constexpr,
-    NI: tl.constexpr,
-    NP: tl.constexpr,
-    SPB: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
-    """grid (row block, R / BLOCK_R + 1): t chunks; the last column of programs writes the
-    per-branch rstd and the inject logits."""
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    rb = tl.program_id(1)
-    mask_m = rows < num_rows
-    rows = rows.to(tl.int64)
-    offs_c = tl.arange(0, HC)
-    offs_s = tl.arange(0, SPB)
-    r = rb * BLOCK_R + tl.arange(0, BLOCK_R)
-    split = (rows[:, None, None] * HC + offs_c[None, :, None]) * SPB + offs_s
-    part = tl.load(
-        part_ptr + split[:, :, :, None] * NP + r[None, None, None, :],
-        mask=mask_m[:, None, None, None] & (r < NP)[None, None, None, :],
-        other=0.0,
-    )
-    ss = tl.load(ss_ptr + split, mask=mask_m[:, None, None], other=0.0)
-    rstd = tl.rsqrt(tl.sum(ss, axis=2) / HS + eps)
-    a = tl.sum(tl.sum(part, axis=2) * rstd[:, :, None], axis=1)
-    if rb * BLOCK_R < R:
-        a = a * inv_hc
-        d = 1.0 + tl.exp2(a * -1.4426950408889634)
-        tl.store(
-            t_ptr + rows[:, None] * R + r[None, :],
-            (a * tl.rsqrt(d * d)).to(t_ptr.dtype.element_ty),
-            mask=mask_m[:, None],
-        )
-    else:
-        tl.store(
-            rstd_ptr + offs_c[None, :] * stride_rstd + rows[:, None],
-            rstd,
-            mask=mask_m[:, None],
-        )
-        if NI > 0:
-            tl.store(
-                g_ptr + rows[:, None] * NI + (r - R)[None, :],
-                a,
-                mask=mask_m[:, None] & (r - R < NI)[None, :],
-            )
 
 
 def _split_rank(r: int) -> tuple[int, int]:
@@ -208,7 +147,11 @@ def hc_mix_opt_prefill(
         h, y, gp = x, x, ss
     # Not at module level: other platforms import this file, and their Triton may not
     # have the gfx1250 backend.
-    from sglang.kernels.ops.gemm.hc_mix_opt_prefill_gluon import launch_down, launch_up
+    from sglang.kernels.ops.gemm.hc_mix_opt_prefill_gluon import (
+        launch_down,
+        launch_reduce,
+        launch_up,
+    )
 
     launch_down(
         h,
@@ -230,26 +173,18 @@ def hc_mix_opt_prefill(
         block_k=block_k,
         num_buffers=_NUM_BUFFERS,
     )
-    red_m, red_r = 8 if spb == 4 else 16, 64
-    _hc_prefill_reduce_kernel[(triton.cdiv(m, red_m), r // red_r + 1)](
+    launch_reduce(
         part,
         ss,
         t,
-        g if ni else part,
+        g,
         rstd,
-        m,
-        rstd.stride(0),
-        1.0 / hc,
         eps,
-        HC=hc,
-        HS=hs,
-        R=r,
-        NI=ni,
-        NP=np_,
-        SPB=spb,
-        BLOCK_M=red_m,
-        BLOCK_R=red_r,
-        num_warps=4,
+        hc=hc,
+        hs=hs,
+        spb=spb,
+        block_m=8 if spb == 4 else 16,
+        block_r=_BLOCK_R,
     )
     up_m, up_j, up_warps = _up_tile(m, r)
     launch_up(
