@@ -2,6 +2,8 @@
 inside per_token_fp8_gate_output): FP8 bytes and scales must equal the unfused sigmoid-mul
 followed by per_token_group_quant_fp8, for bf16 and FP8 attention output."""
 
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +11,9 @@ import torch
 
 from sglang.kernels.ops.elementwise import elementwise as ew
 from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
+from sglang.srt.layers.attention import graph_utils
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import qwen4_exp
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 
@@ -116,3 +121,55 @@ def test_gfx1250_flat_gate_takes_two_tiles(t: int, fp8_attn: bool) -> None:
     for q, s in results[1:]:
         assert torch.equal(_bits(q), _bits(results[0][0]))
         assert torch.equal(s, results[0][1])
+
+
+@pytest.mark.parametrize("real_tokens", [5, 8])
+def test_padded_extend_keeps_the_gate(real_tokens: int) -> None:
+    """RadixAttention pads the output of a padded extend into another tensor, so o_proj
+    gets that tensor and not the attached copy: it has to hold the gated output."""
+    rows = 8
+    attn, gate = _inputs(rows, False)
+    expected = ew.fused_sigmoid_mul(attn.clone(), gate, inplace=True)
+
+    class Backend:
+        plans_padded_extend_rows = False
+
+        def forward(self, q, k, v, layer, forward_batch, save_kv_cache, *, output_gate):
+            out = forward_batch._attn_output
+            out = (
+                attn.clone() if out is None else out.view(-1, HID).copy_(attn[: len(q)])
+            )
+            return ew.fused_sigmoid_mul(out, output_gate, inplace=True)
+
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        global_num_token_non_padded_cpu=real_tokens,
+        out_cache_loc=torch.arange(rows, device="cuda"),
+        positions=torch.arange(rows, device="cuda"),
+        mha_return_lse=False,
+        _attn_output=None,
+    )
+    layer = SimpleNamespace(
+        qk_head_dim=DIM, v_head_dim=DIM, tp_q_head_num=HEADS, is_cross_attention=False
+    )
+    q = attn.view(rows, HEADS, DIM)
+    with (
+        patch.object(graph_utils, "get_attn_backend", return_value=Backend()),
+        patch.object(qwen4_exp, "per_token_fp8_linear_applies", return_value=True),
+    ):
+        takes_copy = qwen4_exp._takes_fp8_gate_output(
+            None, num_tokens=rows, forward_batch=batch
+        )
+        with ew.per_token_fp8_gate_output() if takes_copy else nullcontext():
+            if real_tokens < rows:
+                out = graph_utils._attention_on_real_rows(
+                    layer, real_tokens, q, q, q, batch, True, output_gate=gate
+                )
+            else:
+                out = Backend().forward(q, q, q, layer, batch, True, output_gate=gate)
+    fp8 = ew.take_per_token_fp8(out)
+    if fp8 is None:
+        out = out.view(rows, HID)
+        assert torch.equal(out[:real_tokens], expected[:real_tokens])
+        assert not out[real_tokens:].any()
+    assert (fp8 is not None) == (real_tokens == rows)
