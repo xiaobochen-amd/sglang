@@ -9,6 +9,7 @@ sliding head (keys some queries of the block no longer see), the unmasked interi
 in the Gluon kernel; the interior loop is software pipelined by Triton (num_stages).
 """
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -127,10 +128,14 @@ def _muse_extend_gfx1250_kernel(
     WINDOW: tl.constexpr,
     FP8_DOT: tl.constexpr,
     STAGES: tl.constexpr,
+    BLOCKS=None,
 ):
     BM: tl.constexpr = BLOCK_Q * GQA
     kvh = tl.program_id(0)
     qb = tl.program_id(1)
+    if BLOCKS is not None:
+        # grid slot -> query block (upper-bound numbering) in dispatch order, heaviest first
+        qb = tl.load(BLOCKS + qb)
     seq = _find_seq(CU_Q, qb, num_seqs, BLOCK_Q)
     q_start = tl.load(CU_Q + seq)
     q_len = tl.load(CU_Q + seq + 1) - q_start
@@ -290,6 +295,33 @@ def _launch_config(n_tokens: int, window: int, cfg=None) -> dict:
     return out
 
 
+def extend_block_order(prefix_lens, q_lens, kv_heads, num_cus, window=0, cfg=None):
+    """Host-side dispatch order of a causal extend's query blocks, heaviest (most keys) first: int32 numpy array for
+    ``muse_extend_attention_gfx1250(blocks=...)``, or None when batch order already is or when the grid's
+    ``kv_heads`` x slots programs all fit on the ``num_cus`` CUs at once (nothing trails; up to +3% from the extra
+    load on such small chunks). The upper-bound numbering's spare slots (past a request's last block) go last."""
+    q = np.asarray(q_lens, dtype=np.int64)
+    bs = q.size
+    if bs < 2:
+        return None
+    bq = _launch_config(int(q.sum()), window, cfg)["BLOCK_Q"]
+    cu = np.zeros(bs + 1, dtype=np.int64)
+    np.cumsum(q, out=cu[1:])
+    slots = int(cu[-1]) // bq + bs
+    if kv_heads * slots <= num_cus:
+        return None
+    first = cu[:-1] // bq + np.arange(bs)
+    slot = np.arange(slots)
+    seq = np.searchsorted(first, slot, side="right") - 1
+    local = slot - first[seq]
+    keys = np.asarray(prefix_lens, dtype=np.int64)[seq] + np.minimum((local + 1) * bq, q[seq])
+    valid = local * bq < q[seq]
+    if np.all(np.diff(keys[valid]) <= 0):
+        return None
+    keys[~valid] = -1
+    return np.argsort(-keys, kind="stable").astype(np.int32)
+
+
 @triton.jit
 def _q_absmax_kernel(
     Q, AMAX, n_rows, stride_q, W: tl.constexpr, BW: tl.constexpr, BLOCK_R: tl.constexpr
@@ -374,15 +406,20 @@ def muse_extend_attention_gfx1250(
     scale,
     window=0,
     cfg=None,
+    blocks=None,
 ):
     """Same contract as muse_extend_gluon.muse_extend_attention: ``out [tokens, heads, 64]`` (BF16) from FP8 ``q``
     and the paged FP8 cache; ``window`` > 0 = sliding (key visible when q - window < key <= q). ``cfg`` overrides
-    the launch picked by the number of query tokens (``_launch_config``)."""
+    the launch picked by the number of query tokens (``_launch_config``). ``blocks`` = int32 permutation of the
+    grid's tokens // BLOCK_Q + bs query-block slots (``extend_block_order``) dispatches slot i as query block
+    ``blocks[i]``; same results, and one of another size is ignored."""
     n = q.shape[0]
     cfg = _launch_config(n, window, cfg)
     hk = k_cache.shape[2]
     bs = seq_lens.numel()
     bq = cfg["BLOCK_Q"]
+    if blocks is not None and blocks.numel() != n // bq + bs:
+        blocks = None
     _muse_extend_gfx1250_kernel[(hk, n // bq + bs)](
         out,
         q,
@@ -413,6 +450,7 @@ def muse_extend_attention_gfx1250(
         WINDOW=window,
         FP8_DOT=cfg["FP8_DOT"],
         STAGES=cfg["STAGES"],
+        BLOCKS=blocks,
         num_warps=cfg["num_warps"],
         waves_per_eu=cfg["waves_per_eu"],
     )

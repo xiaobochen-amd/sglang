@@ -102,11 +102,13 @@ except ImportError:  # Triton without Gluon's CDNA4 ops
 
 try:
     from sglang.kernels.ops.attention.muse_extend_gfx1250 import (
+        extend_block_order,
         muse_extend_attention_gfx1250,
         muse_extend_gfx1250_applies,
         quantize_q_fp8,
     )
 except ImportError:
+    extend_block_order = None
     muse_extend_attention_gfx1250 = None
     muse_extend_gfx1250_applies = None
     quantize_q_fp8 = None
@@ -212,6 +214,49 @@ _GFX1250_VV2_KV_ORDER = os.environ.get("SGLANG_ROCM_MUSE_VV2_KV_ORDER", "1") != 
 # From this many requests (per full layer: -12% at 3, -8..-19% at 4..16; 1 and 2 requests gain nothing, +1.3% /
 # +0.3%), so batches of 1-2 keep batch order and skip the ~9 us argsort (opt/bench_vv2_kvorder.py).
 _GFX1250_VV2_KV_ORDER_MIN_SEQS = 3
+# gfx1250 full-layer extend: dispatch a prefill batch's query blocks heaviest first (most keys: cached prefix plus causal
+# position), in an order built on the host from the batch's lengths once per forward (~25 us). In batch order a
+# request's blocks run lightest to heaviest and a long-prefix request late in the batch trails the grid. On 51 chunks
+# of 2..4 requests (c16 / c32 sizes, 148..16K new tokens on 2K..200K prefixes): -3.7% median, -35% best, -6.9%
+# summed; on c64 chunks of 2..6 requests -0.5..-22%. Whole requests longest prefix first lost up to 7% on a third of
+# them; grids that fit on the GPU at once keep batch order (+3% from the extra load otherwise)
+# (opt/check_extend_order_lowconc.py, opt/check_extend_order.py). Same results bit for bit.
+_GFX1250_EXTEND_KV_ORDER = (
+    os.environ.get("SGLANG_ROCM_MUSE_EXTEND_KV_ORDER", "1") != "0"
+)
+
+
+def _muse_extend_blocks(backend, forward_batch, n_tokens, kv_heads):
+    """Device int32 dispatch order of this forward's full-layer extend query blocks (extend_block_order) from the host
+    copies of the prefix / extend lengths, kept for the forward's other layers under those lengths; None for one
+    request, batch order already heaviest first, a grid that fits on the GPU at once, or host lengths that do not
+    describe the ``n_tokens`` query rows."""
+    prefix = forward_batch.extend_prefix_lens_cpu
+    ext = forward_batch.extend_seq_lens_cpu
+    if (
+        prefix is None
+        or ext is None
+        or len(ext) < 2
+        or len(prefix) != len(ext)
+        or len(ext) != forward_batch.seq_lens.numel()
+        or sum(ext) != n_tokens
+    ):
+        return None
+    key = (tuple(prefix), tuple(ext), kv_heads)
+    cached = backend._muse_extend_order_cache
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    device = forward_batch.seq_lens.device
+    blocks = extend_block_order(prefix, ext, kv_heads, _num_cus(device))
+    if blocks is not None:
+        blocks = torch.from_numpy(blocks).pin_memory().to(device, non_blocking=True)
+    backend._muse_extend_order_cache = (key, blocks)
+    return blocks
+
+
+@functools.lru_cache(maxsize=None)
+def _num_cus(device) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
 
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
@@ -1250,6 +1295,7 @@ class AiterAttnBackend(AttentionBackend):
             and _GFX1250_VV2_KV_ORDER
             and _is_gfx1250_device()
         )
+        self._muse_extend_order_cache = None
         # Muse unified verify sizes from its page table and the GPU seq_lens, so spec-v2 can skip the per-step
         # seq_lens_cpu D2H; with it the scheduler blocks on the verify before launching the draft (~1 ms idle).
         if (
@@ -2273,6 +2319,13 @@ class AiterAttnBackend(AttentionBackend):
                 v_descale,
                 layer.scaling,
                 window=uni_window[0] + 1 if swa_gluon else 0,
+                blocks=(
+                    _muse_extend_blocks(
+                        self, forward_batch, q_u.shape[0], k_paged.shape[2]
+                    )
+                    if _GFX1250_EXTEND_KV_ORDER and not swa_gluon
+                    else None
+                ),
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         if (
@@ -3216,6 +3269,7 @@ class AiterAttnBackend(AttentionBackend):
         in_capture: bool = False,
     ):
         reset_verify_attn_plan_cache()
+        self._muse_extend_order_cache = None
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
@@ -3257,6 +3311,7 @@ class AiterAttnBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for aiter attention backend."""
         reset_verify_attn_plan_cache()
+        self._muse_extend_order_cache = None
 
         bs = forward_batch.batch_size
         kv_indptr = self.kv_indptr
