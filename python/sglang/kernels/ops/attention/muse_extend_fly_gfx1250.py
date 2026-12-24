@@ -110,6 +110,7 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
     fadd_no_reassoc,
     fmax_fastmath,
     fmul_fastmath,
+    supported_num_q_tiles,
     fsub_fastmath,
     s_buffer_load,
     schedule_bank,
@@ -4238,13 +4239,15 @@ def muse_extend_attention_fly_paged_gfx1250(
     scale,
     max_q,
     p_codes=False,
+    num_q_tiles=None,
 ):
     """Causal extend over a paged cache, cached prefix included: ``muse_extend_attention_gfx1250`` with ``window=0``.
 
     FP8 ``q [tokens, heads, 64]``, the FP8 cache ``[pages, page, KV heads, 64]`` that already holds this step's K/V,
     ``block_table [requests, >= pages of the longest]`` (int32) and ``seq_lens [requests]`` = prefix + this step's
     tokens. ``max_q``, at least the longest query, sizes the grid. Writes ``out [tokens, heads, 64]`` BF16.
-    ``p_codes`` takes the build whose softmax writes P as e5m2 bytes without an exp (see ``P_CODE_DTYPE``)."""
+    ``p_codes`` takes the build whose softmax writes P as e5m2 bytes without an exp (see ``P_CODE_DTYPE``).
+    ``num_q_tiles`` replaces the pick of the Q tile, for the warmup."""
     pages, page, hk, d = k_cache.shape
     hq = q.shape[1]
     batch = seq_lens.numel()
@@ -4270,7 +4273,7 @@ def muse_extend_attention_fly_paged_gfx1250(
         d,
         _TORCH_IN_DTYPES[q.dtype],
         _TORCH_IN_DTYPES[k_cache.dtype],
-        _pick_num_q_tiles(hk, batch, max_q, gqa, d),
+        num_q_tiles or _pick_num_q_tiles(hk, batch, max_q, gqa, d),
         bool(p_codes),
     )
     _ensure_paged_kernel(*build)
@@ -4311,3 +4314,21 @@ def muse_extend_attention_fly_paged_gfx1250(
         torch.cuda.current_stream(),
     )
     return out
+
+
+@torch.no_grad()
+def warm_extend_fly_paged_gfx1250(kv_heads, gqa, page, d, p_codes, device) -> None:
+    """Run every Q tile of ``muse_extend_attention_fly_paged_gfx1250`` once on one page of zeros. The tile depends on
+    the batch and its longest query, so a short warmup request compiles one of them at most, and the first long
+    prefill would wait for the other."""
+    q = torch.zeros((page, kv_heads * gqa, d), dtype=torch.float8_e4m3fn, device=device)
+    cache = torch.zeros((1, page, kv_heads, d), dtype=q.dtype, device=device)
+    out = torch.empty(q.shape, dtype=TORCH_O_DTYPE, device=device)
+    descale = torch.ones(1, dtype=torch.float32, device=device)
+    cu_seqlens_q = torch.tensor([0, page], dtype=torch.int32, device=device)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    for tiles in supported_num_q_tiles(gqa, d):
+        muse_extend_attention_fly_paged_gfx1250(
+            q, cache, cache, out, cu_seqlens_q, cu_seqlens_q[1:], table, descale, descale, descale, 1.0, page,
+            p_codes, num_q_tiles=tiles,
+        )  # fmt: skip

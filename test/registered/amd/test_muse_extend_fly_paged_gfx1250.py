@@ -314,6 +314,27 @@ class TestEntry(unittest.TestCase):
         self.assertIs(runs[0], runs[2])
         self.assertIs(runs[1], runs[3])
 
+    def test_warmup_runs_every_build_a_prefill_can_take(self):
+        batch = _Batch([20, 9], [100, 33])
+        for p_codes in (False, True):
+            runs = []
+            with (
+                mock.patch.object(fly, "_run_compiled", lambda f, *a: runs.append(f)),
+                mock.patch.object(torch.cuda, "current_stream"),
+            ):
+                fly.warm_extend_fly_paged_gfx1250(
+                    _HK, _HQ // _HK, _PAGE, _D, p_codes, "cpu"
+                )
+                warmed = set(runs)
+                for tiles in fly.supported_num_q_tiles(_HQ // _HK, _D):
+                    with mock.patch.object(fly, "_pick_num_q_tiles", return_value=tiles):
+                        fly.muse_extend_attention_fly_paged_gfx1250(
+                            batch.q, batch.k, batch.v, batch.q.to(torch.bfloat16), batch.cu, batch.lens, batch.table,
+                            batch.qd, batch.kd, batch.vd, _SCALE, 20, p_codes=p_codes,
+                        )  # fmt: skip
+            self.assertGreater(len(warmed), 1)
+            self.assertEqual(set(runs), warmed)
+
     def test_bf8_code_constants(self):
         """The arithmetic ``_p_codes`` compiles, in torch: within half a 2-bit mantissa step of 2**x plus the 6 % of a
         linear mantissa, 0 for a masked score, finite for a score above a running maximum that lags by its limit."""
@@ -357,6 +378,13 @@ class TestKernel(unittest.TestCase):
             batch.q, batch.k, batch.v, out, batch.cu, batch.lens, batch.table, batch.qd, batch.kd, batch.vd, _SCALE, *args
         )  # fmt: skip
         return out.double()
+
+    def test_warmup_runs(self):
+        for p_codes in (False, True):
+            fly.warm_extend_fly_paged_gfx1250(
+                _HK, _HQ // _HK, _PAGE, _D, p_codes, "cuda"
+            )
+        torch.cuda.synchronize()
 
     def test_against_exact_attention(self):
         from sglang.kernels.ops.attention.muse_extend_gfx1250 import (

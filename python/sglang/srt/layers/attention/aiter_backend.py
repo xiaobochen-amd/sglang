@@ -10,6 +10,7 @@ import functools
 import inspect
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -116,10 +117,12 @@ try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
         muse_extend_attention_fly_paged_gfx1250,
+        warm_extend_fly_paged_gfx1250,
     )
 except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops, or an aiter without the paged FMHA managers
     muse_extend_attention_fly_gfx1250 = None
     muse_extend_attention_fly_paged_gfx1250 = None
+    warm_extend_fly_paged_gfx1250 = None
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
@@ -1393,6 +1396,21 @@ class AiterAttnBackend(AttentionBackend):
                 self.muse_extend_fly_paged_gfx1250,
                 self.muse_extend_fly_bf8_p,
                 sorted(self.muse_verify_kernels),
+            )
+        if self.muse_extend_fly_paged_gfx1250:
+            start = time.perf_counter()
+            warm_extend_fly_paged_gfx1250(
+                self.num_kv_head,
+                self.num_head // self.num_kv_head,
+                self.page_size,
+                self.head_dim,
+                self.muse_extend_fly_bf8_p,
+                self.device,
+            )
+            torch.cuda.synchronize()
+            logger.info(
+                "Muse paged extend kernels ready in %.1f s",
+                time.perf_counter() - start,
             )
 
         # aiter kernel related initialization
