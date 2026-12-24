@@ -204,6 +204,14 @@ _GFX1250_VV2_TP4_PAIR_FAST_MIN_SEQS = 9
 # gfx1250 TP4 sliding-layer verify on the KV-head-pair kernel (exact BF16 QK / PV) from this many requests, with the
 # GQA-folded launch's split count (8 up to 16 requests, then 4): 20-26% faster at 12..48 requests.
 _GFX1250_SWA_2KV_TP4_MIN_SEQS = 9
+# gfx1250 TP4 full-layer verify: dispatch the requests longest KV first (one argsort of the verify lengths per batch,
+# shared by every layer). At c64 the KV lengths spread widely (coefficient of variation 0.7-1.3, longest 3-5x the
+# mean), and in batch order the long requests' programs trail the grid; longest first is as fast as equal lengths:
+# -15..-26% at 20..40 requests (bs 28: 276 -> 206 us; opt/bench_vv2_seqorder.py). Same results bit for bit.
+_GFX1250_VV2_KV_ORDER = os.environ.get("SGLANG_ROCM_MUSE_VV2_KV_ORDER", "1") != "0"
+# From this many requests (per full layer: -12% at 3, -8..-19% at 4..16; 1 and 2 requests gain nothing, +1.3% /
+# +0.3%), so batches of 1-2 keep batch order and skip the ~9 us argsort (opt/bench_vv2_kvorder.py).
+_GFX1250_VV2_KV_ORDER_MIN_SEQS = 3
 
 # Use aiter mla persist design for fp8-kv cache
 _use_mla_ps_kernel = get_bool_env_var("SGLANG_AITER_MLA_PERSIST", "True")
@@ -382,6 +390,7 @@ def _muse_verify_attention(
     v_descale,
     sinks,
     kernels,
+    kv_order=None,
 ) -> bool:
     """Muse Spark target verify (8 tokens x GQA 8, head_dim 64, FP8 KV in 16-token
     pages) on the verify kernels; False leaves the call to unified_attention.
@@ -390,7 +399,8 @@ def _muse_verify_attention(
     tiles beyond. Full layers: the KV-head-pair kernel (2 or 4 KV heads per
     rank, bitwise equal to the GQA-folded and 3D paths), else GQA-folded
     split-KV (from 8 requests at 2 KV heads per rank, any batch with more).
-    ``kernels`` holds the enabled kernel names.
+    ``kernels`` holds the enabled kernel names; ``kv_order`` the request order
+    of the gfx1250 full-layer launch (longest KV first), or None.
     """
     num_tokens, num_query_heads, head_size = q.shape
     _, block_size, num_kv_heads, _ = k.shape
@@ -591,6 +601,8 @@ def _muse_verify_attention(
                         pair_fast=num_seqs >= _GFX1250_VV2_TP4_PAIR_FAST_MIN_SEQS,
                     )
                     break
+            if kv_order is not None and kv_order.numel() == num_seqs:
+                v2_launch["order"] = kv_order
         if num_seqs not in _muse_verify_v2_logged:
             _muse_verify_v2_logged.add(num_seqs)
             logger.info(
@@ -728,6 +740,8 @@ class ForwardMetadata:
     triton_mla_seqused_k: Optional[torch.Tensor] = None
     # The same lengths in int32, the FlyDSL sliding verify's operand type.
     verify_seqlen_k_i32: Optional[torch.Tensor] = None
+    # int32 request order of the gfx1250 full-layer verify (longest KV first); None: batch order.
+    verify_kv_order: Optional[torch.Tensor] = None
 
 
 def _build_paged_kv_view(
@@ -1230,6 +1244,11 @@ class AiterAttnBackend(AttentionBackend):
             self.use_muse_attention_paths
             and self._use_unified_verify
             and envs.SGLANG_ROCM_MUSE_REUSE_VERIFY_LENGTHS.get()
+        )
+        self.muse_verify_kv_order = (
+            self.muse_reuse_verify_lengths
+            and _GFX1250_VV2_KV_ORDER
+            and _is_gfx1250_device()
         )
         # Muse unified verify sizes from its page table and the GPU seq_lens, so spec-v2 can skip the per-step
         # seq_lens_cpu D2H; with it the scheduler blocks on the verify before launching the draft (~1 ms idle).
@@ -3701,6 +3720,12 @@ class AiterAttnBackend(AttentionBackend):
                         if self.muse_reuse_verify_lengths
                         else None
                     )
+                    verify_kv_order = (
+                        torch.argsort(verify_seqlen_k, descending=True).int()
+                        if self.muse_verify_kv_order
+                        and bs >= _GFX1250_VV2_KV_ORDER_MIN_SEQS
+                        else None
+                    )
                     self.forward_metadata = ForwardMetadata(
                         None,  # kv_indptr unused in unified-verify path
                         page_table,  # 2D block page_table stored in kv_indices
@@ -3716,6 +3741,7 @@ class AiterAttnBackend(AttentionBackend):
                         verify_seqlen_k_i32=(
                             None if verify_seqlen_k is None else verify_seqlen_k.int()
                         ),
+                        verify_kv_order=verify_kv_order,
                     )
                 else:
                     qo_indptr = torch.arange(
@@ -4211,6 +4237,10 @@ class AiterAttnBackend(AttentionBackend):
             self.cuda_graph_verify_seqlen_k_i32 = torch.empty(
                 max_bs, dtype=torch.int32, device=self.device
             )
+            if self.muse_verify_kv_order:
+                self.cuda_graph_verify_kv_order = torch.empty(
+                    max_bs, dtype=torch.int32, device=self.device
+                )
 
     def _apply_cuda_graph_metadata(
         self,
@@ -4623,7 +4653,7 @@ class AiterAttnBackend(AttentionBackend):
                     )
 
                     max_kv_len_unified = self.max_num_pages * self.page_size
-                    verify_seqlen_k = verify_seqlen_k_i32 = None
+                    verify_seqlen_k = verify_seqlen_k_i32 = verify_kv_order = None
                     if self.muse_reuse_verify_lengths:
                         verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
                         torch.add(
@@ -4631,6 +4661,14 @@ class AiterAttnBackend(AttentionBackend):
                         )
                         verify_seqlen_k_i32 = self.cuda_graph_verify_seqlen_k_i32[:bs]
                         verify_seqlen_k_i32.copy_(verify_seqlen_k)
+                        if (
+                            self.muse_verify_kv_order
+                            and bs >= _GFX1250_VV2_KV_ORDER_MIN_SEQS
+                        ):
+                            verify_kv_order = self.cuda_graph_verify_kv_order[:bs]
+                            verify_kv_order.copy_(
+                                torch.argsort(verify_seqlen_k, descending=True)
+                            )
                     self.forward_metadata = ForwardMetadata(
                         None,
                         _page_table,
@@ -4642,6 +4680,7 @@ class AiterAttnBackend(AttentionBackend):
                         swa_page_table=_swa_page_table,
                         verify_seqlen_k=verify_seqlen_k,
                         verify_seqlen_k_i32=verify_seqlen_k_i32,
+                        verify_kv_order=verify_kv_order,
                     )
                 else:
                     # Key the mask on config, not the per-call tensor: the capture
@@ -5598,6 +5637,7 @@ class AiterAttnBackend(AttentionBackend):
                             v_descale,
                             sinks,
                             self.muse_verify_kernels,
+                            kv_order=self.forward_metadata.verify_kv_order,
                         )
                     ):
                         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)

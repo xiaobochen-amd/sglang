@@ -145,6 +145,7 @@ def _vv2_partials(
     WINDOW: tl.constexpr,
     PAIRS: tl.constexpr,
     PAIR_FAST: tl.constexpr,
+    ORDER=None,
 ):
     if PAIR_FAST:
         # 1-D grid, pair fastest: the KV-head pairs of one (request, split) run next to each other and read the two
@@ -153,7 +154,12 @@ def _vv2_partials(
         pair = tl.program_id(0) % PAIRS
     else:
         slot, pair = tl.program_id(0), tl.program_id(1)
-    seq = slot // SPLITS
+    if ORDER is not None:
+        # requests in dispatch order (longest KV first): the long requests' programs start first instead of
+        # trailing the grid
+        seq = tl.load(ORDER + slot // SPLITS)
+    else:
+        seq = slot // SPLITS
     split = slot % SPLITS
     K += pair * 128
     V += pair * 128
@@ -380,12 +386,14 @@ def gqa_verify_splitkv_2kv(
     fp8=False,
     window=0,
     pair_fast=False,
+    order=None,
 ):
     """Full-attention verify, 8 tokens x 16 Q heads x 2 KV heads per (request, split, pair) program, BF16 QK / PV;
     ``fp8`` = per-row FP8 Q on the FP8 K straight from the cache and FP8 P for P.V (faster than the BF16 form).
     ``window`` > 0: sliding layer, query i sees keys (i - window, i].
     ``pair_fast``: launch the KV-head pairs of a (request, split) next to each other (same results; at 4 KV heads per
-    rank they read the two halves of each 256-byte key row together, 10-16% faster on gfx1250)."""
+    rank they read the two halves of each 256-byte key row together, 10-16% faster on gfx1250).
+    ``order``: int32 permutation of the requests to dispatch them in (longest KV first; same results)."""
     num_seqs = seqused_k.numel()
     heads, kv_heads = q.shape[1], k.shape[2]
     pairs = kv_heads // 2
@@ -432,6 +440,7 @@ def gqa_verify_splitkv_2kv(
         int(window),
         pairs,
         bool(pair_fast),
+        order,
         num_warps=num_warps,
         num_stages=num_stages,
         matrix_instr_nonkdim=16,
