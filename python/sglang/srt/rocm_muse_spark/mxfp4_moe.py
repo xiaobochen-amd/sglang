@@ -14,6 +14,7 @@ with input scale before the route-weighted sum, which a combining MoE epilogue c
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 
 import torch
@@ -24,6 +25,8 @@ from sglang.kernels.ops.quantization.mxfp4_quant_rows import mxfp4_quant_rows
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import muse_moe_flydsl
 from sglang.srt.utils.device import is_gfx95_supported
+
+logger = logging.getLogger(__name__)
 
 
 def _has_module(name: str) -> bool:
@@ -52,6 +55,44 @@ def _is_gfx1250() -> bool:
         return False
 
 
+def configure_ep4_grouped_table(device) -> None:
+    """Register the opt-in table once, before the first grouped MoE lookup.
+
+    AITER caches rows per process. Start a fresh worker to change tables.
+    Value 1 selects the bundled local-ID rows for M=5..256, including
+    small prefill batches. A different nonzero value names a custom CSV.
+    """
+    value = envs.SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE.get()
+    if value in ("", "0"):
+        return
+    from aiter.jit.utils.chip_info import get_gfx_runtime, get_gfx_runtime_for_device
+
+    # AITER may reuse gfx1250 rows on gfx1250-strict. Exclude that device.
+    if (
+        get_gfx_runtime() != "gfx1250"
+        or get_gfx_runtime_for_device(device) != "gfx1250"
+    ):
+        return
+    path = (
+        os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "configs",
+            "gfx1250_tp4_ep4_a8w4_fmoe.csv",
+        )
+        if value == "1"
+        else value
+    )
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE: no table at {path}"
+        )
+    key = "AITER_CONFIG_GROUPED_FMOE"
+    paths = os.environ.get(key, "")
+    if path not in paths.split(os.pathsep):
+        os.environ[key] = os.pathsep.join(p for p in (paths, path) if p)
+        logger.info("Muse gfx1250 EP4 grouped-MoE tile table: %s", path)
+
+
 # gfx1250 has no gfx950 a4w4 / compact A4 kernels; aiter's A8W4 TDM fused MoE runs all MXFP4 expert batches.
 GFX1250_A8W4 = envs.SGLANG_ROCM_MUSE_GFX1250_A8W4.get() and _is_gfx1250()
 if GFX1250_A8W4:
@@ -77,6 +118,7 @@ _S1_WAVES = 3
 __all__ = [
     "A4W4_ENABLED",
     "GFX1250_A8W4",
+    "configure_ep4_grouped_table",
     "prepare_gfx1250_a8w4_weights",
     "run_gfx1250_a8w4",
     "A4W4_MIN_ROWS",

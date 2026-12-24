@@ -2725,6 +2725,9 @@ class Envs:
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
+    # gfx1250, 4 KV heads per rank: full-layer verify on the Triton pair kernel with that length-balanced work list
+    # (gqa_verify_balanced_2kv), 5 to 24 requests; needs SGLANG_ROCM_MUSE_VERIFY_FULL_V2.
+    SGLANG_ROCM_MUSE_VERIFY_BALANCED_GFX1250 = EnvBool(False)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
     SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL = EnvBool(True)
@@ -2790,6 +2793,11 @@ class Envs:
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
+    # gfx1250 TP4 / EP4: tile rows of aiter's grouped A8W4 MoE for the 8..256-token buckets, registered with aiter
+    # before the first grouped-MoE lookup. Empty or 0 is off, 1 is the bundled table
+    # (rocm_muse_spark/configs/gfx1250_tp4_ep4_a8w4_fmoe.csv), any other value is the path of a CSV in the same
+    # format. aiter caches the rows per process: a change needs a fresh server.
+    SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the

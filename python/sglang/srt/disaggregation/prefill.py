@@ -1160,6 +1160,8 @@ class SchedulerDisaggregationPrefillMixin:
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
+    # As on the scheduler, whose event loop sets it.
+    _stash_waits_for_forward: bool = False
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -2448,6 +2450,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # prefix_len: it computed no new KV to checkpoint or send.
                 computed = req.extend_end > req.prefix_len
                 if computed:
+                    if self._stash_waits_for_forward:
+                        self.wait_for_launched_forward()
                     self.checkpoint_disagg_prefill(req)
 
                 if not self.check_bootstrap(req):

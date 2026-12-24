@@ -2639,6 +2639,18 @@ class MuseSparkTextForCausalLM(nn.Module):
                 if moe.router_in_fp32:
                     moe.router_weight_ek = moe.router.weight.data.t().contiguous()
         if mxfp4_moe.GFX1250_A8W4:
+            # Model discovery imports every architecture, including Muse.
+            # Add the process-wide EP4 rows only for the intended worker.
+            for moe in moe_layers:
+                if (
+                    isinstance(moe.experts, MuseSpark1xMxfp4Experts)
+                    and (moe.tp_size, moe.ep_size) == (4, 4)
+                    and (moe.num_experts, moe.num_local_experts, moe.top_k)
+                    == (256, 64, 8)
+                    and (moe.expert_hidden_size, moe.intermediate_size) == (4096, 4096)
+                ):
+                    mxfp4_moe.configure_ep4_grouped_table(moe.experts.w13_weight.device)
+                    break
             for moe in moe_layers:
                 if isinstance(moe.experts, MuseSpark1xMxfp4Experts):
                     moe.experts.local_expert_start_for_a8w4 = int(

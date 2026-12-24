@@ -608,6 +608,9 @@ class Scheduler(
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # Class-level default so stub schedulers built via __new__ skip the GC freeze.
     gc_controller: Optional[GCController] = None
+    # Whether stash_chunked_request has to wait for the chunk's forward itself;
+    # run_event_loop decides. False for stub schedulers and the MLX loop.
+    _stash_waits_for_forward: bool = False
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
@@ -1687,6 +1690,20 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_between_chunks = (
+            get_schedule().prefill_decode_interval_between_chunks
+        )
+        if (
+            self.prefill_decode_interval_between_chunks is not None
+            and self.require_mlp_sync
+        ):
+            # DP attention arms every rank from the synchronized prefill flag, so a
+            # rank between two chunks of its own request stays on that cadence.
+            logger.warning(
+                "--prefill-decode-interval-between-chunks is ignored: the "
+                "prefill/decode interval is synchronized across ranks here."
+            )
+            self.prefill_decode_interval_between_chunks = None
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1729,7 +1746,11 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    # Direct prefill-only callers bypass the decode gate.
+    _prefill_resume_only = False
+
     def _should_defer_prefill(self, running_batch: ScheduleBatch) -> bool:
+        self._prefill_resume_only = False
         if self._prefill_decode_interval_remaining == 0:
             return False
 
@@ -1745,7 +1766,18 @@ class Scheduler(
             self._prefill_decode_interval_remaining = 0
             return False
 
+        # Count the full interval even when the chunk aborts or cannot fit.
+        # Only an unfinished request may spend a pass early, never its neighbors.
+        remaining = self._prefill_decode_interval_remaining
         self._prefill_decode_interval_remaining -= 1
+        between_chunks = self.prefill_decode_interval_between_chunks
+        if (
+            between_chunks is not None
+            and self.prefill_decode_interval - remaining >= between_chunks
+            and self.chunked_req is not None
+        ):
+            self._prefill_resume_only = True
+            return False
         return True
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
@@ -2521,6 +2553,7 @@ class Scheduler(
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
         self._war_barrier_enabled = is_war_barrier_enabled()
+        self._stash_waits_for_forward = self._stash_needs_forward_wait()
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
             self.metrics_reporter.start_scheduler_time_accounting()
@@ -2554,6 +2587,17 @@ class Scheduler(
         after its shared reads; an in_place pause can leave one reading the weights."""
         if self.forward_stream is not self.schedule_stream:
             self.schedule_stream.wait_stream(self.forward_stream)
+
+    def _stash_needs_forward_wait(self) -> bool:
+        """Whether stashing a chunk can overtake the forward that computes it.
+
+        The stash frees rows of the chunk: those behind the window, and those the
+        tree already holds. It clears their full-to-SWA mapping on the schedule
+        stream, while under overlap the chunk's forward still writes each layer's KV
+        through that mapping. The WAR barrier orders the two; where it is off (it is
+        opt-in outside CUDA) nothing does.
+        """
+        return not self._war_barrier_enabled and self.is_hybrid_swa
 
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
@@ -5019,6 +5063,8 @@ class Scheduler(
         return next(iter(self.chunked_reqs), None)
 
     def stash_chunked_request(self, req: Req):
+        if self._stash_waits_for_forward:
+            self.wait_for_launched_forward()
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
         else:
@@ -5631,7 +5677,7 @@ class Scheduler(
             if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
-                    self.waiting_queue,
+                    [] if self._prefill_resume_only else self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
@@ -5698,6 +5744,9 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        # Spare tokens on an early continuation cannot start a new prompt.
+        if self._prefill_resume_only:
+            candidates = ()
         enable_mis = get_exec().features.enable_mis
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
