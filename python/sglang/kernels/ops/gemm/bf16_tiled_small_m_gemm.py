@@ -200,6 +200,60 @@ _GFX1250_FLYDSL = {
         ),
     ),
 }
+# FlyDSL launches by row range, (N, K) -> ((first row, last row, out dtype, launch), ...), looked up before FLYDSL
+# (one launch per power-of-two bucket there); ranges start above 128 rows, so the row-major split-K paths (pooler /
+# unpooler / joint router, up to 128 rows) never see them.
+FLYDSL_ROWS: dict = {}
+# gfx1250 TP4 verify / DFlash draft at the AgentX widths (M = 8 x bs; extend batches can have any width). Only the row
+# ranges that measured faster than what ran there at every 8th width from 129 to 512 rows (aiter tgemm's untuned Triton
+# default or hipBLASLt; CUDA-graph timed, >= 1.5 GB of rotating weights, opt/check_rows_noregress.py); the widths
+# in between keep that path:
+# * QKV + gate [4608, 8192]: the 64x64 split-K 2 launch at 129..192 rows (20.0-21.5 vs 20.8-24.3 us), the 128x128
+#   one at 193..256 (23.5-24.2 vs 26.0-39.1; tgemm falls off from 232), 296..384 (27.3-28.2 vs 28.2-33.2) and
+#   456..512 (43.0-43.7 vs 49.7-51.2); at 257..295 it is no faster and at 385..448 slower (43 vs 35-36), so those
+#   keep tgemm,
+# * O projection [8192, 2048] at 129..256 rows: 10.1-11.0 vs hipBLASLt 10.5-12.1 us (wider: hipBLASLt stays),
+# * DFlash draft down [8192, 7168] at 152..256 rows: 26.7-28.3 vs hipBLASLt 29.3-43.4 us (below 152 hipBLASLt is
+#   faster, 25.7-25.9 vs 27.4-28.1).
+_QKV_GATE_128 = dict(
+    tile_m=128,
+    tile_n=128,
+    tile_k=128,
+    m_warp=2,
+    n_warp=4,
+    num_buffers=4,
+    split_k=2,
+    variant="compute_bound",
+)
+_GFX1250_FLYDSL_ROWS: dict = {
+    (4608, 8192): (
+        (
+            129,
+            192,
+            torch.bfloat16,
+            dict(tile_m=64, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4, split_k=2),
+        ),
+        (193, 256, torch.bfloat16, _QKV_GATE_128),
+        (296, 384, torch.bfloat16, _QKV_GATE_128),
+        (456, 512, torch.bfloat16, _QKV_GATE_128),
+    ),
+    (8192, 2048): (
+        (
+            129,
+            256,
+            torch.bfloat16,
+            dict(tile_m=64, tile_n=128, tile_k=128, m_warp=1, n_warp=4, num_buffers=4),
+        ),
+    ),
+    (8192, 7168): (
+        (
+            152,
+            256,
+            torch.bfloat16,
+            dict(tile_m=128, tile_n=64, tile_k=128, m_warp=2, n_warp=2, num_buffers=4),
+        ),
+    ),
+}
 try:
     if (
         torch.cuda.is_available()
@@ -211,6 +265,7 @@ try:
         # than on this kernel (9.8 us at its best launch, 11.5 us at the MI355X one), so that bucket leaves the table.
         ROW_MAJOR.pop((8192, 2048, 128), None)
         FLYDSL.update(_GFX1250_FLYDSL)
+        FLYDSL_ROWS.update(_GFX1250_FLYDSL_ROWS)
 except Exception:
     pass
 
@@ -393,11 +448,19 @@ def rowmajor_gemm_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
+def _flydsl_entry(m: int, n: int, k: int):
+    """(out dtype, launch) of the FlyDSL GEMM for ``m`` rows of an ``[n, k]`` weight, or None."""
+    for lo, hi, out_dtype, launch in FLYDSL_ROWS.get((n, k), ()):
+        if lo <= m <= hi:
+            return out_dtype, launch
+    return FLYDSL.get((n, k, _bm(m)))
+
+
 def flydsl_gemm_applies(
     x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype
 ) -> bool:
     """Whether ``flydsl_gemm(x, weight)`` has a tuned launch with this output dtype."""
-    cfg = FLYDSL.get((*weight.shape, _bm(x.shape[0])))
+    cfg = _flydsl_entry(x.shape[0], *weight.shape) if x.dim() == 2 else None
     return (
         cfg is not None
         and cfg[0] == out_dtype
@@ -413,7 +476,7 @@ def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``x @ W.T`` with FP32 accumulate on the tuned FlyDSL launch (``flydsl_gemm_applies``)."""
     from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
-    out_dtype, launch = FLYDSL[(*weight.shape, _bm(x.shape[0]))]
+    out_dtype, launch = _flydsl_entry(x.shape[0], *weight.shape)
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 
