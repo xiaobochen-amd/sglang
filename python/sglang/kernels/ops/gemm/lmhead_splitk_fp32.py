@@ -85,6 +85,73 @@ _MID_CONFIG = dict(
     num_buffers=3,
     variant="compute_bound",
 )
+# FlyDSL launches by row range for the TP4 head [50512, 8192] per rank (vocab 202048 / 4) above MAX_M rows: the FP32
+# target head and the BF16 DFlash candidate head (which otherwise falls back to hipBLASLt there). One row tile covers
+# the verify width in each range, so the weight is read once (the 256 x 272 launch above, tuned for TP8, reads it
+# twice past 256 rows). MI455X, CUDA-graph timed with rotating weights (opt/bench_lmhead_rows.py), target head vs that
+# launch / candidate head vs hipBLASLt: 144..160 rows 106-108 vs 154 / 102-104 vs 145-158 us, 176..192 127-131 vs
+# 158-161 / 123-127 vs 159-165, 208..256 152-160 vs 165-182 / 142-148 vs 176-221, 320 180 vs 328 / 179 vs 205,
+# 352..384 (target only) 246-253 vs 327-336. (N, K) -> {out dtype: ((first row, last row, launch), ...)}.
+_TILE_160 = dict(
+    tile_m=160,
+    tile_n=256,
+    tile_k=64,
+    m_warp=2,
+    n_warp=4,
+    num_buffers=3,
+    variant="bandwidth_bound",
+)
+_TILE_192 = dict(
+    tile_m=192,
+    tile_n=256,
+    tile_k=32,
+    m_warp=2,
+    n_warp=4,
+    num_buffers=4,
+    variant="bandwidth_bound",
+)
+_TILE_256 = dict(
+    tile_m=256,
+    tile_n=256,
+    tile_k=64,
+    m_warp=4,
+    n_warp=1,
+    num_buffers=4,
+    variant="compute_bound",
+)
+_TILE_320 = dict(
+    tile_m=320,
+    tile_n=128,
+    tile_k=64,
+    m_warp=4,
+    n_warp=2,
+    num_buffers=4,
+    variant="compute_bound",
+)
+ROW_LAUNCHES = {
+    (50512, 8192): {
+        torch.float32: (
+            (129, 160, _TILE_160),
+            (161, 192, _TILE_192),
+            (193, 256, _TILE_256),
+            (257, 320, _TILE_320),
+            (321, 384, _MID_CONFIG),
+        ),
+        torch.bfloat16: (
+            (129, 160, _TILE_160),
+            (161, 192, _TILE_192),
+            (193, 256, _TILE_256),
+            (257, 320, _TILE_320),
+        ),
+    },
+}
+
+
+def _row_launch(m: int, n: int, k: int, out_dtype: torch.dtype):
+    for lo, hi, launch in ROW_LAUNCHES.get((n, k), {}).get(out_dtype, ()):
+        if lo <= m <= hi:
+            return launch
+    return None
 
 
 def _bm(m: int) -> int:
@@ -118,6 +185,11 @@ def wide_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     )
 
 
+def row_launch_applies(x: torch.Tensor, w: torch.Tensor, out_dtype: torch.dtype) -> bool:
+    """Rows above ``MAX_M`` with a row-range launch (``ROW_LAUNCHES``) for this weight shape and output dtype."""
+    return wide_applies(x, w) and _row_launch(x.shape[0], *w.shape, out_dtype) is not None
+
+
 def lmhead_fp32(
     x: torch.Tensor, w: torch.Tensor, cfg=None, out_dtype=torch.float32
 ) -> torch.Tensor:
@@ -125,9 +197,12 @@ def lmhead_fp32(
     m, k = x.shape
     n = w.shape[0]
     if m > MAX_M:
-        assert out_dtype == torch.float32 and wide_applies(x, w)
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
+        launch = _row_launch(m, n, k, out_dtype)
+        if launch is not None:
+            return gemm_a16w16(x, w, dtype=out_dtype, **launch)
+        assert out_dtype == torch.float32 and wide_applies(x, w)
         return gemm_a16w16(x, w, dtype=torch.float32, **_WIDE_CONFIG)
     if cfg is None and m > 64:
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16

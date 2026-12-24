@@ -62,11 +62,13 @@ def _project_candidate_logits(
             from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
                 applies,
                 lmhead_fp32,
+                row_launch_applies,
             )
 
             w = weight[:num_org]
-            if applies(h.contiguous(), w):
-                return lmhead_fp32(h.contiguous(), w, out_dtype=weight.dtype)
+            hc = h.contiguous()
+            if applies(hc, w) or row_launch_applies(hc, w, weight.dtype):
+                return lmhead_fp32(hc, w, out_dtype=weight.dtype)
         # Tuned bf16 dispatch (kernel chosen by GEMM shape); bf16 CUDA only.
         backend = get_bf16_gemm_backend()
         if (
