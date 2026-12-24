@@ -2810,8 +2810,9 @@ class Envs:
     # (rocm_muse_spark/configs/gfx1250_tp4_ep4_a8w4_fmoe.csv), any other value is the path of a CSV in the same
     # format. aiter caches the rows per process: a change needs a fresh server.
     SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
-    # gfx1250, TP4 shapes: the target and draft-candidate LM head at 17..256 rows and the DFlash draft's MLP, QKV, KV
-    # append and context fc slice at 17..128 rows on aiter's FlyDSL GEMM (kernels/ops/gemm/tp4_flydsl_launches_gfx1250).
+    # gfx1250, TP4 shapes: the target LM head at 17..256 rows, and the draft-candidate head and the DFlash draft's MLP,
+    # QKV, KV append and context fc slice at 17..128 rows, on aiter's FlyDSL GEMM
+    # (kernels/ops/gemm/tp4_flydsl_launches_gfx1250).
     # Heads and MLP: 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights. Not measured
     # in a server.
     SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)
