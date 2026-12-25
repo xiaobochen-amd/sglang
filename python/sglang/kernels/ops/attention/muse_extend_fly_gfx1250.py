@@ -110,10 +110,10 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
     fadd_no_reassoc,
     fmax_fastmath,
     fmul_fastmath,
-    supported_num_q_tiles,
     fsub_fastmath,
     s_buffer_load,
     schedule_bank,
+    supported_num_q_tiles,
     supports_gqa_ratio,
 )
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E

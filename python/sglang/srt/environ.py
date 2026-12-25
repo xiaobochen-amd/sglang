@@ -2711,8 +2711,8 @@ class Envs:
     # unified 2D kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
-    # gathered from the cache; off keeps the Triton kernel. Off by default: its import failed with aiter #7553 and
-    # later, so the Triton kernel is what has been measured there.
+    # gathered from the cache; off keeps the Triton kernel. Needs aiter #7553. Off by default: until this file followed
+    # that change its import failed with every later aiter, so the Triton kernel is what has been measured there.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(False)
     # gfx1250: full-layer FP8 extends of any cached prefix on that kernel's paged layout; off keeps the Triton kernel.
     # Needs an aiter with the paged FMHA managers (#7553).
@@ -2781,8 +2781,10 @@ class Envs:
     SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
     # gfx1250, sequence-parallel prefill (2048+ new tokens): SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8's FP8 weights and
     # per-row FP8 activations for the Ulysses QKV / O projections and the MoE pooler / unpooler, on aiter's FlyDSL WMMA
-    # GEMM. Moves prefill's numerics to the gfx950 path's; narrower prefill, decode and verify stay on BF16. Off until
-    # speed and accuracy are measured on gfx1250.
+    # GEMM. Moves prefill's numerics to the gfx950 path's; narrower prefill, decode and verify stay on BF16. Off by
+    # default: served output was checked with it on, but accuracy has not been compared with it off. Measured at TP4
+    # only. At TP8 a prefill of 2048 to 4095 tokens has shards of 256 to 511 rows: QKV / O take it, the pooler /
+    # unpooler stay on BF16.
     SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
@@ -2813,8 +2815,7 @@ class Envs:
     # gfx1250, TP4 shapes: the target LM head at 17..256 rows, and the draft-candidate head and the DFlash draft's MLP,
     # QKV, KV append and context fc slice at 17..128 rows, on aiter's FlyDSL GEMM
     # (kernels/ops/gemm/tp4_flydsl_launches_gfx1250). Wider candidate heads keep lmhead_splitk_fp32's ROW_LAUNCHES.
-    # Heads and MLP: 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights. Not measured
-    # in a server.
+    # Heads and MLP: 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights.
     SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
