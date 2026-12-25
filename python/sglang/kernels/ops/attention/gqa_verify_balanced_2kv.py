@@ -35,7 +35,7 @@ from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import GQA, HD, QL, _vv
 # plan rows per planning program, and requests the plan holds (fixed: neither depends on the batch, so every batch
 # size shares one compiled plan kernel)
 PLAN_BLOCK_P = 64
-MAX_REQUESTS = 32
+MAX_REQUESTS = 64
 
 # gfx1250 TP4 launches: (min_seqs, max_seqs) -> (segments, bn, min_tiles, num_warps, num_stages). Programs per call
 # = segments x 2 KV-head pairs; ``min_tiles`` is the shortest segment (a segment pays a fixed Q prologue and a
@@ -51,9 +51,22 @@ MAX_REQUESTS = 32
 #   12         2.6M, 713K        202 -> 176     2.2M, 722K        196 -> 155
 #   16         2.0M, 471K        155 -> 145     2.6M, 713K        211 -> 178
 #   20         3.7M, 711K        260 -> 245     2.5M, 716K        227 -> 177
-# Below 5 requests the planning kernel costs more than the balance gives; 25 and more are not measured. 256 segments
-# beat 128 at 5 to 8 requests and 512 at 5 to 7 and 16 to 24.
-GFX1250_BAL_TP4 = (((5, 24), (256, 128, 4, 4, 3)),)
+# Below 5 requests the planning kernel costs more than the balance gives. 256 segments beat 128 at 5 to 8 requests and
+# 512 at 5 to 7 and 16 to 24.
+# 26 and more, with the merge, against the unbalanced launch run longest request first, on context lengths of AgentX
+# requests at concurrency 64 (us, mean of 3 batches):
+#   requests   unbalanced   256 segments   512
+#   26         333          278            302
+#   32         367          291            322
+#   36         368          283            314
+#   40         533          459            472
+#   48         547          456            472
+#   56         667          586            572
+#   64         667          599            561
+GFX1250_BAL_TP4 = (
+    ((5, 48), (256, 128, 4, 4, 3)),
+    ((49, 64), (512, 128, 4, 4, 3)),
+)
 # merge launch: (segments per load block, (token, head) rows per program, warps)
 REDUCE_LAUNCH = (32, 1, 1)
 

@@ -2733,7 +2733,7 @@ class Envs:
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
     # gfx1250, 4 KV heads per rank: full-layer verify on the Triton pair kernel with that length-balanced work list
-    # (gqa_verify_balanced_2kv), 5 to 24 requests; needs SGLANG_ROCM_MUSE_VERIFY_FULL_V2.
+    # (gqa_verify_balanced_2kv), 5 to 64 requests; needs SGLANG_ROCM_MUSE_VERIFY_FULL_V2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED_GFX1250 = EnvBool(False)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.

@@ -46,19 +46,22 @@ def _full_layer_verify(num_seqs, kernels, gfx1250=True):
 
 
 class TestBalancedLaunchTable(CustomTestCase):
-    def test_default_table_takes_5_to_24_requests(self):
+    def test_default_table_takes_5_to_64_requests(self):
         with patch.object(balanced, "_LAUNCH_TABLE", balanced.GFX1250_BAL_TP4):
-            taken = [n for n in range(1, 65) if balanced.use_balanced_2kv(n, 4)]
-            self.assertEqual(taken, list(range(5, 25)))
-            self.assertEqual({balanced.launch_for(n) for n in taken}, {_LAUNCH})
+            taken = [n for n in range(1, 81) if balanced.use_balanced_2kv(n, 4)]
+            self.assertEqual(taken, list(range(5, 65)))
+            self.assertEqual({balanced.launch_for(n) for n in range(5, 49)}, {_LAUNCH})
+            self.assertEqual(
+                {balanced.launch_for(n) for n in range(49, 65)}, {(512, *_LAUNCH[1:])}
+            )
             self.assertFalse(balanced.use_balanced_2kv(8, 2))
 
     def test_padded_batches_keep_the_kernel_of_their_request_count(self):
         # decode graphs exist for some batch sizes only: a batch runs in the next larger one, padded, and the kernel is
         # picked by the size of the graph
-        graph_sizes = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32)  # fmt: skip
+        graph_sizes = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 40, 44, 48)  # fmt: skip
         with patch.object(balanced, "_LAUNCH_TABLE", balanced.GFX1250_BAL_TP4):
-            for running in range(1, 33):
+            for running in range(1, 49):
                 padded = min(size for size in graph_sizes if size >= running)
                 with self.subTest(running=running, padded=padded):
                     self.assertEqual(
@@ -85,7 +88,7 @@ class TestBalancedLaunchTable(CustomTestCase):
     def test_environment_text_that_cannot_launch_is_rejected(self):
         for text in (
             "8-16:250,128,4,4,3",  # segments not a multiple of the plan block
-            "8-40:256,128,4,4,3",  # more requests than the plan holds
+            "8-72:256,128,4,4,3",  # more requests than the plan holds
             "8-16:0,128,4,4,3",  # no segments
             "8-16:256,48,4,4,3",  # tile size
             "8-16:256,128,0,4,3",  # empty segment floor
@@ -103,22 +106,22 @@ class TestBalancedLaunchTable(CustomTestCase):
 
 
 class TestBalancedDispatch(CustomTestCase):
-    def test_switch_sends_5_to_24_requests_to_the_balanced_kernel(self):
-        for num_seqs in (5, 8, 9, 16, 17, 24):
+    def test_switch_sends_5_to_64_requests_to_the_balanced_kernel(self):
+        for num_seqs in (5, 8, 9, 16, 17, 24, 25, 40, 64):
             with self.subTest(num_seqs=num_seqs):
                 kernel, kwargs = _full_layer_verify(num_seqs, _SWITCH_ON)
                 self.assertEqual(kernel, "balanced")
                 self.assertTrue(kwargs["fp8"])
 
     def test_other_batch_sizes_keep_the_pair_kernel_launches(self):
-        for num_seqs in (1, 4, 25, 32, 64):
+        for num_seqs in (1, 4, 72, 80):
             with self.subTest(num_seqs=num_seqs):
                 switch_off = _full_layer_verify(num_seqs, _SWITCH_OFF)
                 self.assertEqual(switch_off[0], "pair")
                 self.assertEqual(_full_layer_verify(num_seqs, _SWITCH_ON), switch_off)
 
-    def test_switch_off_keeps_5_to_24_requests_on_the_pair_kernel(self):
-        for num_seqs in (5, 8, 24):
+    def test_switch_off_keeps_5_to_64_requests_on_the_pair_kernel(self):
+        for num_seqs in (5, 8, 24, 64):
             with self.subTest(num_seqs=num_seqs):
                 kernel, _ = _full_layer_verify(num_seqs, _SWITCH_OFF)
                 self.assertEqual(kernel, "pair")

@@ -1,7 +1,7 @@
 """Length-balanced full-layer Muse Spark verify on gfx1250 against float64 attention, as a decode step runs it: through
 the attention backend's dispatch, merged together with the output norm and gate.
 
-Guards, at the batch sizes the balanced launch takes (5 to 24 requests, uneven contexts, with and without the padding
+Guards, at the batch sizes the balanced launch takes (5 to 64 requests, uneven contexts, with and without the padding
 slot of a graph captured for a larger batch):
 
 - without FP8 P (``SGLANG_ROCM_MUSE_VERIFY_FP8=0``) every request is within BF16 rounding of float64 attention, so no
@@ -77,6 +77,9 @@ BATCHES = [
     ([150000, 90000, 40000, 20000, 9000, 4000, 2000, 1000, 600, 300, 100] * 2, 0),
     ([30000] * 22 + [400000], 1),
     ([8185, 127, 1024, 9, 1, 8184, 120, 16, 15, 121, 250000, 32] * 2, 0),
+    ([20000] * 13 + [350000] + [9000, 1, 128] * 4, 2),
+    ([12000, 60000, 7, 2040, 150000] * 7 + [300, 90000], 3),
+    ([6000] * 30 + [200000, 8, 100000] + [15000] * 28, 3),
 ]
 
 
@@ -206,8 +209,8 @@ class TestMuseVerifyBalancedGfx1250(CustomTestCase):
     def test_graph_replay_follows_the_lengths(self):
         lengths = [100000, 8, 5000, 2047, 64, 12000, 120, 3000, 500, 40]
         kernel_sets = (BALANCED, BALANCED | {"full_v2_fp8"})
-        for requests, kernels in itertools.product((5, 10, 20), kernel_sets):
-            captured = (lengths * 2)[:requests]
+        for requests, kernels in itertools.product((5, 10, 20, 40), kernel_sets):
+            captured = (lengths * 4)[:requests]
             # the long request moves to another slot; same total, so both batches fit the captured pool
             replayed = captured[3:] + captured[:3]
             with self.subTest(requests=requests, kernels=sorted(kernels)):
