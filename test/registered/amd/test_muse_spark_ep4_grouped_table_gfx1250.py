@@ -99,12 +99,18 @@ def test_bundled_rows_are_the_ep4_buckets():
     header, rows = rows[0], rows[1:]
     assert all(len(row) == len(header) for row in rows)
     rows = [dict(zip(header, row)) for row in rows]
-    assert [int(row["token"]) for row in rows] == [8, 16, 32, 64, 128, 256]
+    # Large batches keep the EP mask, under which aiter looks rows up with topk -1.
+    assert [(int(row["token"]), row["topk"]) for row in rows] == [
+        *((tokens, "8") for tokens in (8, 16, 32, 64, 128, 256)),
+        *((tokens, "-1") for tokens in (8192, 16384, 32768)),
+    ]
     for row in rows:
+        # Two stage-2 LDS buffers can store stale bytes (see mxfp4_moe.py).
+        assert int(row["num_buffer_stage2"]) >= 3
         # One EP4 rank of the 816B checkpoint: 64 local experts, top-8 routes, 4096-wide FP8 x MXFP4 experts.
         assert (row["gfx"], row["cu_num"]) == ("gfx1250", "")
         assert (row["model_dim"], row["inter_dim"]) == ("4096", "4096")
-        assert (row["expert"], row["topk"]) == ("64", "8")
+        assert row["expert"] == "64"
         assert row["q_dtype_a"] == "torch.float8_e4m3fn"
         assert row["q_dtype_w"] == "torch.float4_e2m1fn_x2"
         assert row["kernelName1"] == "grouped_gemm1_a8w4_tdm"

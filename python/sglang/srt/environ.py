@@ -2809,7 +2809,7 @@ class Envs:
     SGLANG_ROCM_MUSE_A4W4_MOE = EnvBool(True)
     # gfx1250: every Quark MXFP4 expert batch on aiter's A8W4 TDM fused MoE (FP8 activations).
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
-    # gfx1250 TP4 / EP4: tile rows of aiter's grouped A8W4 MoE for the 8..256-token buckets, registered with aiter
+    # gfx1250 TP4 / EP4: tile rows of aiter's grouped A8W4 MoE for the 8..256-token and 8K..32K-token buckets, registered with aiter
     # before the first grouped-MoE lookup. Empty or 0 is off, 1 is the bundled table
     # (rocm_muse_spark/configs/gfx1250_tp4_ep4_a8w4_fmoe.csv), any other value is the path of a CSV in the same
     # format. aiter caches the rows per process: a change needs a fresh server.

@@ -60,7 +60,8 @@ def configure_ep4_grouped_table(device) -> None:
 
     AITER caches rows per process. Start a fresh worker to change tables.
     Value 1 selects the bundled local-ID rows for M=5..256, including
-    small prefill batches. A different nonzero value names a custom CSV.
+    small prefill batches, and the EP-mask rows (topk -1) for prefills above
+    4096 tokens. A different nonzero value names a custom CSV.
     """
     value = envs.SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE.get()
     if value in ("", "0"):
