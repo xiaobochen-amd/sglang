@@ -2812,7 +2812,7 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
     # gfx1250, TP4 shapes: the target LM head at 17..256 rows, and the draft-candidate head and the DFlash draft's MLP,
     # QKV, KV append and context fc slice at 17..128 rows, on aiter's FlyDSL GEMM
-    # (kernels/ops/gemm/tp4_flydsl_launches_gfx1250).
+    # (kernels/ops/gemm/tp4_flydsl_launches_gfx1250). Wider candidate heads keep lmhead_splitk_fp32's ROW_LAUNCHES.
     # Heads and MLP: 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights. Not measured
     # in a server.
     SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)

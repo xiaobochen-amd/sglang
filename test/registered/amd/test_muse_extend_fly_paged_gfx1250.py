@@ -158,7 +158,7 @@ class TestRouting(unittest.TestCase):
         )  # fmt: skip
         forward_batch = types.SimpleNamespace(
             batch_size=len(new), seq_lens=batch.lens, seq_lens_cpu=batch.lens, req_pool_indices=None,
-            extend_seq_lens=torch.tensor(new), _attn_output=None, forward_mode=ForwardMode.EXTEND, spec_info=None,
+            extend_seq_lens=torch.tensor(new), extend_prefix_lens_cpu=None, extend_seq_lens_cpu=None, _attn_output=None, forward_mode=ForwardMode.EXTEND, spec_info=None,
         )  # fmt: skip
         q = torch.randn(sum(new), _HQ * _D).to(torch.bfloat16)
         with mock.patch.multiple(
@@ -211,19 +211,23 @@ class TestRouting(unittest.TestCase):
                     # the grid of the FlyDSL kernel comes from the longest query, the Triton one needs none
                     self.assertEqual(rest, [300] if on else [])
                     self.assertEqual(
-                        kwargs, {"p_codes": False} if on else {"window": 0}
+                        kwargs,
+                        {"p_codes": False} if on else {"window": 0, "blocks": None},
                     )
 
     def test_bf8_p_reaches_the_paged_kernel_only(self):
         _, _, calls, _ = self._extend(True, bf8_p=True)
         self.assertEqual([(c[0], c[2]) for c in calls], [("fly", {"p_codes": True})])
         _, _, calls, _ = self._extend(True, sliding=True, bf8_p=True)
-        self.assertEqual([(c[0], c[2]) for c in calls], [("triton", {"window": 2047})])
+        self.assertEqual(
+            [(c[0], c[2]) for c in calls],
+            [("triton", {"window": 2047, "blocks": None})],
+        )
 
     def test_other_extends_keep_their_kernel(self):
         _, window_table, calls, _ = self._extend(True, sliding=True)
         self.assertEqual([c[0] for c in calls], ["triton"])
-        self.assertEqual(calls[0][2], {"window": 2047})
+        self.assertEqual(calls[0][2], {"window": 2047, "blocks": None})
         self.assertIs(calls[0][1][6], window_table)
         # below the FP8 threshold Q stays BF16, which neither kernel takes
         self.assertLess(80, aiter_backend._MUSE_EXTEND_FP8_MIN_Q)

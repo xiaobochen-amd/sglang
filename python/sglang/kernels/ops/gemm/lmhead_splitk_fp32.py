@@ -198,7 +198,9 @@ def lmhead_fp32(
     """``x @ w.T`` with FP32 accumulate, stored as ``out_dtype`` (FP32 for the head, BF16 for the DFlash candidates)."""
     m, k = x.shape
     n = w.shape[0]
-    launch = head_launch(m, n, k) if cfg is None else None
+    # Above MAX_M rows the BF16 candidate head keeps ROW_LAUNCHES: these launches were checked there for FP32 only.
+    own = cfg is None and (m <= MAX_M or out_dtype == torch.float32)
+    launch = head_launch(m, n, k) if own else None
     if launch is not None:
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 

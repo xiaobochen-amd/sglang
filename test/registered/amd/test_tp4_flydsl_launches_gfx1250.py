@@ -92,17 +92,29 @@ class TestTp4FlydslLaunches(CustomTestCase):
         w = torch.empty(_HEAD, dtype=torch.bfloat16, device="meta")
         with patch.dict(sys.modules, stand_ins):
             for on in (False, True):
-                for m in (72, 128, 192, 256, 257) + ((17, 24, 64) if on else ()):
+                for m in (72, 128, 129, 192, 256, 257, 400) + (
+                    (17, 24, 64) if on else ()
+                ):
                     x = torch.empty((m, _HEAD[1]), dtype=torch.bfloat16, device="meta")
                     for dtype in (torch.float32, torch.bfloat16):
-                        if m > head.MAX_M and dtype != torch.float32:
+                        rows = head._row_launch(m, *_HEAD, dtype)
+                        if m > 320 and dtype != torch.float32:
+                            self.assertIsNone(rows)  # the caller keeps hipBLASLt
                             continue
                         calls.clear()
                         with _SWITCH.override(on):
-                            want = launches.head_launch(m, *_HEAD) or (
-                                head._MID_CONFIG
-                                if m <= head.MAX_M
-                                else head._WIDE_CONFIG
+                            want = launches.head_launch(m, *_HEAD)
+                            if m > head.MAX_M and dtype != torch.float32:
+                                want = None  # the switch leaves wide candidates alone
+                                self.assertIsNotNone(rows)
+                            want = (
+                                want
+                                or rows
+                                or (
+                                    head._MID_CONFIG
+                                    if m <= head.MAX_M
+                                    else head._WIDE_CONFIG
+                                )
                             )
                             head.lmhead_fp32(x, w, out_dtype=dtype)
                         self.assertEqual(calls, [(dtype, want)])
