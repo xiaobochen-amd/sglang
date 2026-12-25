@@ -188,6 +188,55 @@ class TestRouting(unittest.TestCase):
         self.assertFalse(AiterAttnBackend.muse_extend_fly_paged_gfx1250)
         self.assertFalse(AiterAttnBackend.muse_extend_fly_bf8_p)
 
+    def test_a_switch_the_server_cannot_use_is_off_and_says_why(self):
+        """Else the backend would build and warm a kernel for a cache that never reaches it, or stop the server on one
+        the kernel refuses."""
+        for switch in (
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY,
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED,
+        ):
+            for want, changed, kernel in (
+                (None, {}, object()),
+                ("page size 1 ", dict(page_size=1), object()),
+                ("page size 256 ", dict(page_size=256), object()),
+                ("torch.bfloat16", dict(kv_cache_dtype=torch.bfloat16), object()),
+                ("extend for gfx1250", dict(muse_extend_gfx1250=False), object()),
+                ("cannot be imported", {}, None),
+            ):
+                backend = object.__new__(AiterAttnBackend)
+                backend.__dict__.update(
+                    use_muse_attention_paths=True,
+                    muse_extend_gfx1250=True,
+                    kv_cache_dtype=_FP8,
+                    page_size=_PAGE,
+                )
+                backend.__dict__.update(changed)
+                with (
+                    self.subTest(switch=switch.name, want=want),
+                    mock.patch.object(
+                        aiter_backend, "muse_extend_attention_fly_paged_gfx1250", kernel
+                    ),
+                    mock.patch.object(aiter_backend.logger, "warning") as warning,
+                ):
+                    with switch.override(False):
+                        self.assertFalse(backend._muse_fly_extend_on(switch))
+                    warning.assert_not_called()
+                    with switch.override(True):
+                        self.assertEqual(
+                            backend._muse_fly_extend_on(switch), want is None
+                        )
+                        if want is None:
+                            warning.assert_not_called()
+                        else:
+                            message = warning.call_args.args
+                            self.assertIn(want, message[0] % message[1:])
+                            self.assertIn(switch.name, message)
+                        # other models share the backend and never take these kernels
+                        backend.use_muse_attention_paths = False
+                        warning.reset_mock()
+                        self.assertFalse(backend._muse_fly_extend_on(switch))
+                        warning.assert_not_called()
+
     def test_full_layer_moves_to_the_paged_kernel(self):
         for reuse in (True, False):
             for on, name in ((False, "triton"), (True, "fly")):
@@ -331,7 +380,9 @@ class TestEntry(unittest.TestCase):
                 )
                 warmed = set(runs)
                 for tiles in fly.supported_num_q_tiles(_HQ // _HK, _D):
-                    with mock.patch.object(fly, "_pick_num_q_tiles", return_value=tiles):
+                    with mock.patch.object(
+                        fly, "_pick_num_q_tiles", return_value=tiles
+                    ):
                         fly.muse_extend_attention_fly_paged_gfx1250(
                             batch.q, batch.k, batch.v, batch.q.to(torch.bfloat16), batch.cu, batch.lens, batch.table,
                             batch.qd, batch.kd, batch.vd, _SCALE, 20, p_codes=p_codes,

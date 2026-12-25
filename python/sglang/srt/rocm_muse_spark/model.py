@@ -430,15 +430,26 @@ _FP8_MAX_ROWS = 128
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
 # kernel's batched pushes, so wide batches keep finalize + RS.
 _FINALIZE_PUSH_MAX_BYTES = 1 << 20
+
+
 # Plain extend batches above _FP8_MAX_ROWS run the QKV / O projections and the pooler / unpooler on the FP8
 # weight copies through aiter's CK GEMM from each weight's own minimum width (kernels/ops/gemm/fp8_prefill_gemm);
 # the O projection's copy and the pooler / unpooler copies exist for this path only.
+def _gfx1250_prefill_fp8_blocker() -> str | None:
+    """Why SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 cannot take effect in this process, or None."""
+    if not envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get():
+        return "SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 is off"
+    if not mxfp4_moe._is_gfx1250():
+        return "the GPU is not a gfx1250"
+    if wmma_gemm() is None:
+        return "this aiter has no run_preshuffle_gemm_a8_gfx1250"
+    return None
+
+
 # gfx1250, opt-in: only the shards of a sequence-parallel prefill, on aiter's WMMA kernel.
 _GFX1250_PREFILL_FP8 = (
     envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.get()
-    and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
-    and mxfp4_moe._is_gfx1250()
-    and wmma_gemm() is not None
+    and _gfx1250_prefill_fp8_blocker() is None
 )
 _PREFILL_DENSE_FP8 = _GFX1250_PREFILL_FP8 or (
     _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
@@ -2757,9 +2768,20 @@ class MuseSparkTextForCausalLM(nn.Module):
             copies = [copy for copy in copies if copy is not None]
             if copies:
                 warm_wmma_launches(copies[0])
-            logger.info(
-                "Muse prefill: FP8 dense GEMMs on aiter's gfx1250 WMMA kernel from %d rows per rank",
-                WMMA_MIN_ROWS,
+            if ulysses_enabled():
+                logger.info(
+                    "Muse prefill: FP8 dense GEMMs on aiter's gfx1250 WMMA kernel, pooler / unpooler from %d rows per rank",
+                    WMMA_MIN_ROWS,
+                )
+            else:
+                logger.warning(
+                    "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect: it serves sequence-parallel "
+                    "prefills only, and those are off or this server has one TP rank"
+                )
+        elif envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.get():
+            logger.warning(
+                "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect: %s",
+                _gfx1250_prefill_fp8_blocker(),
             )
         if _PREFILL_DENSE_FP8 and PREFILL_FP8_HIPBLASLT:
             # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.

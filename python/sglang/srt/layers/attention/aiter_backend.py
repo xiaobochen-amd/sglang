@@ -400,6 +400,8 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+# KV page sizes the gfx1250 extend kernels take.
+_MUSE_EXTEND_PAGE_SIZES = (16, 32, 64, 128)
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -1333,30 +1335,17 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
             and is_gfx1250_supported()
         )
-        self.muse_extend_fly_gfx1250 = (
-            self.muse_extend_gfx1250
-            and muse_extend_attention_fly_gfx1250 is not None
-            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.get()
+        # gfx1250: prefix-free extends on the FlyDSL kernel, and full layers with any cached prefix on its paged layout
+        self.muse_extend_fly_gfx1250 = self._muse_fly_extend_on(
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY
         )
-        # gfx1250 full layers, cached prefix included, on the FlyDSL kernel's paged layout
-        self.muse_extend_fly_paged_gfx1250 = (
-            self.muse_extend_gfx1250
-            and muse_extend_attention_fly_paged_gfx1250 is not None
-            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.get()
+        self.muse_extend_fly_paged_gfx1250 = self._muse_fly_extend_on(
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED
         )
         self.muse_extend_fly_bf8_p = (
             self.muse_extend_fly_paged_gfx1250
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.get()
         )
-        if (
-            self.muse_extend_gfx1250
-            and muse_extend_attention_fly_paged_gfx1250 is None
-            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.get()
-        ):
-            logger.warning(
-                "SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED is set but the FlyDSL extend kernel cannot be imported "
-                "with this flydsl / aiter; full-layer extend stays on the Triton kernel"
-            )
         # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
             bool(self.muse_extend_gluon)
@@ -2150,6 +2139,29 @@ class AiterAttnBackend(AttentionBackend):
         )
         return page_table, swa_page_table
 
+    def _muse_fly_extend_on(self, switch) -> bool:
+        """Whether a FlyDSL extend ``switch`` is set and an extend of this server can reach its kernel: what the
+        dispatch asks of the cache is asked here too, so that nothing is compiled or warmed for a cache the kernel
+        does not take. A set switch without effect is logged with the reason."""
+        if not self.use_muse_attention_paths or not switch.get():
+            return False
+        if not self.muse_extend_gfx1250:
+            reason = "the FP8 extend for gfx1250 is off or not available"
+        elif muse_extend_attention_fly_paged_gfx1250 is None:
+            reason = "its kernel cannot be imported with this flydsl / aiter (needs ROCm/aiter#7553)"
+        elif self.kv_cache_dtype != torch.float8_e4m3fn:
+            reason = f"the KV cache is {self.kv_cache_dtype}, not float8_e4m3fn"
+        elif self.page_size not in _MUSE_EXTEND_PAGE_SIZES:
+            reason = f"page size {self.page_size} is not in {_MUSE_EXTEND_PAGE_SIZES}"
+        else:
+            return True
+        logger.warning(
+            "%s is set but has no effect: %s. Extends keep their current kernel.",
+            switch.name,
+            reason,
+        )
+        return False
+
     def _muse_extend_fly(
         self, q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
     ):
@@ -2175,7 +2187,7 @@ class AiterAttnBackend(AttentionBackend):
             and n >= _MUSE_EXTEND_FP8_MIN_Q
             and layer.qk_head_dim == layer.v_head_dim == 64
             and layer.tp_q_head_num == 8 * layer.tp_k_head_num
-            and self.page_size in (16, 32, 64, 128)
+            and self.page_size in _MUSE_EXTEND_PAGE_SIZES
             and not layer.is_cross_attention
             and sinks is None
             and layer.logit_cap == 0.0

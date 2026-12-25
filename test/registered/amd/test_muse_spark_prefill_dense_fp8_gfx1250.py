@@ -182,6 +182,12 @@ class TestKernelCall(_Base):
             for m in range(fg.WMMA_MIN_ROWS, 4097):
                 tile_m, tile_n = fg.wmma_tile(m, n, _CUS)[:2]
                 self.assertGreaterEqual(-(-m // tile_m) * (n // tile_n), _CUS)
+        # The gathered Ulysses projections have no BF16 copy next to them, so a TP8 shard of a 2048-token prefill
+        # (256 rows) runs them here too, below the width from which the pooler / unpooler do.
+        for n in (18432, 8192):
+            for m in range(256, fg.WMMA_MIN_ROWS):
+                tile_m, tile_n = fg.wmma_tile(m, n, _CUS)[:2]
+                self.assertGreaterEqual(-(-m // tile_m) * (n // tile_n), _CUS)
 
     def test_product_and_output_buffer(self):
         for n, k in ((4096, 8192), (8192, 4096)):
@@ -243,6 +249,27 @@ _SP = SPShape(num_tokens=4096, padded=4096)
 
 
 class TestModelGates(_Base):
+    def test_the_switch_names_what_blocks_it(self):
+        blocker = muse_model._gfx1250_prefill_fp8_blocker
+        upper = envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8
+        for want, on, gfx1250, kernel in (
+            (None, True, True, object()),
+            ("SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 is off", False, True, object()),
+            ("not a gfx1250", True, False, object()),
+            ("run_preshuffle_gemm_a8_gfx1250", True, True, None),
+        ):
+            with (
+                self.subTest(want=want),
+                upper.override(on),
+                mock.patch.object(
+                    muse_model.mxfp4_moe, "_is_gfx1250", return_value=gfx1250
+                ),
+                mock.patch.object(muse_model, "wmma_gemm", return_value=kernel),
+            ):
+                self.assertIs(blocker(), None) if want is None else self.assertIn(
+                    want, blocker()
+                )
+
     def test_only_the_shards_of_a_plain_prefill(self):
         self.on_gfx1250()
         applies = muse_model._prefill_fp8_rows
