@@ -572,7 +572,8 @@ def _align_scatter_kernel(
 ):
     # counts_ptr: [E] local slot counts (from _align_count_kernel), then [E] zeroed cursors. Each local slot takes
     # the next free position of its expert's BLOCK_M-padded segment (any order within the segment: the GEMM's rows
-    # are independent and land at their token slot). Program 0 also pads the segments and labels the blocks.
+    # are independent and land at their token slot). Every program also labels NB_BLOCK of the blocks, and program 0
+    # pads the segments.
     e_offs = tl.arange(0, E)
     counts = tl.load(counts_ptr + e_offs)
     padded = (counts + BLOCK_M - 1) // BLOCK_M * BLOCK_M
@@ -593,10 +594,10 @@ def _align_scatter_kernel(
             tl.full((E, BLOCK_M), 0, tl.int32) + n,
             mask=j[None, :] < (padded - counts)[:, None],
         )
-        b = tl.arange(0, NB_BLOCK)
-        owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
-        tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
         tl.store(num_post_ptr, tl.sum(padded, axis=0))
+    b = tl.program_id(0) * NB_BLOCK + tl.arange(0, NB_BLOCK)
+    owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
+    tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
 
 
 ALIGN_TRITON_MIN = 16384  # routed slots (2048 tokens x top-8: the SP prefill widths) from which the Triton align runs
@@ -621,9 +622,13 @@ def moe_align_block_size_triton(
     _align_count_kernel[(triton.cdiv(n, block),)](
         ids, counts, n, local_start, E, block, num_warps=4
     )
-    _align_scatter_kernel[(triton.cdiv(n, block),)](
+    programs = triton.cdiv(n, block)
+    # The labels are split over the programs: one program doing all of them holds a [blocks, E] tensor whose compile
+    # time grows with the prefill (at 64 local experts 8 to 15 s for 8K / 16K-token chunks, 660 s for 32K), and it
+    # is spent again by every server, while requests wait.
+    _align_scatter_kernel[(programs,)](
         ids, counts, sorted_ids, expert_ids, num_post, n, local_start, num_blocks, E, block_m, block,
-        triton.next_power_of_2(num_blocks), num_warps=4,
+        triton.next_power_of_2(triton.cdiv(num_blocks, programs)), num_warps=4,
     )  # fmt: skip
     return sorted_ids, expert_ids, num_post
 
