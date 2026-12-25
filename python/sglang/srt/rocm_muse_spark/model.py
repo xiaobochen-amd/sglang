@@ -126,6 +126,7 @@ from sglang.srt.rocm_muse_spark.muse_qk_norm import fused_qk_norm, qk_norm_suppo
 from sglang.srt.rocm_muse_spark.sequence_parallel import (
     PREFILL_FP8_HIPBLASLT,
     SPShape,
+    prefill_sp_enabled,
     prepare_ulysses,
     sp_gather,
     sp_gather_routed,
@@ -459,6 +460,34 @@ _PREFILL_FP8_PRESHUFFLE = (
     and not _GFX1250_PREFILL_FP8
     and envs.SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE.get()
 )
+
+
+def _log_gfx1250_prefill_fp8() -> None:
+    """At load: which GEMMs SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 serves here, or why it serves none."""
+    if not envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.get():
+        return
+    reason = _gfx1250_prefill_fp8_blocker()
+    if reason is None and not prefill_sp_enabled():
+        reason = (
+            "it serves sequence-parallel prefills only, and those are off "
+            "(SGLANG_ROCM_MUSE_PREFILL_SP) or this server has one TP rank"
+        )
+    if reason is not None:
+        logger.warning(
+            "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect: %s",
+            reason,
+        )
+        return
+    # Without Ulysses the QKV / O projections have no gathered copy; the pooler / unpooler still run on theirs.
+    logger.info(
+        "Muse prefill: FP8 dense GEMMs on aiter's gfx1250 WMMA kernel, %s, pooler / unpooler from %d rows per rank",
+        "Ulysses QKV / O"
+        if ulysses_enabled()
+        else "QKV / O on BF16 (SGLANG_ROCM_MUSE_PREFILL_ULYSSES is off)",
+        WMMA_MIN_ROWS,
+    )
+
+
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
 # heuristic.
@@ -2768,21 +2797,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             copies = [copy for copy in copies if copy is not None]
             if copies:
                 warm_wmma_launches(copies[0])
-            if ulysses_enabled():
-                logger.info(
-                    "Muse prefill: FP8 dense GEMMs on aiter's gfx1250 WMMA kernel, pooler / unpooler from %d rows per rank",
-                    WMMA_MIN_ROWS,
-                )
-            else:
-                logger.warning(
-                    "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect: it serves sequence-parallel "
-                    "prefills only, and those are off or this server has one TP rank"
-                )
-        elif envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.get():
-            logger.warning(
-                "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect: %s",
-                _gfx1250_prefill_fp8_blocker(),
-            )
+        _log_gfx1250_prefill_fp8()
         if _PREFILL_DENSE_FP8 and PREFILL_FP8_HIPBLASLT:
             # Every layer's copies have the same shapes: one layer's warm every hipBLASLt width.
             attn = self.model.layers[0].self_attn

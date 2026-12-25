@@ -270,6 +270,59 @@ class TestModelGates(_Base):
                     want, blocker()
                 )
 
+    def test_the_load_message_names_what_runs(self):
+        name = "SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 is set but has no effect"
+        blocked = "SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 is off"
+        for level, want, blocker, sp, ulysses, ranks in (
+            ("INFO", ("WMMA kernel, Ulysses QKV / O, pooler",), None, True, True, 4),
+            # The pooler / unpooler of a shard run on their FP8 copies without Ulysses too.
+            ("INFO", ("WMMA kernel, QKV / O on BF16", "pooler"), None, True, False, 4),
+            ("WARNING", (name, "PREFILL_SP"), None, False, True, 4),
+            ("WARNING", (name, "one TP rank"), None, True, True, 1),
+            ("WARNING", (name, blocked), blocked, True, True, 4),
+        ):
+            group = types.SimpleNamespace(world_size=ranks)
+            with (
+                self.subTest(want=want),
+                envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.override(True),
+                mock.patch.object(
+                    muse_model, "_gfx1250_prefill_fp8_blocker", return_value=blocker
+                ),
+                mock.patch.object(sequence_parallel, "_PREFILL_SP", sp),
+                mock.patch.object(sequence_parallel, "_PREFILL_ULYSSES", ulysses),
+                mock.patch.object(
+                    sequence_parallel,
+                    "get_parallel",
+                    return_value=types.SimpleNamespace(tp_group=group),
+                ),
+                self.assertLogs(muse_model.logger, "INFO") as logs,
+            ):
+                muse_model._log_gfx1250_prefill_fp8()
+            self.assertEqual([record.levelname for record in logs.records], [level])
+            for text in want:
+                self.assertIn(text, logs.output[0])
+
+    def test_no_load_message_without_the_switch(self):
+        with (
+            envs.SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8.override(False),
+            self.assertNoLogs(muse_model.logger, "INFO"),
+        ):
+            muse_model._log_gfx1250_prefill_fp8()
+
+    def test_a_shard_without_ulysses_runs_the_pooler_on_fp8(self):
+        """2048 tokens at TP4: 512 rows per rank, the narrowest shard the pooler / unpooler copies serve."""
+        self.on_gfx1250()
+        sp = SPShape(num_tokens=2048, padded=2048)
+        fp8 = muse_model._prefill_fp8_rows(_batch(ForwardMode.EXTEND), 512, sp)
+        self.assertTrue(fp8)
+        moe = self._moe()
+        muse_model._prepare_prefill_fp8_projections(moe)
+        for proj in (moe.pre_expert_proj, moe.post_expert_proj):
+            before = len(self.kernel.calls)
+            x = _randn((512, proj.weight.shape[1]), 6)
+            muse_model._dense_linear(x, proj, max_m=64, prefill_fp8=fp8)
+            self.assertEqual(len(self.kernel.calls), before + 1)
+
     def test_only_the_shards_of_a_plain_prefill(self):
         self.on_gfx1250()
         applies = muse_model._prefill_fp8_rows

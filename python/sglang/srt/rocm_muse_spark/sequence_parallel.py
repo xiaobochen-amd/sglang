@@ -658,8 +658,12 @@ def _sp_comm_stream() -> torch.cuda.Stream:
     return _comm_stream
 
 
+def prefill_sp_enabled() -> bool:
+    return _PREFILL_SP and get_parallel().tp_group.world_size > 1
+
+
 def ulysses_enabled() -> bool:
-    return _PREFILL_SP and _PREFILL_ULYSSES and get_parallel().tp_group.world_size > 1
+    return _PREFILL_ULYSSES and prefill_sp_enabled()
 
 
 @torch.no_grad()
