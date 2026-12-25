@@ -59,6 +59,21 @@ PRESHUFFLE_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int, int]] =
     (8192, 4096): (256, 128, 128, 1, 2, 2),
 }
 _preshuffle_gemm_a8 = None
+# gfx1250: aiter's FlyDSL per-channel a8w8 GEMM (WMMA) on the preshuffle layout, the only a8w8 kernel used there.
+# (tile M, tile N, tile K, LDS buffers, waves over M, waves over N) from the largest tile down; each is a row of
+# aiter's own gfx1250 table (configs/a8w8_bpreshuffle_tuned_gemm.csv). ``wmma_tile`` takes the first one that gives
+# every CU a workgroup, which is also what that table picks for its shapes next to these.
+WMMA_TILES = (
+    (256, 256, 256, 2, 2, 2),
+    (128, 256, 256, 3, 2, 2),
+    (128, 128, 256, 4, 2, 2),
+    (64, 128, 512, 3, 1, 4),
+)
+_WMMA_SHAPES = frozenset({(18432, 8192), (8192, 8192), (4096, 8192), (8192, 4096)})
+# Rows from which it takes a prefill GEMM: the narrowest TP4 shard of a sequence-parallel prefill (2048 tokens).
+WMMA_MIN_ROWS = 512
+# Third element of a ``wmma_weight``, in the place of a ``PRESHUFFLE_CONFIGS`` launch.
+WMMA = "wmma"
 
 
 @triton.jit
@@ -147,7 +162,7 @@ def fp8_prefill_gemm_applies(x: torch.Tensor, fp8_weight) -> bool:
         return False
     n, k = fp8_weight[0].shape
     return (
-        x.shape[0] >= min_rows(n, k)
+        x.shape[0] >= (WMMA_MIN_ROWS if is_wmma_weight(fp8_weight) else min_rows(n, k))
         and x.dtype in (torch.bfloat16, F8)
         and x.shape[1] == k
         and k % 64 == 0
@@ -198,6 +213,78 @@ def _preshuffle_gemm():
     return _preshuffle_gemm_a8
 
 
+def is_wmma_weight(fp8_weight) -> bool:
+    """Whether ``fp8_weight`` is a ``wmma_weight``."""
+    return fp8_weight is not None and len(fp8_weight) == 3 and fp8_weight[2] == WMMA
+
+
+@functools.cache
+def wmma_gemm():
+    """aiter's gfx1250 per-channel a8w8 GEMM, or None on another GPU or with an aiter that lacks it."""
+    try:
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+        from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+            run_preshuffle_gemm_a8_gfx1250,
+        )
+    except ImportError:
+        return None
+    return run_preshuffle_gemm_a8_gfx1250 if get_gfx_runtime() == "gfx1250" else None
+
+
+@functools.cache
+def _num_cus() -> int:
+    return torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+
+
+def wmma_tile(m: int, n: int, num_cus: int) -> tuple[int, int, int, int, int, int]:
+    for tile in WMMA_TILES:
+        if -(-m // tile[0]) * (n // tile[1]) >= num_cus:
+            return tile
+    return WMMA_TILES[-1]
+
+
+def wmma_weight(fp8_weight):
+    """``quantize_weight(W)`` in aiter's preshuffle layout for ``wmma_gemm``; a weight shape it was not chosen for
+    raises."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    wq, ws = fp8_weight
+    if tuple(wq.shape) not in _WMMA_SHAPES:
+        raise ValueError(f"no gfx1250 FP8 prefill GEMM for a {tuple(wq.shape)} weight")
+    return shuffle_weight(wq, layout=(16, 16)), ws, WMMA
+
+
+def _run_wmma(xq, xs, fp8_weight, out, tile) -> None:
+    tile_m, tile_n, tile_k, num_buffers, m_warp, n_warp = tile
+    wmma_gemm()(
+        xq,
+        fp8_weight[0],
+        xs,
+        fp8_weight[1],
+        out,
+        tile_m,
+        tile_n,
+        tile_k,
+        num_buffers=num_buffers,
+        m_warp=m_warp,
+        n_warp=n_warp,
+    )
+
+
+@torch.no_grad()
+def warm_wmma_launches(fp8_weight) -> None:
+    """Run every ``WMMA_TILES`` launch once on zero rows against one ``wmma_weight``. The kernels take the shapes as
+    launch arguments, so this compiles all a prefill needs; the first prefill would otherwise pay for it."""
+    wq, ws, _ = fp8_weight
+    for tile in WMMA_TILES:
+        xq = torch.zeros((tile[0], wq.shape[1]), device=wq.device, dtype=F8)
+        xs = torch.ones(tile[0], device=wq.device, dtype=torch.float32)
+        out = xs.new_empty((tile[0], wq.shape[0]), dtype=torch.bfloat16)
+        _run_wmma(xq, xs, fp8_weight, out, tile)
+
+
 def fp8_prefill_gemm(
     xq: torch.Tensor,
     xs: torch.Tensor,
@@ -206,17 +293,20 @@ def fp8_prefill_gemm(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``(xq * xs[:, None]) @ (wq * ws[:, None]).T`` in BF16: activation scales [M], channel scales [N], both FP32.
-    A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch, into ``out`` (a row block of a
-    preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's row-wise FP8 GEMM where
-    ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
+    A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch and a ``wmma_weight`` the gfx1250
+    one, into ``out`` (a row block of a preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's
+    row-wise FP8 GEMM where ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
     if len(fp8_weight) == 3:
-        wq, ws, (tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage) = (
-            fp8_weight
-        )
+        wq, ws, launch = fp8_weight
         if out is None:
             out = torch.empty(
                 (xq.shape[0], wq.shape[0]), device=xq.device, dtype=torch.bfloat16
             )
+        if launch == WMMA:
+            tile = wmma_tile(xq.shape[0], wq.shape[0], _num_cus())
+            _run_wmma(xq, xs, fp8_weight, out, tile)
+            return out
+        tile_m, tile_n, tile_k, async_copy, waves_per_eu, lds_stage = launch
         _preshuffle_gemm()(
             xq,
             wq,
@@ -270,7 +360,7 @@ def fp8_prefill_gemm_into(
 @torch.no_grad()
 def warm_hipblaslt_widths(fp8_weights) -> None:
     """Run each distinct weight shape of ``fp8_weights`` (``quantize_weight`` pairs; None entries and
-    ``preshuffle_weight`` copies, which keep the FlyDSL kernel, skipped) once at
+    ``preshuffle_weight`` / ``wmma_weight`` copies, which keep the FlyDSL kernels, skipped) once at
     every row count it takes on hipBLASLt, on zero rows: the first call of a width loads its solution, 0.8-1.2 s
     for some widths on MI355X, which would otherwise stall the first prefill pass that reaches it."""
     weights = {

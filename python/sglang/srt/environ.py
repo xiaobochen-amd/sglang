@@ -2711,8 +2711,15 @@ class Envs:
     # unified 2D kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
-    # gathered from the cache; =0 keeps the Triton kernel.
-    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
+    # gathered from the cache; off keeps the Triton kernel. Needs aiter #7553. Off by default: until this file followed
+    # that change its import failed with every later aiter, so the Triton kernel is what has been measured there.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(False)
+    # gfx1250: full-layer FP8 extends of any cached prefix on that kernel's paged layout; off keeps the Triton kernel.
+    # Needs an aiter with the paged FMHA managers (#7553).
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED = EnvBool(False)
+    # gfx1250: that paged kernel writes the attention weights as BF8 bytes straight from the scores, with no exp and no
+    # convert. Fewer instructions per key; each weight is rounded to 2 mantissa bits, was 3.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P = EnvBool(False)
     # Spec-v2 decode without the per-step seq_lens_cpu D2H (the aiter Muse verify path reads GPU lengths only).
     SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY = EnvBool(True)
     # Target verify: merge the split-KV attention partials inside the output norm-gate kernel (one launch for both).
@@ -2772,6 +2779,13 @@ class Envs:
     # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
     # layout. Same FP8 operands, not the CK kernel's bits.
     SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE = EnvBool(False)
+    # gfx1250, sequence-parallel prefill (2048+ new tokens): SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8's FP8 weights and
+    # per-row FP8 activations for the Ulysses QKV / O projections and the MoE pooler / unpooler, on aiter's FlyDSL WMMA
+    # GEMM. Moves prefill's numerics to the gfx950 path's; narrower prefill, decode and verify stay on BF16. Off by
+    # default: served output was checked with it on, but accuracy has not been compared with it off. Measured at TP4
+    # only. At TP8 a prefill of 2048 to 4095 tokens has shards of 256 to 511 rows: QKV / O take it, the pooler /
+    # unpooler stay on BF16.
+    SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8 = EnvBool(False)
     # Greedy / simulated target verify keeps the logits vocab-sharded: each rank all-gathers its per-row
     # softcapped argmax ([rows, 2]), not the full logits.
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
@@ -2798,6 +2812,11 @@ class Envs:
     # (rocm_muse_spark/configs/gfx1250_tp4_ep4_a8w4_fmoe.csv), any other value is the path of a CSV in the same
     # format. aiter caches the rows per process: a change needs a fresh server.
     SGLANG_ROCM_MUSE_GFX1250_EP4_TABLE = EnvStr("")
+    # gfx1250, TP4 shapes: the target LM head at 17..256 rows, and the draft-candidate head and the DFlash draft's MLP,
+    # QKV, KV append and context fc slice at 17..128 rows, on aiter's FlyDSL GEMM
+    # (kernels/ops/gemm/tp4_flydsl_launches_gfx1250). Wider candidate heads keep lmhead_splitk_fp32's ROW_LAUNCHES.
+    # Heads and MLP: 0.14 ms per step at 24 rows, 0.19 at 64, 0.34 at 128 on one GPU with random weights.
+    SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM = EnvBool(False)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the

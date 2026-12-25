@@ -10,6 +10,7 @@ import functools
 import inspect
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -115,9 +116,13 @@ except ImportError:
 try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
         muse_extend_attention_fly_gfx1250,
+        muse_extend_attention_fly_paged_gfx1250,
+        warm_extend_fly_paged_gfx1250,
     )
-except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops
+except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops, or an aiter without the paged FMHA managers
     muse_extend_attention_fly_gfx1250 = None
+    muse_extend_attention_fly_paged_gfx1250 = None
+    warm_extend_fly_paged_gfx1250 = None
 try:
     from sglang.kernels.ops.attention.muse_extend_flydsl import (
         muse_extend_attention_fly,
@@ -395,6 +400,8 @@ intra_batch_mode = True if _use_mla_ps_kernel else False
 
 # Muse Spark extend: FP8 Q on full layers from this many query tokens.
 _MUSE_EXTEND_FP8_MIN_Q = 256
+# KV page sizes the gfx1250 extend kernels take.
+_MUSE_EXTEND_PAGE_SIZES = (16, 32, 64, 128)
 # Full-layer GQA-folded verify (when the two-KV-head kernel is off): batch
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
@@ -962,6 +969,8 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_swa_gluon: bool = False
     muse_extend_gfx1250: bool = False
     muse_extend_fly_gfx1250: bool = False
+    muse_extend_fly_paged_gfx1250: bool = False
+    muse_extend_fly_bf8_p: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
 
@@ -1326,10 +1335,16 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
             and is_gfx1250_supported()
         )
-        self.muse_extend_fly_gfx1250 = (
-            self.muse_extend_gfx1250
-            and muse_extend_attention_fly_gfx1250 is not None
-            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.get()
+        # gfx1250: prefix-free extends on the FlyDSL kernel, and full layers with any cached prefix on its paged layout
+        self.muse_extend_fly_gfx1250 = self._muse_fly_extend_on(
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY
+        )
+        self.muse_extend_fly_paged_gfx1250 = self._muse_fly_extend_on(
+            envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED
+        )
+        self.muse_extend_fly_bf8_p = (
+            self.muse_extend_fly_paged_gfx1250
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.get()
         )
         # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
@@ -1363,11 +1378,28 @@ class AiterAttnBackend(AttentionBackend):
         if self.use_muse_attention_paths:
             logger.info(
                 "Muse Spark attention paths: reuse_extend_metadata=%s "
-                "reuse_verify_lengths=%s extend_fp8_q=%s verify_kernels=%s",
+                "reuse_verify_lengths=%s extend_fp8_q=%s extend_fly_paged=%s extend_fly_bf8_p=%s verify_kernels=%s",
                 self.muse_reuse_extend_metadata,
                 self.muse_reuse_verify_lengths,
                 self.muse_extend_fp8_q,
+                self.muse_extend_fly_paged_gfx1250,
+                self.muse_extend_fly_bf8_p,
                 sorted(self.muse_verify_kernels),
+            )
+        if self.muse_extend_fly_paged_gfx1250:
+            start = time.perf_counter()
+            warm_extend_fly_paged_gfx1250(
+                self.num_kv_head,
+                self.num_head // self.num_kv_head,
+                self.page_size,
+                self.head_dim,
+                self.muse_extend_fly_bf8_p,
+                self.device,
+            )
+            torch.cuda.synchronize()
+            logger.info(
+                "Muse paged extend kernels ready in %.1f s",
+                time.perf_counter() - start,
             )
 
         # aiter kernel related initialization
@@ -2107,6 +2139,29 @@ class AiterAttnBackend(AttentionBackend):
         )
         return page_table, swa_page_table
 
+    def _muse_fly_extend_on(self, switch) -> bool:
+        """Whether a FlyDSL extend ``switch`` is set and an extend of this server can reach its kernel: what the
+        dispatch asks of the cache is asked here too, so that nothing is compiled or warmed for a cache the kernel
+        does not take. A set switch without effect is logged with the reason."""
+        if not self.use_muse_attention_paths or not switch.get():
+            return False
+        if not self.muse_extend_gfx1250:
+            reason = "the FP8 extend for gfx1250 is off or not available"
+        elif muse_extend_attention_fly_paged_gfx1250 is None:
+            reason = "its kernel cannot be imported with this flydsl / aiter (needs ROCm/aiter#7553)"
+        elif self.kv_cache_dtype != torch.float8_e4m3fn:
+            reason = f"the KV cache is {self.kv_cache_dtype}, not float8_e4m3fn"
+        elif self.page_size not in _MUSE_EXTEND_PAGE_SIZES:
+            reason = f"page size {self.page_size} is not in {_MUSE_EXTEND_PAGE_SIZES}"
+        else:
+            return True
+        logger.warning(
+            "%s is set but has no effect: %s. Extends keep their current kernel.",
+            switch.name,
+            reason,
+        )
+        return False
+
     def _muse_extend_fly(
         self, q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
     ):
@@ -2132,7 +2187,7 @@ class AiterAttnBackend(AttentionBackend):
             and n >= _MUSE_EXTEND_FP8_MIN_Q
             and layer.qk_head_dim == layer.v_head_dim == 64
             and layer.tp_q_head_num == 8 * layer.tp_k_head_num
-            and self.page_size in (16, 32, 64, 128)
+            and self.page_size in _MUSE_EXTEND_PAGE_SIZES
             and not layer.is_cross_attention
             and sinks is None
             and layer.logit_cap == 0.0
@@ -2306,6 +2361,23 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gfx1250
             and muse_extend_gfx1250_applies(q_u, k_paged)
         ):
+            if self.muse_extend_fly_paged_gfx1250 and not swa_gluon:
+                muse_extend_attention_fly_paged_gfx1250(
+                    q_u,
+                    k_paged,
+                    v_paged,
+                    o,
+                    cu_seqlens_q,
+                    forward_batch.seq_lens,
+                    pt,
+                    q_descale,
+                    k_descale,
+                    v_descale,
+                    layer.scaling,
+                    self.forward_metadata.max_q_len,
+                    p_codes=self.muse_extend_fly_bf8_p,
+                )
+                return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             muse_extend_attention_gfx1250(
                 q_u,
                 k_paged,
