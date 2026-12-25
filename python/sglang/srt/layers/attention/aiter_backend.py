@@ -115,11 +115,13 @@ except ImportError:
     quantize_q_fp8 = None
 try:
     from sglang.kernels.ops.attention.muse_extend_fly_gfx1250 import (
+        extend_fly_order,
         muse_extend_attention_fly_gfx1250,
         muse_extend_attention_fly_paged_gfx1250,
         warm_extend_fly_paged_gfx1250,
     )
 except ImportError:  # no FlyDSL with the gfx1250 TDM / WMMA ops, or an aiter without the paged FMHA managers
+    extend_fly_order = None
     muse_extend_attention_fly_gfx1250 = None
     muse_extend_attention_fly_paged_gfx1250 = None
     warm_extend_fly_paged_gfx1250 = None
@@ -231,11 +233,12 @@ _GFX1250_EXTEND_KV_ORDER = (
 )
 
 
-def _muse_extend_blocks(backend, forward_batch, n_tokens, kv_heads):
+def _muse_extend_blocks(backend, forward_batch, n_tokens, kv_heads, fly_max_q=None):
     """Device int32 dispatch order of this forward's full-layer extend query blocks (extend_block_order) from the host
     copies of the prefix / extend lengths, kept for the forward's other layers under those lengths; None for one
     request, batch order already heaviest first, a grid that fits on the GPU at once, or host lengths that do not
-    describe the ``n_tokens`` query rows."""
+    describe the ``n_tokens`` query rows. ``fly_max_q``: the dispatch list of the FlyDSL paged
+    kernel launched with this ``max_q`` (extend_fly_order)."""
     prefix = forward_batch.extend_prefix_lens_cpu
     ext = forward_batch.extend_seq_lens_cpu
     if (
@@ -247,12 +250,15 @@ def _muse_extend_blocks(backend, forward_batch, n_tokens, kv_heads):
         or sum(ext) != n_tokens
     ):
         return None
-    key = (tuple(prefix), tuple(ext), kv_heads)
+    key = (tuple(prefix), tuple(ext), kv_heads, fly_max_q)
     cached = backend._muse_extend_order_cache
     if cached is not None and cached[0] == key:
         return cached[1]
     device = forward_batch.seq_lens.device
-    blocks = extend_block_order(prefix, ext, kv_heads, _num_cus(device))
+    if fly_max_q is not None:
+        blocks = extend_fly_order(prefix, ext, fly_max_q, kv_heads, 8, 64)
+    else:
+        blocks = extend_block_order(prefix, ext, kv_heads, _num_cus(device))
     if blocks is not None:
         blocks = torch.from_numpy(blocks).pin_memory().to(device, non_blocking=True)
     backend._muse_extend_order_cache = (key, blocks)
@@ -971,6 +977,7 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     muse_extend_fly_paged_gfx1250: bool = False
     muse_extend_fly_bf8_p: bool = False
+    muse_extend_fly_swa_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
 
@@ -1346,6 +1353,10 @@ class AiterAttnBackend(AttentionBackend):
             self.muse_extend_fly_paged_gfx1250
             and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.get()
         )
+        self.muse_extend_fly_swa_gfx1250 = (
+            self.muse_extend_fly_paged_gfx1250
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_SWA.get()
+        )
         # full layers on the FlyDSL extend kernel
         self.muse_extend_fly = (
             bool(self.muse_extend_gluon)
@@ -1395,6 +1406,7 @@ class AiterAttnBackend(AttentionBackend):
                 self.head_dim,
                 self.muse_extend_fly_bf8_p,
                 self.device,
+                windows=(0, 2047) if self.muse_extend_fly_swa_gfx1250 else (0,),
             )
             torch.cuda.synchronize()
             logger.info(
@@ -2361,7 +2373,9 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gfx1250
             and muse_extend_gfx1250_applies(q_u, k_paged)
         ):
-            if self.muse_extend_fly_paged_gfx1250 and not swa_gluon:
+            if self.muse_extend_fly_paged_gfx1250 and (
+                not swa_gluon or self.muse_extend_fly_swa_gfx1250
+            ):
                 muse_extend_attention_fly_paged_gfx1250(
                     q_u,
                     k_paged,
@@ -2376,6 +2390,18 @@ class AiterAttnBackend(AttentionBackend):
                     layer.scaling,
                     self.forward_metadata.max_q_len,
                     p_codes=self.muse_extend_fly_bf8_p,
+                    window=uni_window[0] + 1 if swa_gluon else 0,
+                    order=(
+                        _muse_extend_blocks(
+                            self,
+                            forward_batch,
+                            q_u.shape[0],
+                            k_paged.shape[2],
+                            fly_max_q=self.forward_metadata.max_q_len,
+                        )
+                        if _GFX1250_EXTEND_KV_ORDER and not swa_gluon
+                        else None
+                    ),
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             muse_extend_attention_gfx1250(

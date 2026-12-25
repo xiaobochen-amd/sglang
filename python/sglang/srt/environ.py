@@ -2720,6 +2720,8 @@ class Envs:
     # gfx1250: that paged kernel writes the attention weights as BF8 bytes straight from the scores, with no exp and no
     # convert. Fewer instructions per key; each weight is rounded to 2 mantissa bits, was 3.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P = EnvBool(False)
+    # gfx1250, with SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED: the sliding layers' FP8 extends on that kernel too.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_SWA = EnvBool(False)
     # Spec-v2 decode without the per-step seq_lens_cpu D2H (the aiter Muse verify path reads GPU lengths only).
     SGLANG_ROCM_MUSE_SYNC_FREE_VERIFY = EnvBool(True)
     # Target verify: merge the split-KV attention partials inside the output norm-gate kernel (one launch for both).

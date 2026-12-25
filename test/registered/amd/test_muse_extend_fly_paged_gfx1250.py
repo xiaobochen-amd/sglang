@@ -80,8 +80,8 @@ class _Batch:
         descale = (cache.nan_to_num(0).abs().amax() / 448).view(1)
         return (cache / descale).to(_FP8), descale
 
-    def exact(self):
-        """float64 attention over the dequantized operands."""
+    def exact(self, window=0):
+        """float64 attention over the dequantized operands; ``window`` > 0: the last ``window`` keys of each query."""
         k, v = (
             c.float().double() * s.double()
             for c, s in ((self.k, self.kd), (self.v, self.vd))
@@ -98,7 +98,10 @@ class _Batch:
             for start in range(0, new, 256):
                 rows = torch.arange(start, min(new, start + 256), device=q.device)
                 s = torch.einsum("qhd,khd->hqk", q[first + rows], keys) * _SCALE
-                s.masked_fill_(key > (seq - new + rows)[:, None], -math.inf)
+                pos = (seq - new + rows)[:, None]
+                s.masked_fill_(key > pos, -math.inf)
+                if window:
+                    s.masked_fill_(key <= pos - window, -math.inf)
                 out[first + rows] = torch.einsum("hqk,khd->qhd", s.softmax(-1), values)
         return out  # fmt: skip
 
@@ -119,7 +122,14 @@ class _Kernels:
 
 class TestRouting(unittest.TestCase):
     def _extend(
-        self, on, sliding=False, new=(300, 40), reuse_metadata=True, bf8_p=False
+        self,
+        on,
+        sliding=False,
+        new=(300, 40),
+        reuse_metadata=True,
+        bf8_p=False,
+        swa=False,
+        host_lens=False,
     ):
         batch = _Batch(list(new), [70, 500])
         kernels = _Kernels()
@@ -137,6 +147,8 @@ class TestRouting(unittest.TestCase):
             muse_extend_gluon=False,
             muse_extend_fly_paged_gfx1250=on,
             muse_extend_fly_bf8_p=bf8_p,
+            muse_extend_fly_swa_gfx1250=swa,
+            _muse_extend_order_cache=None,
             _muse_extend_fp8_logged=True,
             _build_extend_unified_page_table=lambda *a: (batch.table, window_table),
             token_to_kv_pool=types.SimpleNamespace(
@@ -158,7 +170,7 @@ class TestRouting(unittest.TestCase):
         )  # fmt: skip
         forward_batch = types.SimpleNamespace(
             batch_size=len(new), seq_lens=batch.lens, seq_lens_cpu=batch.lens, req_pool_indices=None,
-            extend_seq_lens=torch.tensor(new), extend_prefix_lens_cpu=None, extend_seq_lens_cpu=None, _attn_output=None, forward_mode=ForwardMode.EXTEND, spec_info=None,
+            extend_seq_lens=torch.tensor(new), extend_prefix_lens_cpu=[70, 500] if host_lens else None, extend_seq_lens_cpu=list(new) if host_lens else None, _attn_output=None, forward_mode=ForwardMode.EXTEND, spec_info=None,
         )  # fmt: skip
         q = torch.randn(sum(new), _HQ * _D).to(torch.bfloat16)
         with mock.patch.multiple(
@@ -187,6 +199,8 @@ class TestRouting(unittest.TestCase):
         self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.default)
         self.assertFalse(AiterAttnBackend.muse_extend_fly_paged_gfx1250)
         self.assertFalse(AiterAttnBackend.muse_extend_fly_bf8_p)
+        self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_SWA.default)
+        self.assertFalse(AiterAttnBackend.muse_extend_fly_swa_gfx1250)
 
     def test_a_switch_the_server_cannot_use_is_off_and_says_why(self):
         """Else the backend would build and warm a kernel for a cache that never reaches it, or stop the server on one
@@ -261,17 +275,46 @@ class TestRouting(unittest.TestCase):
                     self.assertEqual(rest, [300] if on else [])
                     self.assertEqual(
                         kwargs,
-                        {"p_codes": False} if on else {"window": 0, "blocks": None},
+                        {"p_codes": False, "window": 0, "order": None}
+                        if on
+                        else {"window": 0, "blocks": None},
                     )
 
     def test_bf8_p_reaches_the_paged_kernel_only(self):
         _, _, calls, _ = self._extend(True, bf8_p=True)
-        self.assertEqual([(c[0], c[2]) for c in calls], [("fly", {"p_codes": True})])
+        self.assertEqual(
+            [(c[0], c[2]) for c in calls],
+            [("fly", {"p_codes": True, "window": 0, "order": None})],
+        )
         _, _, calls, _ = self._extend(True, sliding=True, bf8_p=True)
         self.assertEqual(
             [(c[0], c[2]) for c in calls],
             [("triton", {"window": 2047, "blocks": None})],
         )
+
+    def test_sliding_layer_moves_with_its_own_switch(self):
+        _, window_table, calls, _ = self._extend(True, sliding=True, swa=True)
+        self.assertEqual([c[0] for c in calls], ["fly"])
+        self.assertEqual(
+            calls[0][2], {"p_codes": False, "window": 2047, "order": None}
+        )
+        self.assertIs(calls[0][1][6], window_table)
+
+    @unittest.skipIf(fly is None, "needs FlyDSL")
+    def test_full_layer_gets_the_dispatch_list(self):
+        """The list comes from the host lengths; a sliding layer, whose tiles all weigh the same, keeps the grid."""
+        with (
+            mock.patch.object(fly, "_pick_num_q_tiles", return_value=1),
+            mock.patch.object(fly, "get_cu_num", return_value=8),
+            mock.patch.object(torch.Tensor, "pin_memory", lambda x: x),
+        ):
+            _, _, calls, _ = self._extend(True, host_lens=True)
+            _, _, sliding, _ = self._extend(
+                True, sliding=True, swa=True, host_lens=True
+            )
+            want = fly.extend_fly_order([70, 500], [300, 40], 300, _HK, _HQ // _HK, _D)
+        self.assertTrue(torch.equal(calls[0][2]["order"], torch.from_numpy(want)))
+        self.assertIsNone(sliding[0][2]["order"])
 
     def test_other_extends_keep_their_kernel(self):
         _, window_table, calls, _ = self._extend(True, sliding=True)
@@ -326,9 +369,41 @@ class TestEntry(unittest.TestCase):
                 stride_o_seq=_HQ * _D, stride_q_head=_D, stride_k_head=_D, stride_v_head=_D, stride_o_head=_D,
                 stride_lse_seq=0, stride_lse_head=0, window_left=0, window_right=0, max_seqlen_q=300,
                 stride_seq_lens=2, stride_block_table=batch.table.shape[1], num_page_entries=batch.table.numel(),
-                num_pool_rows=rows, num_heads_kv=_HK, batch_size=3, stream="stream",
+                num_pool_rows=rows, num_heads_kv=_HK, batch_size=3, num_listed=0,
+                stream="stream",
             ),
         )  # fmt: skip
+
+    def test_dispatch_list_is_every_workgroup_with_queries_longest_first(self):
+        new, ctx = [300, 40, 7], [70, 5000, 90]
+        with (
+            mock.patch.object(fly, "_pick_num_q_tiles", return_value=2),
+            mock.patch.object(fly, "get_cu_num", return_value=8),
+        ):
+            order = fly.extend_fly_order(ctx, new, max(new), _HK, _HQ // _HK, _D)
+            self.assertIsNone(
+                fly.extend_fly_order([70], [300], 300, _HK, _HQ // _HK, _D)
+            )
+        rows = fly._block_m(2) // (_HQ // _HK)  # queries per tile
+        grid = {
+            (tile, head, r)
+            for r, n in enumerate(new)
+            for tile in range(-(-n // rows))
+            for head in range(_HK)
+        }
+        self.assertEqual(len(order), len(grid))
+        self.assertEqual({tuple(x) for x in order[:, :3].tolist()}, grid)
+        keys = [ctx[r] + min((t + 1) * rows, new[r]) for t, _, r, _ in order.tolist()]
+        self.assertEqual(keys, sorted(keys, reverse=True))
+
+    def test_a_list_that_fits_on_the_gpu_at_once_is_not_built(self):
+        with (
+            mock.patch.object(fly, "_pick_num_q_tiles", return_value=2),
+            mock.patch.object(fly, "get_cu_num", return_value=256),
+        ):
+            self.assertIsNone(
+                fly.extend_fly_order([70, 500], [300, 40], 300, _HK, _HQ // _HK, _D)
+            )
 
     def test_lengths_are_read_at_their_word_stride(self):
         batch = _Batch([20, 9], [4000, 33])
@@ -427,10 +502,11 @@ class TestKernel(unittest.TestCase):
         ([512] * 4, [120_000, 0, 64, 63]), ([2500, 1], [0, 15]),
     )  # fmt: skip
 
-    def _run(self, kernel, batch, *args):
+    def _run(self, kernel, batch, *args, **kwargs):
         out = torch.full(batch.q.shape, 7.0, dtype=torch.bfloat16, device="cuda")
         kernel(
-            batch.q, batch.k, batch.v, out, batch.cu, batch.lens, batch.table, batch.qd, batch.kd, batch.vd, _SCALE, *args
+            batch.q, batch.k, batch.v, out, batch.cu, batch.lens, batch.table, batch.qd, batch.kd, batch.vd, _SCALE, *args,
+            **kwargs,
         )  # fmt: skip
         return out.double()
 
@@ -467,6 +543,49 @@ class TestKernel(unittest.TestCase):
                     self.assertLess(error, 1.5 * reference + 2e-3)
                     # one mantissa bit less: twice the rounding noise of the weights
                     self.assertLess(error_bf8_p, 3 * reference + 2e-3)
+
+    def test_window_against_exact_attention(self):
+        """Contexts around the window's edge and far past it: a key too many or too few fails the exact comparison."""
+        for new, ctx in (
+            ([300], [150_000]),
+            ([4096], [20_000]),
+            ([2500, 1, 40], [0, 2046, 2047]),
+            ([512] * 4, [120_000, 0, 1900, 63]),
+        ):
+            with self.subTest(new=new, ctx=ctx):
+                batch = _Batch(new, ctx, "cuda")
+                exact = batch.exact(window=2047)
+                for p_codes, limit in ((False, 0.03), (True, 0.06)):
+                    got = self._run(
+                        fly.muse_extend_attention_fly_paged_gfx1250,
+                        batch,
+                        max(new),
+                        p_codes,
+                        window=2047,
+                    )
+                    self.assertTrue(got.isfinite().all())
+                    for r in range(len(new)):
+                        rows = slice(int(batch.cu[r]), int(batch.cu[r + 1]))
+                        error = (got[rows] - exact[rows]).norm() / exact[rows].norm()
+                        self.assertLess(float(error), limit)
+
+    def test_dispatch_list_changes_no_bit(self):
+        new, ctx = [2500, 1, 700, 4000], [30_000, 90_000, 150_000, 0]
+        batch = _Batch(new, ctx, "cuda")
+        order = fly.extend_fly_order(ctx, new, max(new), _HK, _HQ // _HK, _D)
+        self.assertIsNotNone(order)
+        for p_codes in (False, True):
+            grid, listed = (
+                self._run(
+                    fly.muse_extend_attention_fly_paged_gfx1250,
+                    batch,
+                    max(new),
+                    p_codes,
+                    order=o,
+                )
+                for o in (None, torch.from_numpy(order).cuda())
+            )
+            self.assertTrue(torch.equal(grid, listed))
 
 
 if __name__ == "__main__":

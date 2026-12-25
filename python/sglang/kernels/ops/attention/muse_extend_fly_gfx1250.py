@@ -45,10 +45,11 @@ from enum import IntEnum
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import numpy as np
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_lds_capacity_bytes
+from aiter.jit.utils.chip_info import get_cu_num, get_lds_capacity_bytes
 from aiter.ops.flydsl.kernels import buffer_ops
 
 # Single source of truth for gfx1250 Expert Scheduling Mode 2 (DEP_MODE=2). Lives
@@ -92,18 +93,15 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
     _lane_id,
     _load_seqlen_pair,
     _load_sink_logit,
-    _m_tile_idx,
     _o_manager,
     _o_pack,
     _o_unpack,
-    _packed_tile_indices,
     _PagedKVPolicy,
     _pick_num_q_tiles,
     _ring_drive,
     _ring_num_prefetch,
     _tree_reduce_multi,
     _warp_id,
-    _wg_kv_span,
     _zero_slot,
     exp2_fastmath,
     fadd_fastmath,
@@ -115,6 +113,11 @@ from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
     schedule_bank,
     supported_num_q_tiles,
     supports_gqa_ratio,
+)
+from aiter.ops.flydsl.kernels.fmha_gfx1250.fmha_utils import (
+    _m_tile_idx as _grid_m_tile_idx,
+    _packed_tile_indices as _grid_packed_tile_indices,
+    _wg_kv_span as _grid_wg_kv_span,
 )
 from aiter.ops.flydsl.kernels.kernels_common import LOG2E
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
@@ -152,6 +155,71 @@ BLOCK_M = WMMA_M * WMMA_ROW_PER_WAVE * NUM_WAVES  # 256
 
 
 # Causal work grows with the M index, so dispatch the heavy tiles first.
+
+# (Q tile, KV head) of the workgroup being traced when its launch runs a dispatch list (``extend_fly_order``) instead
+# of the (tile, KV head, request) grid. Every device entry sets it before anything reads the position.
+_LISTED_WG = None
+
+
+def _set_listed_wg(wg):
+    global _LISTED_WG
+    _LISTED_WG = wg
+
+
+def _m_tile_idx():
+    return _grid_m_tile_idx() if _LISTED_WG is None else _LISTED_WG[0]
+
+
+def _kv_head_idx():
+    return fx.Int32(gpu.block_id("y")) if _LISTED_WG is None else _LISTED_WG[1]
+
+
+def _packed_tile_indices(gqa_ratio, warp_idx, lane_idx, num_q_tiles_per_wave):
+    """aiter's ``_packed_tile_indices`` at the listed position."""
+    if _LISTED_WG is None:
+        return _grid_packed_tile_indices(
+            gqa_ratio, warp_idx, lane_idx, num_q_tiles_per_wave
+        )
+    tile, kv_head = _LISTED_WG
+    warp_row0 = tile * _block_m(num_q_tiles_per_wave) + warp_idx * (
+        num_q_tiles_per_wave * WMMA_M
+    )
+    rows = [
+        warp_row0 + i * WMMA_M + lane_idx % WMMA_M for i in range(num_q_tiles_per_wave)
+    ]
+    return (
+        kv_head,
+        [kv_head * gqa_ratio + row % gqa_ratio for row in rows],
+        [row // gqa_ratio for row in rows],
+    )
+
+
+def _wg_kv_span(
+    *, n_block, mask_right, gqa_ratio, num_q_tiles_per_wave, q_len, kv_len, window_right
+):
+    """aiter's ``_wg_kv_span`` at the listed position."""
+    if _LISTED_WG is None:
+        return _grid_wg_kv_span(
+            n_block=n_block,
+            mask_right=mask_right,
+            gqa_ratio=gqa_ratio,
+            num_q_tiles_per_wave=num_q_tiles_per_wave,
+            q_len=q_len,
+            kv_len=kv_len,
+            window_right=window_right,
+        )
+    block_m = _block_m(num_q_tiles_per_wave)
+    tile = _LISTED_WG[0]
+    causal_off = kv_len - q_len
+    kv_len_wg = kv_len
+    if mask_right:
+        last_q = (tile * fx.Int32(block_m) + fx.Int32(block_m - 1)) // fx.Int32(
+            gqa_ratio
+        )
+        last_q = fx.min(last_q, q_len - fx.Int32(1))
+        kv_len_wg = fx.min(last_q + causal_off + window_right + fx.Int32(1), kv_len)
+        kv_len_wg = fx.max(kv_len_wg, fx.Int32(1))
+    return tile, causal_off, kv_len_wg, fx.ceildiv(kv_len_wg, fx.Int32(n_block))
 
 
 class WarpType(IntEnum):
@@ -2493,7 +2561,7 @@ def _zero_fill_attention(
     being the only surviving term. Flat coalesced b128 write, no WMMA layout."""
     BLOCK_M = _block_m(num_q_tiles_per_wave)
     thread_idx = _warp_id() * fx.Int32(WAVE_SIZE) + _lane_id()
-    kv_head = fx.Int32(gpu.block_id("y"))
+    kv_head = _kv_head_idx()
     row0 = _m_tile_idx() * fx.Int32(BLOCK_M)
     g = fx.Int32(gqa_ratio)
     _chunk_elems = 8  # bf16 per b128 store
@@ -2603,6 +2671,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
     page_size: int | None = None,
     p_codes: bool = False,
+    listed: bool = False,
 ):
     """Build the m32x8 device kernel for a given layout ("thd" varlen or "bshd" batched)
     plus config; every parameter here is compile-time and baked into the trace.
@@ -2651,6 +2720,8 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     GQA_RATIO = int(gqa_ratio)
     NUM_Q_TILES = int(num_q_tiles_per_wave)
     P_CODES = bool(p_codes)
+    LISTED = bool(listed)
+    assert not LISTED or layout == "paged", "listed: paged layout only"
     assert not P_CODES or (layout == "paged" and KV_ELEM_DTYPE == fx.Float8E4M3FN), (
         "p_codes: paged layout and an e4m3 cache only"
     )
@@ -2688,11 +2759,20 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
             stride_block_table: fx.Int32,
             num_page_entries: fx.Int32,
             num_pool_rows: fx.Int32,
+            ptr_order: fx.Pointer,
         ):
             """Paged entry: Q comes from cu_seqlens_q as in THD; request ``batch`` owns row ``batch`` of the block
             table and its KV length is ``seq_lens[batch]`` (cached prefix + this step's tokens). Positions stay
             sequence-relative (kv_start = 0); the table supplies the pool row."""
-            batch = fx.Int32(gpu.block_id("z"))
+            if const_expr(LISTED):
+                wg = s_buffer_load(
+                    ptr_order, fx.Int32(gpu.block_id("x")) * fx.Int32(4), 4
+                )
+                _set_listed_wg((wg[0], wg[1]))
+                batch = wg[2]
+            else:
+                _set_listed_wg(None)
+                batch = fx.Int32(gpu.block_id("z"))
             q_start, q_end = _load_seqlen_pair(ptr_cu_seqlens_q, batch)
             q_len = q_end - q_start
             page_lo = batch * stride_block_table
@@ -2701,9 +2781,9 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                 ptr_seq_lens,
                 batch * stride_seq_lens,
                 1,
-                num_records_bytes=fx.Int32(gpu.grid_dim.z)
-                * stride_seq_lens
-                * fx.Int32(4),
+                num_records_bytes=None
+                if LISTED
+                else fx.Int32(gpu.grid_dim.z) * stride_seq_lens * fx.Int32(4),
             )[0]
 
             # LSE is [nheads_q, total_q]. Bound the buffer resource by the last element
@@ -2881,6 +2961,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
         ):
             """Varlen THD entry: this batch's token ranges come from cu_seqlens
             (batch = grid.z)."""
+            _set_listed_wg(None)
             batch = fx.Int32(gpu.block_id("z"))
             q_start, q_end = _load_seqlen_pair(ptr_cu_seqlens_q, batch)
             kv_start, kv_end = _load_seqlen_pair(ptr_cu_seqlens_k, batch)
@@ -3055,6 +3136,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
         """Batched BSHD entry: uniform ``seq_len_q``/``seq_len_k`` scalars replace
         cu_seqlens, so nothing is transient and this path is CUDA-graph safe. Token base
         is batch_idx * seq_len (batch = grid.z)."""
+        _set_listed_wg(None)
         batch = fx.Int32(gpu.block_id("z"))
 
         # LSE is [B, nheads_q, seq_q]: base = batch*stride_lse_batch; every valid
@@ -3323,6 +3405,7 @@ def _ensure_paged_kernel(
     kv_dtype_str: str = DEFAULT_DTYPE,
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
     p_codes: bool = False,
+    listed: bool = False,
 ):
     key = _paged_key(
         mask_left,
@@ -3338,6 +3421,7 @@ def _ensure_paged_kernel(
         kv_dtype_str,
         num_q_tiles_per_wave,
         p_codes,
+        listed,
     )
     if key in _launch_fns:
         return
@@ -3357,6 +3441,7 @@ def _ensure_paged_kernel(
         kv_dtype_str=kv_dtype_str,
         num_q_tiles_per_wave=num_q_tiles_per_wave,
         p_codes=p_codes,
+        listed=listed,
     )
     block_m = _block_m(num_q_tiles_per_wave)
 
@@ -3394,6 +3479,8 @@ def _ensure_paged_kernel(
         num_pool_rows: fx.Int32,
         num_heads_kv: fx.Int32,
         batch_size: fx.Int32,
+        ptr_order: fx.Pointer,
+        num_listed: fx.Int32,
         stream: fx.Stream,
     ):
         # 3D grid: x = tiles over (seq, q_head_in_group) per kv-head,
@@ -3403,6 +3490,8 @@ def _ensure_paged_kernel(
         )
         grid_y = fx.Index(num_heads_kv)
         grid_z = fx.Index(batch_size)
+        if listed:
+            grid_x, grid_y, grid_z = fx.Index(num_listed), 1, 1
 
         launcher = kernel(
             ptr_O,
@@ -3434,6 +3523,7 @@ def _ensure_paged_kernel(
             stride_block_table,
             num_page_entries,
             num_pool_rows,
+            ptr_order,
         )
         launcher.launch(
             grid=(grid_x, grid_y, grid_z),
@@ -4225,6 +4315,31 @@ def muse_extend_attention_fly_gfx1250(
     return out
 
 
+def extend_fly_order(prefix_lens, q_lens, max_q, kv_heads, gqa, d):
+    """Host-side dispatch list of a causal paged extend, int32 ``[workgroups, 4]`` = (Q tile, KV head, request, 0),
+    most keys first and without the grid's workgroups past a shorter request's queries. ``max_q``: the one the launch
+    gets, which picks the Q tile there too. None for one request (the grid already runs its tiles longest first) and
+    when the whole list fits on the GPU at once."""
+    if len(q_lens) < 2:
+        return None
+    q = np.asarray(q_lens, dtype=np.int64)
+    block_m = _block_m(_pick_num_q_tiles(kv_heads, len(q_lens), max_q, gqa, d))
+    tiles = -(-q * gqa // block_m)
+    if int(tiles.sum()) * kv_heads <= get_cu_num():
+        return None
+    req = np.repeat(np.arange(q.size), tiles)
+    tile = np.concatenate([np.arange(n) for n in tiles])
+    keys = np.asarray(prefix_lens, dtype=np.int64)[req] + np.minimum(
+        (tile + 1) * block_m // gqa, q[req]
+    )
+    by_keys = np.argsort(-keys, kind="stable")
+    out = np.zeros((by_keys.size * kv_heads, 4), dtype=np.int32)
+    out[:, 0] = np.repeat(tile[by_keys], kv_heads)
+    out[:, 1] = np.tile(np.arange(kv_heads), by_keys.size)
+    out[:, 2] = np.repeat(req[by_keys], kv_heads)
+    return out
+
+
 def muse_extend_attention_fly_paged_gfx1250(
     q,
     k_cache,
@@ -4240,14 +4355,19 @@ def muse_extend_attention_fly_paged_gfx1250(
     max_q,
     p_codes=False,
     num_q_tiles=None,
+    window=0,
+    order=None,
 ):
-    """Causal extend over a paged cache, cached prefix included: ``muse_extend_attention_gfx1250`` with ``window=0``.
+    """Causal extend over a paged cache, cached prefix included: ``muse_extend_attention_gfx1250``. ``window`` > 0: a
+    query sees its last ``window`` keys only, itself included (sliding layers); key tiles wholly before the window of
+    a workgroup's first query are not read.
 
     FP8 ``q [tokens, heads, 64]``, the FP8 cache ``[pages, page, KV heads, 64]`` that already holds this step's K/V,
     ``block_table [requests, >= pages of the longest]`` (int32) and ``seq_lens [requests]`` = prefix + this step's
     tokens. ``max_q``, at least the longest query, sizes the grid. Writes ``out [tokens, heads, 64]`` BF16.
     ``p_codes`` takes the build whose softmax writes P as e5m2 bytes without an exp (see ``P_CODE_DTYPE``).
-    ``num_q_tiles`` replaces the pick of the Q tile, for the warmup."""
+    ``num_q_tiles`` replaces the pick of the Q tile, for the warmup. ``order``: the workgroups to launch, in dispatch
+    order (``extend_fly_order`` for the same lengths); without it the whole (tile, KV head, request) grid."""
     pages, page, hk, d = k_cache.shape
     hq = q.shape[1]
     batch = seq_lens.numel()
@@ -4262,7 +4382,7 @@ def muse_extend_attention_fly_paged_gfx1250(
         seq_lens = seq_lens.view(torch.int32)
     gqa = hq // hk
     build = (
-        False,
+        window > 0,
         True,
         False,
         False,
@@ -4275,6 +4395,7 @@ def muse_extend_attention_fly_paged_gfx1250(
         _TORCH_IN_DTYPES[k_cache.dtype],
         num_q_tiles or _pick_num_q_tiles(hk, batch, max_q, gqa, d),
         bool(p_codes),
+        order is not None,
     )
     _ensure_paged_kernel(*build)
     _run_compiled(
@@ -4302,7 +4423,7 @@ def muse_extend_attention_fly_paged_gfx1250(
         out.stride(1),
         0,
         0,
-        0,
+        max(window - 1, 0),
         0,
         max_q,
         len_words,
@@ -4311,13 +4432,17 @@ def muse_extend_attention_fly_paged_gfx1250(
         pages * page,
         hk,
         batch,
+        cu_seqlens_q if order is None else order,
+        0 if order is None else order.shape[0],
         torch.cuda.current_stream(),
     )
     return out
 
 
 @torch.no_grad()
-def warm_extend_fly_paged_gfx1250(kv_heads, gqa, page, d, p_codes, device) -> None:
+def warm_extend_fly_paged_gfx1250(
+    kv_heads, gqa, page, d, p_codes, device, windows=(0,)
+) -> None:
     """Run every Q tile of ``muse_extend_attention_fly_paged_gfx1250`` once on one page of zeros. The tile depends on
     the batch and its longest query, so a short warmup request compiles one of them at most, and the first long
     prefill would wait for the other."""
@@ -4327,8 +4452,10 @@ def warm_extend_fly_paged_gfx1250(kv_heads, gqa, page, d, p_codes, device) -> No
     descale = torch.ones(1, dtype=torch.float32, device=device)
     cu_seqlens_q = torch.tensor([0, page], dtype=torch.int32, device=device)
     table = torch.zeros((1, 1), dtype=torch.int32, device=device)
-    for tiles in supported_num_q_tiles(gqa, d):
-        muse_extend_attention_fly_paged_gfx1250(
-            q, cache, cache, out, cu_seqlens_q, cu_seqlens_q[1:], table, descale, descale, descale, 1.0, page,
-            p_codes, num_q_tiles=tiles,
-        )  # fmt: skip
+    first = torch.zeros((1, 4), dtype=torch.int32, device=device)
+    for window, order in [(w, None) for w in windows] + [(0, first)]:
+        for tiles in supported_num_q_tiles(gqa, d):
+            muse_extend_attention_fly_paged_gfx1250(
+                q, cache, cache, out, cu_seqlens_q, cu_seqlens_q[1:], table, descale, descale, descale, 1.0, page,
+                p_codes, num_q_tiles=tiles, window=window, order=order,
+            )  # fmt: skip
