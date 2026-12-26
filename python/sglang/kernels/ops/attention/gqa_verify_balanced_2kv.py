@@ -40,8 +40,8 @@ MAX_REQUESTS = 64
 # gfx1250 TP4 launches: (min_seqs, max_seqs) -> (segments, bn, min_tiles, num_warps, num_stages). Programs per call
 # = segments x 2 KV-head pairs; ``min_tiles`` is the shortest segment (a segment pays a fixed Q prologue and a
 # 32 KB epilogue). Only ``bn``, warps and stages are compile-time: the segment count and the floor are run-time
-# arguments, so ranges can differ without another compile. Tiles, warps and stages are those of the unbalanced
-# kernel's tuned launches.
+# arguments, so ranges can differ without another compile. Tiles and warps are those of the unbalanced kernel's tuned
+# launches.
 # Measured per layer call with the merge, other kernels in between as in a decode step, on context lengths of requests
 # that decoded together on AgentX (us, unbalanced launch -> this one; all keys, longest request):
 #   requests   less uneven                      more uneven
@@ -63,8 +63,13 @@ MAX_REQUESTS = 64
 #   48         547          456            472
 #   56         667          586            572
 #   64         667          599            561
+# The two tables above are 3-stage launches. 2 stages against 3 with the merge, same output bits (us, mean of 4 batches,
+# alternating runs):
+#   requests      5    8    12   16   20   24   26   32   40   48   56 (512)   64 (512)
+#   3 stages    101  127   150  167  229  266  295  342  419  442        610        649
+#   2 stages     79  106   129  144  209  253  280  327  398  423        626        671
 GFX1250_BAL_TP4 = (
-    ((5, 48), (256, 128, 4, 4, 3)),
+    ((5, 48), (256, 128, 4, 4, 2)),
     ((49, 64), (512, 128, 4, 4, 3)),
 )
 # merge launch: (segments per load block, (token, head) rows per program, warps)

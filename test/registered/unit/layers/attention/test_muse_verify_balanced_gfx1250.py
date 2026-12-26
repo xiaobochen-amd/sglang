@@ -15,7 +15,8 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-_LAUNCH = (256, 128, 4, 4, 3)
+_LAUNCH = (256, 128, 4, 4, 2)
+_LAUNCH_WIDE = (512, 128, 4, 4, 3)
 _SWITCH_ON = frozenset(("full_v2", "full_v2_fp8", "full_v2_bal"))
 _SWITCH_OFF = frozenset(("full_v2", "full_v2_fp8"))
 
@@ -52,7 +53,7 @@ class TestBalancedLaunchTable(CustomTestCase):
             self.assertEqual(taken, list(range(5, 65)))
             self.assertEqual({balanced.launch_for(n) for n in range(5, 49)}, {_LAUNCH})
             self.assertEqual(
-                {balanced.launch_for(n) for n in range(49, 65)}, {(512, *_LAUNCH[1:])}
+                {balanced.launch_for(n) for n in range(49, 65)}, {_LAUNCH_WIDE}
             )
             self.assertFalse(balanced.use_balanced_2kv(8, 2))
 
