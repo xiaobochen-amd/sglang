@@ -30,6 +30,9 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+``encode_rendered_prompt`` gives a prompt rendered to one string the same
+cache: it cuts the string after each added-token match, where the backend cuts
+it, and encodes the pieces as segments.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -41,6 +44,7 @@ import re
 import threading
 import time
 import weakref
+from array import array
 from collections import OrderedDict
 from itertools import chain
 
@@ -53,9 +57,10 @@ logger = logging.getLogger(__name__)
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
 
-# Per tokenizer; a text longer than the entry limit is encoded but not kept.
-_SEGMENT_CACHE_MAX_TOKENS = 1 << 20
-_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 8
+# Per tokenizer, in tokens (4 bytes each, plus the texts that key them); a longer
+# text is encoded but not kept. Sized for agent histories: one message ~650K tokens.
+_SEGMENT_CACHE_MAX_TOKENS = 1 << 24
+_SEGMENT_CACHE_MAX_ENTRY_TOKENS = _SEGMENT_CACHE_MAX_TOKENS // 4
 
 # Pre-tokenizers that act on each piece independently of its position in the
 # sequence. Metaspace (prepend_scheme="first") and anything unknown are not.
@@ -402,8 +407,9 @@ class _SegmentEncoder:
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
+            encoded[text] = array(
+                "I",
+                chain.from_iterable(e.ids for e in encodings[start : start + count]),
             )
             start += count
 
@@ -451,3 +457,27 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)
     return encoder.encode(segments)
+
+
+def encode_rendered_prompt(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``parallel_prompt_encode(tokenizer, text, encode_kwargs)``
+    that reads and fills the segment cache."""
+    encode_kwargs = encode_kwargs or {}
+    encoder = None
+    if (
+        envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        and isinstance(text, str)
+        and len(text) >= envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
+    ):
+        encoder = _segment_encoder_for(tokenizer)
+    if encoder is None or encoder.pattern is None:
+        return parallel_prompt_encode(tokenizer, text, encode_kwargs)
+    # The backend's first pass: cut at the non-normalized added tokens. A match
+    # that is not a safe cut point joins its neighbors again in encode().
+    segments, pos = [], 0
+    for m in encoder.pattern.finditer(text):
+        segments.append(text[pos : m.start()])
+        segments.append(m.group())
+        pos = m.end()
+    segments.append(text[pos:])
+    return encode_prompt_segments(tokenizer, segments, encode_kwargs)

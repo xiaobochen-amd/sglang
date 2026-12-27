@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
@@ -87,11 +88,21 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
+# 12-24 (every cross-node in-kernel poll deadline <= 5 s): MUSE_DEADLINE_S (the d5 mono env word) is
+# read, and the result is clamped to MUSE_DEADLINE_CAP_S = 5.0 s. Host-side runtime guard word only (no codegen change).
+MUSE_DEADLINE_CAP_S = 5.0
+
+
 def deadline_s(watchdog_timeout: Optional[float]) -> float:
-    """Return half the watchdog timeout, capped at MAX_DEADLINE_S."""
+    """Half the watchdog timeout, capped at MAX_DEADLINE_S, then at MUSE_DEADLINE_S and MUSE_DEADLINE_CAP_S (5 s)."""
     if not watchdog_timeout or watchdog_timeout <= 0:
-        return MAX_DEADLINE_S
-    return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
+        d = MAX_DEADLINE_S
+    else:
+        d = min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
+    env = os.environ.get("MUSE_DEADLINE_S")
+    if env:
+        d = min(d, float(env))
+    return min(d, MUSE_DEADLINE_CAP_S)
 
 
 def _device_module(backend: Optional[str]):

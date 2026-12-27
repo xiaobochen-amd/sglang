@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.utils.muse_glue import GLUE_CONST, note_slot, slot_holds
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
@@ -457,6 +458,7 @@ class CudaGraphBufferRegistry:
         padded_num_tokens: int,
         pp_proxy_tensors: Optional[Any] = None,
         skip_slots: frozenset = frozenset(),
+        defer: Optional[List] = None,
     ) -> None:
         """Copy FB → registry buffers; ``skip_slots`` are left untouched (their
         content was staged by ``copy_slots``).
@@ -470,6 +472,9 @@ class CudaGraphBufferRegistry:
         ``pp_proxy_tensors`` is the out-of-band pipeline-parallel input; it is
         not an FB attribute, so it reaches ``source_fn`` slots via
         ``FillContext.pp_proxy_tensors``.
+
+        `defer` takes the phase 2 device copies, as (slot, source) pairs, instead of launching them: the caller's
+        metadata launch makes them (SGLANG_MUSE_GLUE_FOLD & 8).
 
         Slots whose FB attribute (or ``source_fn`` result) is ``None`` are
         silently skipped (the FB doesn't carry that field for the current
@@ -537,7 +542,9 @@ class CudaGraphBufferRegistry:
             else:
                 gpu_dsts.append(dst)
                 gpu_srcs.append(src)
-        if gpu_dsts:
+        if gpu_dsts and defer is not None:
+            defer.extend(zip(gpu_dsts, gpu_srcs))
+        elif gpu_dsts:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in zip(cpu_dsts, cpu_srcs):
             dst.copy_(src)
@@ -760,8 +767,15 @@ def build_decode_registry(
                 # DFLASH's dense draft can omit both optional counts, even
                 # when EP on the target enables this slot. Preserve the
                 # registry's skip-missing-field behavior for that path.
-                if fb.num_token_non_padded is not None:
-                    buf.copy_(fb.num_token_non_padded)
+                src = fb.num_token_non_padded
+                if src is not None:
+                    # (a cached scalar carries its value: SGLANG_MUSE_GLUE_FOLD & 2)
+                    value = getattr(src, "muse_value", None) if GLUE_CONST else None
+                    if value is not None and slot_holds(buf, value):
+                        return
+                    buf.copy_(src)
+                    if GLUE_CONST:
+                        note_slot(buf, value)
                 return
             sharded = not enable_prefill_cp and attn_tp_sharded_fn(
                 ctx.padded_num_tokens
@@ -769,13 +783,16 @@ def build_decode_registry(
             if fb.global_num_token_non_padded_cpu is not None:
                 # Every writer of the device scalar sets the host count with it,
                 # so one fill replaces the subtract, clamp and copy launches.
-                buf.fill_(
-                    compute_local_num_token_non_padded_cpu(
-                        global_num_token_non_padded=fb.global_num_token_non_padded_cpu,
-                        num_tokens_per_dp=ctx.padded_num_tokens,
-                        sharded=sharded,
-                    )
+                value = compute_local_num_token_non_padded_cpu(
+                    global_num_token_non_padded=fb.global_num_token_non_padded_cpu,
+                    num_tokens_per_dp=ctx.padded_num_tokens,
+                    sharded=sharded,
                 )
+                if GLUE_CONST and slot_holds(buf, value):
+                    return
+                buf.fill_(value)
+                if GLUE_CONST:
+                    note_slot(buf, value)
                 return
             buf.copy_(
                 compute_local_num_token_non_padded(

@@ -13,6 +13,7 @@ This pattern appears twice per decoder layer:
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 import triton
@@ -155,6 +156,114 @@ def _fused_norm_residual_triton_kernel(
             OUT_FP8 + row * H + offs, (normed / scale).to(tl.float8e4nv), mask=mask
         )
         tl.store(OUT_SCALE + row, scale)
+
+
+@triton.jit
+def _fused_norm_residual_hoist_kernel(
+    BRANCH,
+    STREAM,
+    OUTPUT,
+    NEW_STREAM_OUT,
+    ROUTER_OUT,
+    OUT_FP8,
+    OUT_SCALE,
+    POST_WEIGHT,
+    PRE_WEIGHT,
+    ALPHA,
+    BETA,
+    post_norm_eps,
+    pre_norm_eps,
+    split_stride,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    POST_NORM_IS_INPUT_SCALE: tl.constexpr,
+    USE_RESIDUAL_GATE: tl.constexpr,
+    RESIDUAL_GATE_CHANNEL_WISE: tl.constexpr,
+    POST_NORM_HAS_WEIGHT: tl.constexpr,
+    PRE_NORM_HAS_WEIGHT: tl.constexpr,
+    HAS_ROUTER: tl.constexpr,
+    PRE_NORM_BF16: tl.constexpr,
+    M_BUCKET: tl.constexpr,
+    HAS_FP8: tl.constexpr,
+    BRANCH_SPLITS: tl.constexpr = 1,
+):
+    """``_fused_norm_residual_triton_kernel`` with every load issued before the first reduction, so the cold reads
+    (branch, stream, weights, gates) overlap instead of waiting behind each other. Same per-element math (ported
+    from an earlier MI455X draft-path round, SGLANG_MUSE_NORM_RESIDUAL_HOIST)."""
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_H)
+    mask = offs < H
+
+    branch = tl.load(BRANCH + row * H + offs, mask=mask, other=0.0)
+    if BRANCH_SPLITS == 2:
+        branch_hi = tl.load(BRANCH + split_stride + row * H + offs, mask=mask, other=0.0)
+    stream = tl.load(STREAM + row * H + offs, mask=mask, other=0.0).to(tl.float32)
+    if POST_NORM_HAS_WEIGHT:
+        post_weight = tl.load(POST_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+    if USE_RESIDUAL_GATE:
+        if RESIDUAL_GATE_CHANNEL_WISE:
+            alpha = tl.load(ALPHA + offs, mask=mask, other=0.0).to(tl.float32)
+            beta = tl.load(BETA + offs, mask=mask, other=0.0).to(tl.float32)
+        else:
+            alpha = tl.load(ALPHA).to(tl.float32)
+            beta = tl.load(BETA).to(tl.float32)
+    if PRE_NORM_HAS_WEIGHT:
+        pre_weight = tl.load(PRE_WEIGHT + offs, mask=mask, other=0.0).to(tl.float32)
+
+    if BRANCH_SPLITS == 2:
+        branch = (branch + branch_hi).to(tl.bfloat16)
+    branch = branch.to(tl.float32)
+
+    if POST_NORM_IS_INPUT_SCALE:
+        post_input = branch
+        if POST_NORM_HAS_WEIGHT:
+            post_input = (post_input * post_weight).to(tl.bfloat16).to(tl.float32)
+        post_sum_sq = tl.sum(tl.where(mask, post_input * post_input, 0.0))
+        post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+        normed_branch = post_input * post_rstd
+    else:
+        post_sum_sq = tl.sum(tl.where(mask, branch * branch, 0.0))
+        post_rstd = tl.rsqrt(post_sum_sq / H + post_norm_eps)
+        normed_branch = branch * post_rstd
+        if POST_NORM_HAS_WEIGHT:
+            normed_branch = normed_branch * post_weight
+
+    normed_branch = normed_branch.to(tl.bfloat16).to(tl.float32)
+
+    if USE_RESIDUAL_GATE:
+        new_stream = alpha * stream + beta * normed_branch
+    else:
+        new_stream = stream + normed_branch
+
+    tl.store(NEW_STREAM_OUT + row * H + offs, new_stream, mask=mask)
+
+    pre_input = new_stream
+    if PRE_NORM_BF16:
+        pre_input = pre_input.to(tl.bfloat16).to(tl.float32)
+
+    pre_sum_sq = tl.sum(tl.where(mask, pre_input * pre_input, 0.0))
+    pre_rstd = tl.rsqrt(pre_sum_sq / H + pre_norm_eps)
+    normed = pre_input * pre_rstd
+    if PRE_NORM_HAS_WEIGHT:
+        normed = normed * pre_weight
+
+    if PRE_NORM_BF16:
+        normed = normed.to(tl.bfloat16).to(tl.float32)
+
+    tl.store(OUTPUT + row * H + offs, normed, mask=mask)
+    if HAS_ROUTER:
+        tl.store(ROUTER_OUT + row * H + offs, normed, mask=mask)
+    if HAS_FP8:
+        scale = tl.maximum(tl.max(tl.where(mask, tl.abs(normed), 0.0)), 1e-20) / 448.0
+        tl.store(
+            OUT_FP8 + row * H + offs, (normed / scale).to(tl.float8e4nv), mask=mask
+        )
+        tl.store(OUT_SCALE + row, scale)
+
+
+# Decode-width boundaries (M <= 256) on the hoisted-load kernel; bitwise equal to the default kernel.
+_NORM_RESIDUAL_HOIST = os.environ.get("SGLANG_MUSE_NORM_RESIDUAL_HOIST", "0") == "1"
+_NORM_RESIDUAL_HOIST_WARPS = int(os.environ.get("SGLANG_MUSE_NORM_RESIDUAL_HOIST_WARPS", "16"))
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +504,11 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         num_warps, num_stages, extra = _fused_norm_residual_config(
             H, m_bucket, M, self._post_norm_is_input_scale
         )
-        _fused_norm_residual_triton_kernel[(M,)](
+        kernel = _fused_norm_residual_triton_kernel
+        if _NORM_RESIDUAL_HOIST and m_bucket == 0:
+            kernel = _fused_norm_residual_hoist_kernel
+            num_warps = _NORM_RESIDUAL_HOIST_WARPS or num_warps
+        kernel[(M,)](
             branch,
             stream,
             output,

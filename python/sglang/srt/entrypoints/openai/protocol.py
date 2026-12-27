@@ -2724,7 +2724,9 @@ class RequestResponseMetadata(BaseModel):
 
 @dataclass
 class MessageProcessingResult:
-    prompt: str
+    # None: a text-only multimodal prompt whose ids go to the engine; decoded on
+    # demand from prompt_ids.
+    prompt: Optional[str]
     prompt_ids: Union[str, List[int]]
     image_data: Optional[Any]
     audio_data: Optional[Any]

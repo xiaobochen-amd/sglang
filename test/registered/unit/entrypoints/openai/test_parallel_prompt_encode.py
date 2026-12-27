@@ -456,5 +456,62 @@ class TestPromptSegments(_EncodeCase):
         self.assertNotIn("hello world " * 30, encoder.cache)
 
 
+class TestRenderedPrompt(_EncodeCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, ppe, "_segment_encoders", ppe._segment_encoders)
+        ppe._segment_encoders = weakref.WeakKeyDictionary()
+        self._no_min_chars()
+        self.tokenizer = _tokenizer()
+
+    def _assert_rendered_matches_encode(self, tokenizer, text):
+        for encode_kwargs in _ALL_KWARGS:
+            # The second call reads the ids the first one cached.
+            for _ in range(2):
+                self.assertEqual(
+                    ppe.encode_rendered_prompt(tokenizer, text, encode_kwargs),
+                    tokenizer.encode(text, **encode_kwargs),
+                    f"{encode_kwargs} on {text[:60]!r}",
+                )
+
+    def test_ids_equal_one_encode_of_the_rendered_prompt(self):
+        texts = list(_EDGE_TEXTS) + ["".join(s) for s in _fuzz_segments()]
+        for text in texts:
+            self._assert_rendered_matches_encode(self.tokenizer, text)
+
+    def test_a_token_another_added_token_can_overlap_is_not_a_cut_point(self):
+        tokenizer = _tokenizer(
+            lambda b: b.add_tokens(
+                [
+                    AddedToken(token, normalized=False)
+                    for token in ("x<|user|>", "ab<th", "<sop>!")
+                ]
+            )
+        )
+        for text in ("x<|user|>q", "ab<think>ink", "<sop>!<|assistant|>"):
+            self._assert_rendered_matches_encode(tokenizer, text)
+
+    def test_a_resent_history_encodes_only_the_new_turn(self):
+        history = "<|user|>" + "hello world, this is a test\n" * 200
+        new_turn = "<|assistant|>answer<|user|>next question"
+        ppe.encode_rendered_prompt(self.tokenizer, history, {})
+        encoder = ppe._segment_encoder_for(self.tokenizer)
+        with unittest.mock.patch.object(
+            encoder, "_encode", wraps=encoder._encode
+        ) as encode:
+            ids = ppe.encode_rendered_prompt(self.tokenizer, history + new_turn, {})
+        self.assertEqual(ids, self.tokenizer.encode(history + new_turn))
+        encode.assert_called_once_with(["answer", "next question"])
+
+    def test_a_prompt_below_the_length_gate_uses_the_plain_encode(self):
+        self._set_min_chars(1 << 20)
+        text = "<|user|>short<|assistant|>"
+        with unittest.mock.patch.object(
+            ppe, "encode_prompt_segments", side_effect=AssertionError("cached")
+        ):
+            ids = ppe.encode_rendered_prompt(self.tokenizer, text, {})
+        self.assertEqual(ids, self.tokenizer.encode(text))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

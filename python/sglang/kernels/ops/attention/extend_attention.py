@@ -56,6 +56,10 @@ _use_dflash_block_splitkv = (
     _is_gfx95 or _gfx1250_try_gfx95()
 ) and envs.SGLANG_ROCM_MUSE_DFLASH_SPLITKV.get()
 _dflash_block_splitkv_logged: set = set()
+# Opt-in knobs (default 0 = stock): DFlash draft split-KV launch at <= SGLANG_MUSE_DRAFT_ATTN_MAX_BS requests.
+_DRAFT_ATTN_SPLITS = int(__import__("os").environ.get("SGLANG_MUSE_DRAFT_ATTN_SPLITS", "0"))
+_DRAFT_ATTN_BLOCK_N = int(__import__("os").environ.get("SGLANG_MUSE_DRAFT_ATTN_BLOCK_N", "0"))
+_DRAFT_ATTN_MAX_BS = int(__import__("os").environ.get("SGLANG_MUSE_DRAFT_ATTN_MAX_BS", "2"))
 
 try:
     _triton_version_parts = tuple(
@@ -1067,6 +1071,7 @@ def extend_attention_fwd(
         # gfx1250, 1 KV head (TP8), 2048-token window, from 16 requests: one 64-row tile per request (8 tokens x
         # 8 heads, KV read once), 64-key tiles, 8 splits; faster than the default split-KV launch at these batches.
         wide = _is_gfx1250 and k_extend.shape[1] == 1 and batch_size >= 16
+        small = batch_size <= _DRAFT_ATTN_MAX_BS and not wide
         dflash_block_splitkv(
             q_extend,
             k_extend,
@@ -1079,12 +1084,20 @@ def extend_attention_fwd(
             kscale=k_scale,
             vscale=v_scale,
             softmax_scale=sm_scale,
-            splits=8 if k_extend.shape[1] == 2 or wide else 16,
+            splits=(
+                _DRAFT_ATTN_SPLITS
+                if small and _DRAFT_ATTN_SPLITS
+                else (8 if k_extend.shape[1] == 2 or wide else 16)
+            ),
             pv_bf16=True,
             out=o_extend,
             window_left=sliding_window_size,
             block_m=64 if wide else 16,
-            block_n=64 if wide else 128,
+            block_n=(
+                _DRAFT_ATTN_BLOCK_N
+                if small and _DRAFT_ATTN_BLOCK_N
+                else (64 if wide else 128)
+            ),
         )
         return
 

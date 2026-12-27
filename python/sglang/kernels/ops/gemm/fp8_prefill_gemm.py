@@ -74,6 +74,45 @@ _WMMA_SHAPES = frozenset({(18432, 8192), (8192, 8192), (4096, 8192), (8192, 4096
 WMMA_MIN_ROWS = 512
 # Third element of a ``wmma_weight``, in the place of a ``PRESHUFFLE_CONFIGS`` launch.
 WMMA = "wmma"
+# gfx1250: neither the CK a8w8 kernel nor the MFMA FlyDSL preshuffle GEMM exists there, but aiter
+# ships a WMMA ptpc bpreshuffle a8w8 GEMM (run_preshuffle_gemm_a8_gfx1250) with the same operands (per-row FP8
+# activations, per-channel FP8 16x16-preshuffled weight, BF16 out). [N, K] -> (tile_m, tile_n, tile_k, m_warp,
+# n_warp, num_buffers), one launch per weight shape at every row count (row chunks equal whole-shard rows).
+# Swept on MI455X at 512..4096 rows (9 tile configs): 256x256x128 with 4 LDS buffers is the
+# fastest or within 3 % at 1536..4096 rows on every shape and at all rows on QKV (e.g. QKV 4096 rows 238 us vs BF16
+# 593 us; O 4096 rows 111 vs 220 us). 128-row tiles win only below 1536 rows on the narrower shapes (O / pooler /
+# unpooler at 512 rows: 35..38 vs 52 us), which the one-launch-per-shape rule leaves on the table.
+GFX1250_PRESHUFFLE_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int, int]] = {
+    (18432, 8192): (256, 256, 128, 2, 2, 4),
+    (8192, 8192): (256, 256, 128, 2, 2, 4),
+    (4096, 8192): (256, 256, 128, 2, 2, 4),
+    (4608, 8192): (256, 256, 128, 2, 2, 4),
+    (8192, 4096): (256, 256, 128, 2, 2, 4),
+}
+_GFX1250_DEFAULT_CONFIG = (256, 256, 128, 2, 2, 4)
+_gfx1250_gemm_a8 = None
+_IS_GFX1250 = None
+
+
+def is_gfx1250() -> bool:
+    global _IS_GFX1250
+    if _IS_GFX1250 is None:
+        try:
+            _IS_GFX1250 = "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+        except Exception:  # noqa: BLE001
+            _IS_GFX1250 = False
+    return _IS_GFX1250
+
+
+def _gfx1250_gemm():
+    global _gfx1250_gemm_a8
+    if _gfx1250_gemm_a8 is None:
+        from aiter.ops.flydsl.bpreshuffle_gemm_gfx1250 import (
+            run_preshuffle_gemm_a8_gfx1250,
+        )
+
+        _gfx1250_gemm_a8 = run_preshuffle_gemm_a8_gfx1250
+    return _gfx1250_gemm_a8
 
 
 @triton.jit
@@ -196,6 +235,11 @@ def preshuffle_weight(fp8_weight):
     shape appended, which ``fp8_prefill_gemm`` then runs instead of the CK kernel; unchanged for a shape without
     a launch in ``PRESHUFFLE_CONFIGS``."""
     wq, ws = fp8_weight
+    if is_gfx1250():
+        from aiter.ops.shuffle import shuffle_weight
+
+        config = GFX1250_PRESHUFFLE_CONFIGS.get(tuple(wq.shape), _GFX1250_DEFAULT_CONFIG)
+        return shuffle_weight(wq, layout=(16, 16)), ws, ("gfx1250",) + tuple(config)
     config = PRESHUFFLE_CONFIGS.get(tuple(wq.shape))
     if config is None:
         return fp8_weight
@@ -296,6 +340,26 @@ def fp8_prefill_gemm(
     A ``preshuffle_weight`` runs aiter's FlyDSL preshuffle kernel with its launch and a ``wmma_weight`` the gfx1250
     one, into ``out`` (a row block of a preallocated output) when given; otherwise, with ``hipblaslt``, hipBLASLt's
     row-wise FP8 GEMM where ``on_hipblaslt``, else aiter's CK a8w8 GEMM."""
+    if len(fp8_weight) == 3 and fp8_weight[2][0] == "gfx1250":
+        wq, ws, (_, tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers) = fp8_weight
+        if out is None:
+            out = torch.empty(
+                (xq.shape[0], wq.shape[0]), device=xq.device, dtype=torch.bfloat16
+            )
+        _gfx1250_gemm()(
+            xq,
+            wq,
+            xs,
+            ws,
+            out,
+            tile_m,
+            tile_n,
+            tile_k,
+            num_buffers=num_buffers,
+            m_warp=m_warp,
+            n_warp=n_warp,
+        )
+        return out
     if len(fp8_weight) == 3:
         wq, ws, launch = fp8_weight
         if out is None:

@@ -852,6 +852,35 @@ class TritonAttnBackend(AttentionBackend):
             )
         return spec_info.num_tokens_per_req
 
+    def _dflash_verify_in_one(self) -> bool:
+        """Whether a DFlash draft verify's metadata is `fill_draft_verify_metadata`'s one launch."""
+        return (
+            self._use_dflash_draft_verify
+            and not self.verify_reads_window_kv_only
+            and not self.runner_ids.reads_are_translated
+            and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
+            and set(self.window_lengths) <= {IdSpaceKind.FULL.value}
+            and self.dcp_size == 1
+        )
+
+    def muse_draft_meta_buffers(self) -> Optional[dict]:
+        """(SGLANG_MUSE_GLUE_FOLD & 4) The replay buffers `fill_draft_verify_metadata` writes, for a draft prep launch
+        that writes them itself; None where the replay's metadata takes another path."""
+        if not self._dflash_verify_in_one():
+            return None
+        name = IdSpaceKind.FULL.value
+        window = self.window_lengths.get(name) or 0
+        return {
+            "qo_indptr": self.qo_indptr,
+            "kv_indptr": self.kv_indptr,
+            "kv_indices": self.cuda_graph_kv_indices,
+            "mask_indptr": self.mask_indptr,
+            "window": int(window),
+            "window_kv_indptr": self.window_kv_indptr[name] if window else None,
+            "window_kv_indices": self.cuda_graph_window_kv_indices[name] if window else None,
+            "window_kv_offsets": self.cuda_graph_window_kv_offsets[name] if window else None,
+        }
+
     def _update_target_verify_buffers(
         self,
         plan: IterationIds,
@@ -863,6 +892,7 @@ class TritonAttnBackend(AttentionBackend):
         """Fill all cuda-graph buffers for target_verify mode."""
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
         windows = self.window_lengths
+        staged_meta = self.__dict__.pop("_muse_staged_meta", None)
         if (
             self._use_dflash_draft_verify
             and not self.verify_reads_window_kv_only
@@ -880,6 +910,14 @@ class TritonAttnBackend(AttentionBackend):
 
             name = IdSpaceKind.FULL.value
             swa = name in windows
+            if staged_meta == (bs, num_tokens_per_req):
+                # (SGLANG_MUSE_GLUE_FOLD & 4) the draft prep launch wrote these buffers
+                return (
+                    self.qo_indptr[: bs + 1],
+                    self.kv_indptr[: bs + 1],
+                    None,
+                    self.mask_indptr[: bs + 1],
+                )
             fill_draft_verify_metadata(
                 bs=bs,
                 seq_lens=seq_lens,

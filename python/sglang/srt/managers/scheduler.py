@@ -575,6 +575,16 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+# Muse Spark on HIP without the monokernel: keep the scheduler's GPU work and the result readback on the forward
+# stream too (the monokernel's layout): the per-step forward_stream.wait_stream(schedule_stream) then costs no
+# cross-queue barrier (~11 us of GPU idle per decode step before the FutureMap gathers on MI455X).
+_MUSE_SCHED_ON_FORWARD_STREAM = (
+    os.environ.get("SGLANG_MUSE_SCHED_ON_FORWARD_STREAM", "0") == "1"
+)
+# Drop GPU event records nothing waits on (HIP, schedule stream == forward stream): a hipEventRecord between two
+# kernels on gfx1250 turns a ~0.75 us launch gap into ~3.7-5.4 us. The same-stream wait_stream / WAR-barrier wait
+# are skipped (stream order already fences them); the FutureMap's publish event is dropped when no reader needs it.
+_MUSE_NO_DEAD_EVENTS = os.environ.get("SGLANG_MUSE_NO_DEAD_EVENTS", "0") == "1"
 
 
 class Scheduler(
@@ -2123,7 +2133,7 @@ class Scheduler(
         architectures = self.model_config.hf_config.architectures
         return bool(
             _is_hip
-            and get_exec().kernel.enable_amd_monokernel
+            and (get_exec().kernel.enable_amd_monokernel or _MUSE_SCHED_ON_FORWARD_STREAM)
             and architectures
             and is_muse_spark_architecture(architectures[0])
         )
@@ -2546,6 +2556,17 @@ class Scheduler(
             # other accelerators (e.g. NPU/XPU) skip the alias check.
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
+                if (
+                    _MUSE_NO_DEAD_EVENTS
+                    and getattr(self, "future_map", None) is not None
+                    and not (
+                        self.chunked_prefill_size is not None
+                        and get_schedule().enable_mixed_chunk
+                    )
+                ):
+                    # The publish and every gather of it run on this one stream.
+                    self.future_map.publish_stream_ordered = True
+                    self.future_map.publish_ready = None
             elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
                 self.schedule_stream = allocate_distinct_stream(
                     self.device_module, (self.forward_stream,)
@@ -2575,6 +2596,8 @@ class Scheduler(
         runner = self.model_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
         runner.shared_read_done_event = None
+        if _MUSE_NO_DEAD_EVENTS and self.schedule_stream is self.forward_stream:
+            return  # one stream: its order already fences the later writes
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
         else:
@@ -8453,6 +8476,17 @@ def configure_scheduler_process(
             numa_bind_to_node(numa_node)
 
 
+# Below the tokenizer's 15 s grace before SIGKILL (_SCHEDULER_EXIT_TIMEOUT_SECS).
+_TEARDOWN_STACK_DUMP_SECS = 8
+
+
+def _run_teardown_step(*, name: str, step: Callable[[], None]) -> None:
+    start = time.monotonic()
+    logger.info(f"Scheduler teardown: {name}")
+    step()
+    logger.info(f"Scheduler teardown: {name} done in {time.monotonic() - start:.2f}s")
+
+
 def run_scheduler_process(
     server_args: ServerArgs,
     port_args: PortArgs,
@@ -8536,6 +8570,10 @@ def run_scheduler_process(
                 pass
     finally:
         if scheduler is not None:
+            if scheduler.gracefully_exit:
+                # A step that waits on a peer hangs until the tokenizer's SIGKILL;
+                # dump every thread's stack before that, without a signal.
+                faulthandler.dump_traceback_later(_TEARDOWN_STACK_DUMP_SECS, exit=False)
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
@@ -8555,10 +8593,18 @@ def run_scheduler_process(
                         scheduler.release_all_cuda_graphs()
                     except Exception:
                         logger.exception("Failed to release captured graphs")
-                scheduler.release_host_resources()
-                close_custom_all_reduce()
+                _run_teardown_step(
+                    name="release_host_resources", step=scheduler.release_host_resources
+                )
+                _run_teardown_step(
+                    name="close_custom_all_reduce", step=close_custom_all_reduce
+                )
                 # Last: anything above may still need a working communicator.
-                abort_distributed_environment()
+                _run_teardown_step(
+                    name="abort_distributed_environment",
+                    step=abort_distributed_environment,
+                )
+                faulthandler.cancel_dump_traceback_later()
 
     # SubprocessWatchdog treats exit code 0 as a clean shutdown, so a crash must not exit 0.
     if hit_exception:

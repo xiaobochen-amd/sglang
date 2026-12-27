@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from array import array
 from dataclasses import InitVar, dataclass, field
@@ -63,6 +64,12 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# SGLANG_STREAM_EAGER_HEAD_TOKENS=N (default 0: off): a streamed request is flushed after every step until N of its
+# tokens have been sent, then at the stream interval as before. A reasoning model can open its reply with a channel
+# header the parser holds back (Muse: " to", "=self", "<|message|>"), so the first send carries no visible text and
+# the first content waited a whole interval; N = header tokens + 1 sends the first content in the step that makes it.
+_STREAM_EAGER_HEAD_TOKENS = int(os.environ.get("SGLANG_STREAM_EAGER_HEAD_TOKENS", "0"))
 
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
@@ -607,6 +614,10 @@ class _GenerationStreamAccumulator:
                     stream_interval == 1
                     or num_unsent >= stream_interval
                     or (req.send_token_offset == 0 and num_unsent > 0)
+                    or (
+                        req.send_token_offset < _STREAM_EAGER_HEAD_TOKENS
+                        and num_unsent > 0
+                    )
                 )
 
                 if should_output:

@@ -1191,6 +1191,15 @@ class Engine(EngineScoreMixin, EngineBase):
         # Non-zero ranks cannot drain on their own: rank 0 stops every TP rank
         # via the ShutdownReq broadcast, and the orchestrator's kill timeout is
         # the backstop. Subclasses may override this to ask rank 0 to drain.
+        if _FollowerSupervisor.enabled():
+            _FollowerSupervisor.note_sigterm()
+            logger.warning(
+                f"SIGTERM received on node_rank {get_parallel().node_rank}; "
+                "the follower supervisor stops this node's schedulers once node 0 "
+                "is gone, or after "
+                f"{envs.SGLANG_FOLLOWER_SUPERVISOR_SIGTERM_GRACE_S.get():.0f} s."
+            )
+            return
         logger.warning(
             f"SIGTERM received on node_rank {get_parallel().node_rank}; "
             "waiting for the rank-0 ShutdownReq broadcast to stop "
@@ -2306,8 +2315,162 @@ def _block_until_follower_schedulers_exit(
             watchdog.stop()
         return
 
+    supervisor = _FollowerSupervisor.maybe_start(scheduler_procs)
     with rust_server_sidecar(node_hosts_listener):
         scheduler_init_result.block_until_scheduler_exits()
+    if supervisor is not None:
+        supervisor.finish()
+
+
+class _FollowerSupervisor(threading.Thread):
+    """``SGLANG_FOLLOWER_SUPERVISOR`` on a node_rank >= 1 launcher (multi-node
+    TP): a per-node supervisor.
+
+    Node 0 ends its own schedulers (ShutdownReq, then its 15 s kill), but on
+    node_rank >= 1 nothing ends them: SIGTERM here only waits for the rank-0
+    ShutdownReq, and once node 0's ranks are gone this node's ranks wait in a
+    collective with them indefinitely. This thread watches node 0's dist-init
+    TCPStore, which lives in a node-0 rank: ``MISSES`` failed probes in a row
+    (``POLL_S`` apart, each with a ``POLL_S`` client timeout) mean node 0 is
+    gone. Then, or ``SIGTERM_GRACE_S`` after this launcher's own SIGTERM
+    (orchestrator stop with node 0 still up), it sends ONE SIGTERM to each of
+    this node's schedulers and waits ``EXIT_WAIT_S`` for them. It never sends
+    SIGKILL; a scheduler still alive is reported, and the launcher keeps
+    waiting for it (the schedulers' PR_SET_PDEATHSIG is SIGKILL, so the
+    launcher must not exit first). The schedulers exiting then ends the
+    launcher's own block, as before."""
+
+    _sigterm_at: Optional[float] = None
+    _PROBE_KEY = "sglang/follower_supervisor/probe"
+
+    @classmethod
+    def note_sigterm(cls) -> None:
+        if cls._sigterm_at is None:
+            cls._sigterm_at = time.monotonic()
+
+    @staticmethod
+    def _store_address() -> Optional[Tuple[str, int]]:
+        method = envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+        if method:
+            if not method.startswith("tcp://"):
+                return None
+            addr = method[len("tcp://") :]
+        else:
+            addr = get_parallel().dist_init_addr
+        if not addr or ":" not in addr:
+            return None
+        host, port = addr.rsplit(":", 1)
+        return host.strip("[]"), int(port)
+
+    @staticmethod
+    def enabled() -> bool:
+        # This file can ship in an overlay over an environ.py without the knob
+        # (overlay skew); a missing knob means off, never a launcher crash.
+        knob = getattr(envs, "SGLANG_FOLLOWER_SUPERVISOR", None)
+        return knob is not None and knob.get()
+
+    @classmethod
+    def maybe_start(cls, procs: List[mp.Process]) -> Optional["_FollowerSupervisor"]:
+        if not cls.enabled():
+            return None
+        addr = cls._store_address()
+        if addr is None or not procs:
+            logger.warning(
+                "SGLANG_FOLLOWER_SUPERVISOR: off (no tcp:// dist-init address "
+                "or no local scheduler)"
+            )
+            return None
+        sup = cls(procs, *addr)
+        sup.start()
+        return sup
+
+    def __init__(self, procs: List[mp.Process], host: str, port: int):
+        super().__init__(name="sglang-follower-supervisor", daemon=True)
+        self.procs = list(procs)
+        self.host, self.port = host, port
+        self.poll_s = max(0.5, envs.SGLANG_FOLLOWER_SUPERVISOR_POLL_S.get())
+        self.max_misses = max(1, envs.SGLANG_FOLLOWER_SUPERVISOR_MISSES.get())
+        self.grace_s = envs.SGLANG_FOLLOWER_SUPERVISOR_SIGTERM_GRACE_S.get()
+        self.exit_wait_s = envs.SGLANG_FOLLOWER_SUPERVISOR_EXIT_WAIT_S.get()
+        self._done = threading.Event()
+        logger.info(
+            f"SGLANG_FOLLOWER_SUPERVISOR: watching node 0's store at "
+            f"{host}:{port} every {self.poll_s:g} s ({self.max_misses} misses); "
+            f"schedulers {[p.pid for p in self.procs]}"
+        )
+
+    def _client(self):
+        from datetime import timedelta
+
+        from torch.distributed import TCPStore
+
+        return TCPStore(
+            self.host,
+            self.port,
+            is_master=False,
+            timeout=timedelta(seconds=self.poll_s),
+        )
+
+    def run(self) -> None:
+        store, misses, reason = None, 0, None
+        while not self._done.is_set():
+            if not any(p.is_alive() for p in self.procs):
+                return
+            try:
+                if store is None:
+                    store = self._client()
+                store.check([self._PROBE_KEY])
+                misses = 0
+            except Exception as e:  # noqa: BLE001 - any store failure is a miss
+                store, misses = None, misses + 1
+                logger.warning(
+                    f"SGLANG_FOLLOWER_SUPERVISOR: node 0's store at "
+                    f"{self.host}:{self.port} unreachable ({misses}/"
+                    f"{self.max_misses}): {e}"
+                )
+                if misses >= self.max_misses:
+                    reason = "node 0 is gone (its dist-init store is unreachable)"
+                    break
+            sig_at = type(self)._sigterm_at
+            if sig_at is not None and time.monotonic() - sig_at >= self.grace_s:
+                reason = (
+                    f"SIGTERM on this node {self.grace_s:.0f} s ago and node 0 "
+                    "still up"
+                )
+                break
+            self._done.wait(self.poll_s)
+        if reason is not None:
+            self._stop_schedulers(reason)
+
+    def _stop_schedulers(self, reason: str) -> None:
+        alive = [p for p in self.procs if p.is_alive()]
+        if not alive:
+            return
+        logger.warning(
+            f"SGLANG_FOLLOWER_SUPERVISOR: {reason}; one SIGTERM to each of this "
+            f"node's schedulers {[p.pid for p in alive]}"
+        )
+        for p in alive:
+            try:
+                p.terminate()
+            except Exception as e:  # noqa: BLE001 - already gone
+                logger.debug(f"terminate {p.pid}: {e}")
+        deadline = time.monotonic() + self.exit_wait_s
+        for p in alive:
+            p.join(max(0.0, deadline - time.monotonic()))
+        left = [p.pid for p in alive if p.is_alive()]
+        if left:
+            logger.error(
+                f"SGLANG_FOLLOWER_SUPERVISOR: schedulers {left} still alive "
+                f"{self.exit_wait_s:.0f} s after one SIGTERM; no further signal "
+                "(no SIGKILL by design); this launcher keeps waiting for them"
+            )
+        else:
+            logger.info("SGLANG_FOLLOWER_SUPERVISOR: this node's schedulers exited")
+
+    def finish(self) -> None:
+        self._done.set()
+        self.join(timeout=self.poll_s + 1)
 
 
 def _rust_server_startup_time_sink() -> Callable[[Dict[str, Any]], None]:

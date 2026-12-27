@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.memory.host_words import MAX_WORDS
+from sglang.kernels.ops.memory.host_words import RING as _host_words
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
@@ -29,6 +31,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.base import TopkCaptureOutput
+from sglang.srt.utils.muse_glue import GLUE_HOST, say_once
 from sglang.srt.utils.device import async_d2h as _async_d2h
 from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
@@ -257,6 +260,11 @@ class GenerationBatchResult:
     # FIXME(lsyin): maybe move to a better place?
     # sync path: forward stream -> output processor
     accept_lens: Optional[torch.Tensor] = None
+    # (int64 region, token count, batch size): next_token_ids and accept_lens (int32) are its two back-to-back
+    # parts, copied to host as one (copy_to_cpu checks the two tensors still are those parts).
+    packed_d2h: Optional[tuple] = None
+    # (SGLANG_MUSE_SK_HOST_WORDS) packed_d2h's words, already stored by a launch of the forward: (tokens, lens, done)
+    host_words: Optional[tuple] = None
 
     block_accept_lens: Optional[torch.Tensor] = None
 
@@ -336,6 +344,29 @@ class GenerationBatchResult:
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
+    def _copies_tokens_only(self, return_logprob: bool, return_hidden_states: bool) -> bool:
+        """Whether ``copy_to_cpu`` has nothing but the packed tokens and accept lengths to copy."""
+        out = self.logits_output
+        return (
+            not return_logprob
+            and self.block_accept_lens is None
+            and self.cap_lens is None
+            and self.routed_experts_output is None
+            and self.indexer_topk_output is None
+            and self.kv_weight_version_record is None
+            and self.expert_distribution_metrics is None
+            and self.forward_auxiliary_output is None
+            and self.auxiliary_host_output is None
+            and (
+                out is None
+                or (
+                    (not return_hidden_states or out.hidden_states is None)
+                    and out.sampling_mask_output is None
+                    and out.auxiliary_device_output is None
+                )
+            )
+        )
+
     @torch.profiler.record_function("copy_result_to_cpu")
     def copy_to_cpu(
         self,
@@ -382,34 +413,65 @@ class GenerationBatchResult:
             if self.dllm_output_ready is not None:
                 self.dllm_decision_ready = torch.cuda.Event()
                 self.dllm_decision_ready.record()
+        packed, self.packed_d2h = self.packed_d2h, None
+        if packed is not None:
+            region, n_tok, nb = packed
+            ids, lens = self.next_token_ids, self.accept_lens
+            if (
+                isinstance(ids, torch.Tensor)
+                and isinstance(lens, torch.Tensor)
+                and ids.dtype == torch.int64
+                and lens.dtype == torch.int32
+                and ids.numel() == n_tok
+                and lens.numel() == nb
+                and ids.is_contiguous()
+                and lens.is_contiguous()
+                and ids.data_ptr() == region.data_ptr()
+                and lens.data_ptr() == region.data_ptr() + 8 * n_tok
+            ):
+                if (
+                    GLUE_HOST
+                    and nb == 1
+                    and region.numel() == n_tok + 1 <= MAX_WORDS
+                    and self._copies_tokens_only(return_logprob, return_hidden_states)
+                ):
+                    # (no copy, no event: ``copy_done`` polls the words)
+                    say_once("host", "a step's tokens reach the host as tagged words")
+                    premade, self.host_words = self.host_words, None
+                    if premade is not None and premade[0].shape == ids.shape and premade[1].shape == lens.shape:
+                        say_once("host_sk", "the words are stored by the draft KV commit launch (SGLANG_MUSE_SK_HOST_WORDS)")
+                        self.next_token_ids, self.accept_lens, self.copy_done = premade
+                        return
+                    self.next_token_ids, self.accept_lens, self.copy_done = _host_words.put(
+                        region, ids.shape, lens.shape
+                    )
+                    return
+                host = _async_d2h(region)
+                self.next_token_ids = host[:n_tok].view(ids.shape)
+                self.accept_lens = host[n_tok:].view(torch.int32)[:nb].view(lens.shape)
+            else:
+                packed = None
         if pinned_ring is not None and copy_stream is not None:
             slot_idx = pinned_ring.next_slot()
-            self.next_token_ids = pinned_ring.copy(
-                slot_idx, "next_token_ids", self.next_token_ids, copy_stream
-            )
-            if self.accept_lens is not None:
-                self.accept_lens = pinned_ring.copy(
-                    slot_idx, "accept_lens", self.accept_lens, copy_stream
-                )
-            if self.block_accept_lens is not None:
-                self.block_accept_lens = pinned_ring.copy(
-                    slot_idx, "block_accept_lens", self.block_accept_lens, copy_stream
-                )
-            if self.cap_lens is not None:
-                self.cap_lens = pinned_ring.copy(
-                    slot_idx, "cap_lens", self.cap_lens, copy_stream
-                )
+
+            def to_host(name: str, tensor: torch.Tensor) -> torch.Tensor:
+                return pinned_ring.copy(slot_idx, name, tensor, copy_stream)
+
         else:
-            self.next_token_ids = _async_d2h(self.next_token_ids)
 
+            def to_host(name: str, tensor: torch.Tensor) -> torch.Tensor:
+                return _async_d2h(tensor)
+
+        if packed is None:
+            self.next_token_ids = to_host("next_token_ids", self.next_token_ids)
             if self.accept_lens is not None:
-                self.accept_lens = _async_d2h(self.accept_lens)
-
-            if self.block_accept_lens is not None:
-                self.block_accept_lens = _async_d2h(self.block_accept_lens)
-
-            if self.cap_lens is not None:
-                self.cap_lens = _async_d2h(self.cap_lens)
+                self.accept_lens = to_host("accept_lens", self.accept_lens)
+        if self.block_accept_lens is not None:
+            self.block_accept_lens = to_host(
+                "block_accept_lens", self.block_accept_lens
+            )
+        if self.cap_lens is not None:
+            self.cap_lens = to_host("cap_lens", self.cap_lens)
 
         # Sub-objects only declare their device fields; the single copy+safety
         # primitive (_async_d2h: pinned D2H + record_stream) is injected here so

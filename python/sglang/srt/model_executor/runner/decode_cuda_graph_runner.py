@@ -30,12 +30,14 @@ import dataclasses
 import functools
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
 import torch
 import tqdm
 
+from sglang.kernels.ops.attention.verify_meta_fused import fill_folds
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.distributed.parallel_state import graph_capture
@@ -78,6 +80,7 @@ from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
     PaddingPolicy,
+    _grouped_foreach_copy_,
     build_decode_registry,
     same_tensor_view,
 )
@@ -132,6 +135,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
+from sglang.srt.utils.muse_glue import DRAFT_SLOTS, GLUE_VERIFY, expect_equal, say_once
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -144,6 +148,24 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+_NO_DEAD_EVENTS = os.environ.get("SGLANG_MUSE_NO_DEAD_EVENTS", "0") == "1"
+_read_done_dead = None
+
+
+def _read_done_events_dead() -> bool:
+    """SGLANG_MUSE_NO_DEAD_EVENTS: the shared-read-done event's only readers (the scheduler's WAR barrier and the PD
+    prefill loop) are both gated on is_war_barrier_enabled(); with it off (HIP default) a post-replay hipEventRecord
+    only costs a ~3.5 us GPU bubble a replay on gfx1250. Evaluated once (server config, fixed after start)."""
+    global _read_done_dead
+    if _read_done_dead is None:
+        if not _NO_DEAD_EVENTS:
+            _read_done_dead = False
+        else:
+            from sglang.srt.managers.utils import is_war_barrier_enabled
+
+            _read_done_dead = not is_war_barrier_enabled()
+    return _read_done_dead
 
 
 def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
@@ -277,6 +299,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _restage_skip = False
     _staged_inputs = None
+    _muse_staged = None
+    _muse_check = None
     # Unlimited-OCR v2 decode input/output relay; None for every other model.
     uocr_graph_io: Optional[UOCRDecodeGraphIO] = None
 
@@ -1779,6 +1803,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     )
                 )
                 and forward_batch.input_embeds is not None
+                and not same_tensor_view(
+                    self.buffers.input_embeds[: self.raw_num_token],
+                    forward_batch.input_embeds,
+                )
             ):
                 self.buffers.input_embeds[: self.raw_num_token].copy_(
                     forward_batch.input_embeds
@@ -1835,6 +1863,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         staged_slots = self._take_staged_inputs(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
         )
+        pending = (
+            [] if self._muse_defers_fill(forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged) else None
+        )
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1843,7 +1874,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
             skip_slots=staged_slots,
+            defer=pending,
         )
+        if pending:
+            if fill_folds(pending):
+                self.attn_backend._muse_pending_fill = pending
+                say_once("verify", "the verify metadata launch fills %d input slots", len(pending))
+            else:
+                say_once("verify-miss", "the verify graph's input copies do not fold; the served copies ran")
+                _grouped_foreach_copy_([d for d, _ in pending], [s for _, s in pending])
         if self._restage_skip and not staged_slots:
             self._staged_inputs = self._staged_signature(forward_batch)
         if self._skips_prefilled_inputs:
@@ -1859,6 +1898,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             )
             and forward_batch.input_embeds is not None
+            and not same_tensor_view(
+                buffers.input_embeds[:raw_num_token], forward_batch.input_embeds
+            )
         ):
             buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
@@ -1888,6 +1930,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             glue_key=glue_key,
             attention_variant=attention_variant,
         )
+        if self._muse_check is not None:
+            compared, self._muse_check = self._muse_check, None
+            for name, (served, folded) in compared.items():
+                expect_equal("draft prep", name, folded, served)
         if self._draft_metadata_glue:
             self._maybe_log_draft_glue()
 
@@ -2069,7 +2115,69 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key: tuple,
     ) -> frozenset:
         """The input slots already filled for this replay; ``fill_from`` skips them."""
-        return frozenset()
+        staged, self._muse_staged = self._muse_staged, None
+        if staged is None:
+            return frozenset()
+        # (SGLANG_MUSE_GLUE_FOLD & 4) the draft prep launch filled them for this very batch
+        batch, tokens_per_req, outs = staged
+        if batch is not forward_batch or raw_bs != 1 or bs != 1 or is_ragged:
+            say_once("draft-miss", "a draft replay did not take its staged inputs; the served copies ran")
+            return frozenset()
+        if outs is not None:
+            # (SGLANG_MUSE_GLUE_CHECK) the served launches run after all, over sentinels, and are compared
+            self._muse_check = {k: (v, v.clone()) for k, v in outs.items()}
+            for v in outs.values():
+                v.fill_(-7)
+            return frozenset()
+        self.attn_backend._muse_staged_meta = (bs, tokens_per_req)
+        say_once("draft", "the draft prep launch fills the draft graph's inputs and its verify metadata")
+        return frozenset(DRAFT_SLOTS)
+
+    def muse_draft_targets(self) -> Optional[tuple]:
+        """(SGLANG_MUSE_GLUE_FOLD & 4) The input slots by name and the attention metadata buffers a one-request draft
+        prep launch may fill for the next replay, or None where the replay prepares them another way."""
+        backend = getattr(self.attn_backend, "muse_draft_meta_buffers", None)
+        if (
+            backend is None
+            or self._metadata_glue is not None
+            or self.enable_two_batch_overlap
+            or self.ragged_verify_mode
+            or self.model_runner.lora_manager is not None
+            or self.model_runner.hisparse_coordinator is not None
+            or 1 not in self.capture_bs
+        ):
+            return None
+        meta = backend()
+        if meta is None:
+            return None
+        width = int(self.captured_req_width)
+        slots = {name: self.buffer_registry.get_slot(name).buffer for name in DRAFT_SLOTS}
+        if any(b is None for b in slots.values()):
+            return None
+        return {k: b[:1] if k in ("req_pool_indices", "seq_lens") else b[:width] for k, b in slots.items()}, meta
+
+    def muse_stage(self, forward_batch: ForwardBatch, tokens_per_req: int, outs: Optional[dict]) -> None:
+        """The draft prep launch filled ``muse_draft_targets`` for ``forward_batch``'s replay (``outs``: check mode)."""
+        self._muse_staged = (forward_batch, int(tokens_per_req), outs)
+
+    def _muse_defers_fill(self, forward_batch: ForwardBatch, *, raw_bs: int, bs: int, is_ragged: bool) -> bool:
+        """(SGLANG_MUSE_GLUE_FOLD & 8) Whether the verify metadata launch makes this replay's input-slot copies."""
+        folds = getattr(self.attn_backend, "muse_folds_verify_fill", None)
+        return (
+            GLUE_VERIFY
+            and folds is not None
+            and raw_bs == 1
+            and bs == 1
+            and not is_ragged
+            and not self.model_runner.is_draft_worker
+            and forward_batch.forward_mode.is_target_verify()
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and self._metadata_glue is None
+            and not self.enable_two_batch_overlap
+            and self.model_runner.lora_manager is None
+            and forward_batch.out_cache_loc is not None
+            and folds()
+        )
 
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
@@ -2149,7 +2257,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
         )
         shared_read_ends = SharedReadEnds.UNKNOWN
-        if self.backend.supports_shared_read_events:
+        if self.backend.supports_shared_read_events and not _read_done_events_dead():
             shared_read_ends = self._resolve_shared_read_ends(
                 self.attn_backend, forward_batch.forward_mode
             )

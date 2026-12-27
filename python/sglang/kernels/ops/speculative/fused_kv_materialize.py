@@ -16,6 +16,7 @@
 Combines: KV projection + RMSNorm + RoPE, then pool-managed KV writes.
 """
 
+import os
 from typing import Callable, List, Optional
 
 import torch
@@ -23,12 +24,25 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+    flydsl_gemm_applies,
     rowmajor_gemm,
     rowmajor_gemm_applies,
+    rowmajor_gemm_partials,
 )
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+# Sum the KV projection's split-K partials inside the norm/RoPE kernel (one launch less, bitwise).
+_MUSE_KVPROJ_SUM_FOLD = os.environ.get("SGLANG_MUSE_KVPROJ_SUM_FOLD", "0") == "1"
+
+
+@triton.jit
+def _sum_split_k(ptrs, mask, part_stride, SK: tl.constexpr):
+    # same order and BF16 rounding as bf16_tiled_small_m_gemm._sum_partials
+    acc = tl.load(ptrs, mask=mask, other=0.0)
+    for s in tl.static_range(1, SK):
+        acc += tl.load(ptrs + s * part_stride, mask=mask, other=0.0)
+    return acc.to(tl.bfloat16)
 
 
 @triton.jit
@@ -58,8 +72,14 @@ def _fused_norm_rope_kernel_stacked(
     rotary_dim: tl.constexpr,
     half_rotary_dim: tl.constexpr,
     BLOCK_HD: tl.constexpr,
+    part_stride=0,
+    SK: tl.constexpr = 1,
 ):
-    """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers)."""
+    """Fused RMSNorm(K) + RoPE(K) materialization. Grid: (total_ctx, num_kv_heads, n_layers).
+
+    SK > 1: ``kv_ptr`` holds the FP32 split-K partials ``[SK, total_ctx, n_layers * kv_size * 2]`` of the KV
+    projection (``part_stride`` elements apart); each element is summed in partial order and rounded to BF16
+    exactly as ``_sum_partials`` does before the norm, so the result is bitwise the GEMM + sum + this kernel."""
     ctx_id = tl.program_id(0)
     head_id = tl.program_id(1)
     layer_id = tl.program_id(2)
@@ -88,8 +108,12 @@ def _fused_norm_rope_kernel_stacked(
     mask_hd = offs < head_dim
     mask_half = offs < half_rotary_dim
 
-    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
-    v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
+    if SK == 1:
+        k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
+        v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
+    else:
+        k_raw = _sum_split_k(k_base + offs, mask_hd, part_stride, SK).to(tl.float32)
+        v_raw = _sum_split_k(v_base + offs, mask_hd, part_stride, SK)
 
     inv_rms = tl.rsqrt(tl.sum(k_raw * k_raw) / head_dim + eps)
     norm_w = tl.load(
@@ -106,9 +130,14 @@ def _fused_norm_rope_kernel_stacked(
     ).to(tl.float32)
 
     k_first = tl.where(mask_half, k_normed, 0.0)
-    k_second_raw = tl.load(
-        k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
-    ).to(tl.float32)
+    if SK == 1:
+        k_second_raw = tl.load(
+            k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+        ).to(tl.float32)
+    else:
+        k_second_raw = _sum_split_k(
+            k_base + half_rotary_dim + offs, mask_half, part_stride, SK
+        ).to(tl.float32)
     norm_w_second = tl.load(
         k_norm_weight_ptr
         + layer_id * k_norm_weight_stride_layer
@@ -142,8 +171,13 @@ def _fused_norm_rope_stacked(
     rotary_dim: int,
     k_out: Optional[torch.Tensor] = None,
     v_out: Optional[torch.Tensor] = None,
+    split_k_partials: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused RMSNorm + RoPE materialization for all layers."""
+    """Fused RMSNorm + RoPE materialization for all layers.
+
+    ``split_k_partials`` (FP32 ``[SK, total_ctx, n_layers * kv_size * 2]``, contiguous): the KV projection's
+    split-K partials, summed inside the kernel instead of a separate pass; ``kv`` then only gives the shape and
+    the BF16 output dtype (its storage is not read)."""
     if kv.ndim != 3:
         raise ValueError(
             "Invalid stacked fused KV projection shape: "
@@ -187,20 +221,22 @@ def _fused_norm_rope_stacked(
     elif positions.dtype != torch.int64:
         positions = positions.to(torch.int64)
 
+    # BF16 output when summing FP32 partials (as the partial-sum pass would have produced)
+    out_dtype = torch.bfloat16 if split_k_partials is not None else kv.dtype
     expected_shape = (n_layers, total_ctx, num_kv_heads, head_dim)
     if k_out is None:
-        k_out = torch.empty(expected_shape, dtype=kv.dtype, device=kv.device)
+        k_out = torch.empty(expected_shape, dtype=out_dtype, device=kv.device)
     else:
         if k_out.shape != expected_shape:
             raise ValueError(
                 "Invalid k_out shape for fused KV materialization: "
                 f"got {tuple(k_out.shape)}, expected {expected_shape}."
             )
-        if k_out.device != kv.device or k_out.dtype != kv.dtype:
+        if k_out.device != kv.device or k_out.dtype != out_dtype:
             raise ValueError(
                 "Invalid k_out device/dtype for fused KV materialization: "
                 f"got device={k_out.device}, dtype={k_out.dtype}, "
-                f"expected device={kv.device}, dtype={kv.dtype}."
+                f"expected device={kv.device}, dtype={out_dtype}."
             )
     if v_out is None:
         v_out = torch.empty_like(k_out)
@@ -210,15 +246,28 @@ def _fused_norm_rope_stacked(
                 "Invalid v_out shape for fused KV materialization: "
                 f"got {tuple(v_out.shape)}, expected {expected_shape}."
             )
-        if v_out.device != kv.device or v_out.dtype != kv.dtype:
+        if v_out.device != kv.device or v_out.dtype != out_dtype:
             raise ValueError(
                 "Invalid v_out device/dtype for fused KV materialization: "
                 f"got device={v_out.device}, dtype={v_out.dtype}, "
-                f"expected device={kv.device}, dtype={kv.dtype}."
+                f"expected device={kv.device}, dtype={out_dtype}."
             )
 
+    sk, part_stride, src = 1, 0, kv
+    if split_k_partials is not None:
+        sk = int(split_k_partials.shape[0])
+        if (
+            split_k_partials.dtype != torch.float32
+            or not split_k_partials.is_contiguous()
+            or split_k_partials.shape[1:] != (total_ctx, n_layers * kv_dim)
+            or kv.stride() != (n_layers * kv_dim, kv_dim, 1)
+        ):
+            raise ValueError("split_k_partials must be contiguous FP32 [SK, total_ctx, n_layers * kv_dim].")
+        part_stride = total_ctx * n_layers * kv_dim
+        src = split_k_partials
+
     _fused_norm_rope_kernel_stacked[(total_ctx, num_kv_heads, n_layers)](
-        kv,
+        src,
         k_norm_weight,
         eps,
         cos_sin_cache,
@@ -243,6 +292,8 @@ def _fused_norm_rope_stacked(
         rotary_dim,
         half_rotary_dim,
         BLOCK_HD,
+        part_stride,
+        sk,
     )
     return k_out, v_out
 
@@ -448,7 +499,23 @@ class FusedKVMaterializeHelper:
             tmp_k = self._k_workspace[:, :total_ctx]
             tmp_v = self._v_workspace[:, :total_ctx]
 
-        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+        partials = None
+        if (
+            _is_hip
+            and _MUSE_KVPROJ_SUM_FOLD
+            and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight)
+            and not flydsl_gemm_applies(
+                ctx_hidden, self.flat_kv_weight, torch.bfloat16
+            )
+        ):
+            # rowmajor_gemm minus its partial-sum pass; the norm/RoPE kernel sums the partials
+            p = rowmajor_gemm_partials(ctx_hidden, self.flat_kv_weight)
+            if p.dtype == torch.bfloat16:
+                proj_out_2d = p
+            else:
+                partials = p
+                proj_out_2d = p[0]  # shape and strides only; BF16 output dtype below
+        elif _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
             proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
         elif self._mm_out_supported and proj_out_2d is not None:
             try:
@@ -471,6 +538,7 @@ class FusedKVMaterializeHelper:
             self.rotary_dim,
             k_out=tmp_k,
             v_out=tmp_v,
+            split_k_partials=partials,
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])

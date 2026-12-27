@@ -57,6 +57,14 @@ MAX_SWAPS_BLOCKS = 24
 # Attention DP: forwards between two sums of the ranks' verify rows (an all-reduce on the CPU group).
 DP_CHECK_EVERY = 64
 
+_POST_PLACEMENT: list = []
+
+
+def register_post_placement(fn) -> None:
+    """`fn(moe, src)` runs after every re-placed layer (slot p now holds the expert of slot src[p]), on every rank
+    with the same swaps and outside any graph: owners of expert copies refresh them there."""
+    _POST_PLACEMENT.append(fn)
+
 
 def plan_swaps(
     load: np.ndarray, num_local: int, max_swaps: int = MAX_SWAPS
@@ -342,6 +350,8 @@ class ExpertPlacement:
             if swaps:
                 _move_experts(moe, src, group)
                 _renumber_router(moe, src)
+                for fn in _POST_PLACEMENT:
+                    fn(moe, src)
                 prefill.copy_(prefill[torch.tensor(src, device=prefill.device)])
             moe.expert_load_verify.zero_()
         steps = self.verify_steps
@@ -390,6 +400,8 @@ class ExpertPlacement:
             if swaps:
                 _move_experts(moe, src, group)
                 _renumber_router(moe, src)
+                for fn in _POST_PLACEMENT:
+                    fn(moe, src)
         self._zero_counts()
         torch.cuda.synchronize()
         logger.info(

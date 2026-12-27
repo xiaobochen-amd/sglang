@@ -24,7 +24,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +57,7 @@ class DFlashSparseVerify:
     ) -> Optional["DFlashSparseVerify"]:
         if not (
             envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get()
-            and is_cuda()
+            and (is_cuda() or is_hip())
             and has_selector
             and not block_verification
             and tp_size > 1

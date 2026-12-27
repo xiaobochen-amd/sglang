@@ -395,6 +395,30 @@ def reg_all_to_all_single(
     group._all_to_all_single(output, input)
 
 
+def _build_xfab_comm(cpu_group, device, rank_in_group: int, world_size: int):
+    """The AMD monokernel plugin's fabric communicator for a TP group, or None on
+    every rank. The plugin import is agreed first, so no rank enters the build's
+    collectives alone."""
+    try:
+        from sgl_amd_mono.common.xfab import build_communicator
+
+        why = None
+    except Exception as e:  # noqa: BLE001
+        build_communicator, why = None, repr(e)
+    ok = torch.tensor([int(why is None)], dtype=torch.int32)
+    torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
+    if not ok.item():
+        logger.warning(
+            f"[AR] xfab off: the AMD monokernel plugin does not import on every rank ({why})"
+        )
+        return None
+    # armed when graph capture starts: loading-time collectives (rank skew of whole
+    # seconds) stay on the default path
+    return build_communicator(
+        cpu_group, device, rank_in_group, world_size, armed=False
+    )
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -433,6 +457,7 @@ class GroupCoordinator:
     # communicators are only created for world size > 1
     pynccl_comm: Optional[Any]  # PyNccl communicator
     ca_comm: Optional[Any]  # Custom allreduce communicator
+    xfab_comm: Optional[Any] = None  # SGLANG_AMD_MONO_XFAB fabric communicator (TP group)
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
 
@@ -675,6 +700,20 @@ class GroupCoordinator:
         elif self.world_size > 1 and is_hip():
             logger.info("[AR] All-reduce call path: NCCL (custom AR disabled)")
 
+        # SGLANG_AMD_MONO_XFAB=1: the TP group's all-reduce and all-gather over the
+        # UALink fabric, through the AMD monokernel plugin's peer memory (one
+        # collective build on the CPU group; None on every rank if any refuses).
+        self.xfab_comm: Optional[Any] = None
+        if (
+            os.environ.get("SGLANG_AMD_MONO_XFAB", "0") == "1"
+            and group_name == "tp"
+            and self.world_size > 1
+            and is_hip()
+        ):
+            self.xfab_comm = _build_xfab_comm(
+                self.cpu_group, self.device, self.rank_in_group, self.world_size
+            )
+
         self.torch_symm_mem_comm: Optional[TorchSymmMemCommunicator] = None
         if self.use_torch_symm_mem_all_reduce and self.world_size > 1:
             self.torch_symm_mem_comm = TorchSymmMemCommunicator(
@@ -779,6 +818,8 @@ class GroupCoordinator:
             graph_capture_context = GraphCaptureContext(stream)
         else:
             stream = graph_capture_context.stream
+        if self.xfab_comm is not None:
+            self.xfab_comm.arm()
         # We don't need the context of custom quick allreduce because the ipc access
         # is already collected in init() and we can capture the quick allreduce directly.
         ca_comm = self.ca_comm
@@ -911,6 +952,8 @@ class GroupCoordinator:
             self.ca_comm is not None
             and not self.ca_comm.disabled
             and self.ca_comm.should_custom_ar(input_)
+        ) or (
+            self.xfab_comm is not None and self.xfab_comm.should_all_reduce(input_)
         )
         if (
             pynccl_comm is not None
@@ -1121,6 +1164,8 @@ class GroupCoordinator:
             and self.ca_comm.should_custom_ar(input_)
         ):
             return "ca"
+        if self.xfab_comm is not None and self.xfab_comm.should_all_reduce(input_):
+            return "xfab"
         # After ``ca``: the PCIe-IPC kernels are for hosts where no fabric-specific
         # backend applies. They do not probe for NVLink, so on a host that has it
         # this ordering is what keeps the faster backend in front of them.
@@ -1202,7 +1247,18 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
-        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
+        assert any(
+            [
+                qr_comm,
+                ca_comm,
+                pymscclpp_comm,
+                torch_symm_mem_comm,
+                pynccl_comm,
+                self.xfab_comm,
+            ]
+        )
+        if outplace_all_reduce_method == "xfab":
+            return self.xfab_comm.all_reduce(input_)
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
             out = ca_comm.custom_all_reduce(input_)
@@ -1282,6 +1338,10 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        xfab_comm = self.xfab_comm
+        if xfab_comm is not None and xfab_comm.should_reduce_scatter(input, output):
+            xfab_comm.reduce_scatter(input, output)
+            return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1508,6 +1568,11 @@ class GroupCoordinator:
             else:
                 ca_comm.all_gather_unreg(input, out=output, dim=0)
                 return
+
+        xfab_comm = self.xfab_comm
+        if xfab_comm is not None and xfab_comm.should_all_gather(input, output):
+            xfab_comm.all_gather(input, output)
+            return
 
         pymscclpp_comm = self.pymscclpp_comm
         if pymscclpp_comm is not None and pymscclpp_comm.should_mscclpp_allgather(
@@ -2353,6 +2418,8 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        # (its fabric memory stays mapped until the process exits, as the monokernels')
+        self.xfab_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,

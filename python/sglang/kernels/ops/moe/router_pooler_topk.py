@@ -449,6 +449,12 @@ FP8_JOINT = {
 }
 FP8_JOINT_MIN_M = 17
 FP8_JOINT_MAX_M = 512
+# opt-in: the FP8 joint form on gfx1250 at C1 / C2 verify widths (8 / 16 rows), default off
+# (SGLANG_MUSE_FP8_JOINT_GFX1250=1). gfx1250 16-row launch from a 1-GPU sweep (12-15 image kernels): 8 rows 18.4 ->
+# 14.2 us, 16 rows 20.3 -> 14.8 us vs the served BF16 joint form; ids identical, pooled expert input rel-L2 3.7e-2.
+FP8_JOINT_GFX1250 = __import__("os").environ.get("SGLANG_MUSE_FP8_JOINT_GFX1250", "0") == "1"
+FP8_JOINT_GFX1250_MAX_M = int(__import__("os").environ.get("SGLANG_MUSE_FP8_JOINT_GFX1250_MAX_M", "16"))
+FP8_JOINT_GFX1250_16 = (16, 64, 256, 8, 4, 3, 32, 128, 0, 1)
 
 
 def _xcd_map(m: int) -> int:
@@ -565,7 +571,18 @@ def _fp8_joint_runs_here() -> bool:
     """The FP8 joint kernel targets gfx950: its launch table needs up to ~150 KB of LDS per workgroup (gfx950 has
     160 KB per CU) and it uses OCP FP8 e4m3. Elsewhere callers fall back to the BF16 joint / shared forms."""
     hip = current_arch().hip
-    return hip is not None and hip.gcn_arch == "gfx950"
+    return hip is not None and (
+        hip.gcn_arch == "gfx950" or (FP8_JOINT_GFX1250 and hip.gcn_arch == "gfx1250")
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _fp8_joint_rows() -> tuple:
+    """(min, max) rows the FP8 joint form serves here: gfx1250 (opt-in) only its 16-row bucket."""
+    hip = current_arch().hip
+    if FP8_JOINT_GFX1250 and hip is not None and hip.gcn_arch == "gfx1250":
+        return 1, min(FP8_JOINT_GFX1250_MAX_M, 16)
+    return FP8_JOINT_MIN_M, FP8_JOINT_MAX_M
 
 
 def joint_router_pooler_fp8_applies(xq, packed, pooler_fp8) -> bool:
@@ -577,7 +594,7 @@ def joint_router_pooler_fp8_applies(xq, packed, pooler_fp8) -> bool:
         and xq.is_contiguous()
         and xq.dtype == torch.float8_e4m3fn
         and xq.shape[1] == 8192
-        and FP8_JOINT_MIN_M <= xq.shape[0] <= FP8_JOINT_MAX_M
+        and _fp8_joint_rows()[0] <= xq.shape[0] <= _fp8_joint_rows()[1]
         and packed.shape == (4608, 8192)
     )
 
@@ -590,7 +607,11 @@ def joint_router_pooler_topk_fp8(
     m, k = x.shape
     assert k == 8192 and packed.shape == (4608, 8192) and xq.shape == x.shape
     wq, ws = pooler_fp8
-    tile_m, bn, bk, sk, warps, stages, bn_r, bk_r, wpe, r_ms = FP8_JOINT[_bm(m)]
+    tile_m, bn, bk, sk, warps, stages, bn_r, bk_r, wpe, r_ms = (
+        FP8_JOINT_GFX1250_16
+        if _bm(m) == 16 and FP8_JOINT_GFX1250 and _fp8_joint_rows()[0] == 1
+        else FP8_JOINT[_bm(m)]
+    )
     partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
     extra = {"waves_per_eu": wpe} if wpe else {}
     _joint_fp8_partial[(4096 // bn + r_ms * (512 // bn_r), sk, triton.cdiv(m, tile_m))](

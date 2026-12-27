@@ -104,6 +104,7 @@ from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
     router_pooler,
+    sharded_proj,
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
@@ -182,6 +183,35 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
         if embedding_bias is not None:
             logits = logits + embedding_bias
         return logits
+
+    def _compute_lm_head_argmax(self, hidden_states, lm_head):
+        # The gfx1250 split-K head of _compute_lm_head at SK = 1, with the logit scale and the softcapped
+        # argmax partials in its epilogue (SGLANG_MUSE_LMHEAD_ARGMAX).
+        if not (hasattr(lm_head, "weight") and self.use_fp32_output):
+            return None
+        from sglang.srt.layers.logits_processor import _gfx1250_lmhead_applies
+
+        w = lm_head.weight
+        x = hidden_states.to(w.dtype)
+        if not (x.is_contiguous() and _gfx1250_lmhead_applies(x, w)):
+            return None
+        from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+            argmax_applies,
+            lmhead_fp32_argmax,
+        )
+
+        if not argmax_applies(x, w):
+            return None
+        shard_width = w.shape[0]
+        start = get_parallel().tp_group.rank_in_group * shard_width
+        logits, part_val, part_idx = lmhead_fp32_argmax(
+            x,
+            w,
+            scale=self.logit_scale,
+            softcap=self.final_logit_softcapping,
+            valid_width=self._shard_valid_width(start, shard_width),
+        )
+        return logits, (part_val, part_idx)
 
 
 _FINALIZE_AR_PUSH = envs.SGLANG_ROCM_MUSE_FINALIZE_AR_PUSH.get()
@@ -455,6 +485,13 @@ _GFX1250_PREFILL_FP8 = (
 _PREFILL_DENSE_FP8 = _GFX1250_PREFILL_FP8 or (
     _DENSE_FP8 and envs.SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8.get()
 )
+# opt-in: gfx1250 FP8 joint router / pooler at <= 16 verify rows (SGLANG_MUSE_FP8_JOINT_GFX1250=1): the attention
+# boundary also emits the FFN input's per-row FP8 copy for its pooler tiles; nothing else switches to FP8.
+_FP8_JOINT_GFX1250 = (
+    router_pooler.FP8_JOINT_GFX1250
+    and router_pooler.JOINT_POOLER_FP8
+    and mxfp4_moe._is_gfx1250()
+)
 _PREFILL_FP8_PRESHUFFLE = (
     _PREFILL_DENSE_FP8
     and not _GFX1250_PREFILL_FP8
@@ -488,6 +525,15 @@ def _log_gfx1250_prefill_fp8() -> None:
     )
 
 
+# gfx1250: SGLANG_PF_ULYSSES_FP8=1 runs the gathered Ulysses QKV+gate / O prefill projections on FP8
+# copies (per-row activations x per-channel weights, aiter's WMMA preshuffle a8w8 GEMM), as MI355X's
+# SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 recipe does; the decode / verify FP8 paths (_DENSE_FP8) stay off. With FP8
+# projections the Ulysses all-to-alls also pipeline (SGLANG_ROCM_MUSE_ULYSSES_PIPELINE).
+_PF_ULYSSES_FP8 = (
+    not _PREFILL_DENSE_FP8
+    and mxfp4_moe._is_gfx1250()
+    and os.environ.get("SGLANG_PF_ULYSSES_FP8", "0") == "1"
+)
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
 # heuristic.
@@ -1363,6 +1409,10 @@ class MuseSpark1xMoE(nn.Module):
             x_fp8=x_fp8,
             prefill_fp8=prefill_fp8,
             defer_norm=defer_norm,
+            sharded=sharded_proj.ENABLED
+            and sharded_proj.route_applies(
+                self, hidden_states, sp, x_fp8, prefill_fp8, defer_norm
+            ),
         )
         rows = topk_ids.shape[0] if sp is None else sp.padded
         use_a4w4 = self.uses_a4w4(rows, target_verify)
@@ -1378,6 +1428,7 @@ class MuseSpark1xMoE(nn.Module):
                 routed_mx, topk_ids, topk_scores = sp_gather_routed_mx(
                     expert_input, topk_ids, topk_scores, rows, self.expert_load_verify, mx=True,
                     local_experts=(self.local_expert_start, self.num_local_experts),
+                    defer_side=mxfp4_moe.glue_defers_routing(rows, topk_ids, topk_scores),
                 )  # fmt: skip
                 expert_input = None
             else:
@@ -1512,10 +1563,12 @@ class MuseSpark1xMoE(nn.Module):
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         prefill_fp8: bool = False,
         defer_norm: bool = False,
+        sharded: bool = False,
     ):
         """Router top-k, the expert input (pooler + pre-expert norm) of these rows and, when ``quantize_a4`` and
         the shared epilogue runs, that input's compact A4 MXFP4 form (else None). ``x_fp8`` / ``prefill_fp8`` as in
-        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it)."""
+        ``forward``. ``defer_norm``: the expert input stops before the pre-expert norm (the caller applies it).
+        ``sharded``: the joint router / pooler runs with the pooler sharded over TP (``sharded_proj``)."""
         if (
             router_pooler.SHARED_ROUTER_POOLER
             and _USE_ROUTER_GEMV
@@ -1535,7 +1588,7 @@ class MuseSpark1xMoE(nn.Module):
                 else None
             )
             return router_pooler.route_with_shared_pooler(
-                self, hidden_states, quant_out=quant_out, x_fp8=x_fp8
+                self, hidden_states, quant_out=quant_out, x_fp8=x_fp8, sharded=sharded
             )
         router_logits = self._router_logits(hidden_states)
         topk_scores, topk_ids = self._routing_op().forward(
@@ -1804,9 +1857,15 @@ class MuseSpark1xDecoderLayer(nn.Module):
         ffn_input_fp8 = None
         if self.is_moe_layer and (
             (
-                _DENSE_FP8
+                (_DENSE_FP8 or _FP8_JOINT_GFX1250)
                 and sp is None
-                and 0 < attn_output.shape[0] <= router_pooler.FP8_JOINT_MAX_M
+                and 0
+                < attn_output.shape[0]
+                <= (
+                    router_pooler.FP8_JOINT_MAX_M
+                    if _DENSE_FP8
+                    else router_pooler.FP8_JOINT_GFX1250_MAX_M
+                )
                 and (forward_batch.forward_mode.is_decode() or target_verify)
             )
             or (
@@ -1824,6 +1883,23 @@ class MuseSpark1xDecoderLayer(nn.Module):
             ffn_input, stream, _ = self._fused_attn_boundary.forward(
                 stream, attn_output, branch_dtype=torch.bfloat16
             )
+        if (
+            sharded_proj.ENABLED
+            and sp is None
+            and self.is_moe_layer
+            and ffn_input_fp8 is None
+            and self._can_shard_unpool_boundary(
+                ffn_input, ffn_boundary, prefill_fp8, pre_norm_dtype
+            )
+        ):
+            # Sharded unpooler: each TP rank projects its column block; the gather runs inside the boundary kernel.
+            expert_output = self.mlp(
+                ffn_input, skip_post_expert_proj=True, target_verify=target_verify
+            )
+            next_attn_input, stream = sharded_proj.unpool_boundary(
+                self.mlp, expert_output, stream, ffn_boundary, pre_norm_dtype
+            )
+            return stream, next_attn_input, None
         if (
             sp is None
             and _FUSED_UNPOOL_BOUNDARY
@@ -1940,6 +2016,29 @@ class MuseSpark1xDecoderLayer(nn.Module):
         if sp is None:
             return attn.qkv_proj.small_m_fp8_weight
         return attn.ulysses_qkv_fp8 if ulysses_prepared(attn) else None
+
+    def _can_shard_unpool_boundary(
+        self,
+        x: torch.Tensor,
+        boundary: FusedPostNormResidualPreNorm | None,
+        prefill_fp8: bool,
+        pre_norm_dtype: torch.dtype | None,
+    ) -> bool:
+        """The sharded unpooler + FFN boundary replaces exactly the stock route at these rows: the fused unpooler
+        boundary (M <= 16) or the row-major unpooler GEMM + the Triton boundary kernel (M 17..128)."""
+        if boundary is None or _TLX_BOUNDARY_NORM or _DENSE_FP8:
+            return False
+        m = x.shape[0]
+        if m <= 16:
+            fused = _FUSED_UNPOOL_BOUNDARY and self._can_fuse_unpool_boundary(x, boundary)
+            return fused and sharded_proj.unpool_applies(
+                self.mlp, x, boundary, prefill_fp8, True
+            )
+        return (
+            _DENSE_TILED
+            and pre_norm_dtype in (None, torch.bfloat16)
+            and sharded_proj.unpool_applies(self.mlp, x, boundary, prefill_fp8, False)
+        )
 
     def _can_fuse_unpool_boundary(
         self, x: torch.Tensor, boundary: FusedPostNormResidualPreNorm | None
@@ -2691,6 +2790,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         if router_pooler.JOINT_ROUTER_POOLER:
             for moe in moe_layers:
                 router_pooler.prepare_joint_router_pooler(moe)
+            if sharded_proj.ENABLED:
+                sharded_proj.prepare_layers(moe_layers)
         if _TLX_ROUTER_GEMM:
             for moe in moe_layers:
                 if moe.router_in_fp32:
@@ -2730,6 +2831,21 @@ class MuseSparkTextForCausalLM(nn.Module):
                     "Muse gfx1250: TP4 LM head and DFlash draft GEMMs on the FlyDSL launches"
                 )
             self.expert_placement = ExpertPlacement(moe_layers)
+            # every layer shares the expert shapes, so one layer builds the prefill variants for all
+            warm = next(
+                (
+                    m
+                    for m in moe_layers
+                    if getattr(m.experts, "gfx1250_a8w4", None) is not None
+                ),
+                None,
+            )
+            if warm is not None:
+                secs = mxfp4_moe.warmup_gfx1250_a8w4(
+                    warm, _post_expert_norm_args(warm.post_expert_norm)
+                )
+                if secs:
+                    logger.info("Muse gfx1250 A8W4 MoE warm-up: %.2f s", secs)
         elif mxfp4_moe.A4W4_ENABLED:
             experts = [
                 module
@@ -2774,7 +2890,9 @@ class MuseSparkTextForCausalLM(nn.Module):
         if ulysses_enabled():
             for layer in self.model.layers:
                 prepare_ulysses(
-                    layer.self_attn, fp8=_PREFILL_DENSE_FP8, wmma=_GFX1250_PREFILL_FP8
+                    layer.self_attn,
+                    fp8=_PREFILL_DENSE_FP8 or _PF_ULYSSES_FP8,
+                    wmma=_GFX1250_PREFILL_FP8,
                 )
         if _PREFILL_DENSE_FP8:
             for moe in moe_layers:

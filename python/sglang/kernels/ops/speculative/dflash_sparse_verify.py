@@ -22,7 +22,11 @@ pick the same token for the same coin up to fp32 summation order.
 
 from __future__ import annotations
 
-from typing import Tuple
+import ctypes
+import logging
+import os
+import subprocess
+from typing import Optional, Tuple
 
 import torch
 import triton
@@ -31,12 +35,37 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.ops.sampling.topk import radix_topk
 
+logger = logging.getLogger(__name__)
+
+# radix_topk is torch.topk on HIP (several launches); dflash_sparse_pack.hip takes one launch per call.
+_SPARSE_PACK_HIP = (
+    torch.version.hip is not None
+    and os.environ.get("SGLANG_OPT_DFLASH_SPARSE_PACK_HIP", "0") == "1"
+)
+_EXACT_WIDTH = bool(int(os.environ.get("SGLANG_MUSE_GLUE_FOLD", "0")) & 64)
+_PACK_HIP_SRC = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "dflash_sparse_pack.hip"
+)
+_PACK_HIP_ARCHS = ("gfx1250",)  # the kernel is wave32; measured on MI455X only
+_PACK_HIP_THREADS = 1024  # kThreads in dflash_sparse_pack.hip
+_PACK_HIP_MAX_CPT = 32  # kMaxCpt
+# HipKernel once built; False after a build or load failure (the torch.topk path then serves).
+_pack_hip_kernel = None
+
+
+class _PackHipArgs(ctypes.Structure):
+    _fields_ = [("logits", ctypes.c_void_p), ("out", ctypes.c_void_p)] + [
+        (n, ctypes.c_int32)
+        for n in ("n_cols", "row_stride", "col_offset", "w", "cpt", "pad")
+    ]
+
 
 def shard_topk_width(max_top_k: int) -> int:
     """Per-shard top-k width. The 16 extra slots keep logits tied with the k-th one,
     common with bf16 logits; the merge keeps the lowest ids among ties, a valid
-    exactly-k truncation whose tied ids may differ from torch.topk's."""
-    return triton.next_power_of_2(max_top_k + 16)
+    exactly-k truncation whose tied ids may differ from torch.topk's.
+    SGLANG_MUSE_GLUE_FOLD & 64 (the HIP pack only: it takes the lowest ids among ties itself): no extra slots."""
+    return triton.next_power_of_2(max_top_k + (0 if _EXACT_WIDTH and _SPARSE_PACK_HIP else 16))
 
 
 @triton.jit
@@ -236,16 +265,84 @@ def _sparse_chain_accept_kernel(
     tl.store(bonus_ptr + pid, final_token.to(tl.int64))
 
 
+def _pack_hip_cpt(logits_shard: torch.Tensor, w: int) -> int:
+    """Columns per lane for dflash_sparse_pack.hip, or 0 where its layout does not fit."""
+    rows, n_cols = logits_shard.shape
+    cpt = -(-triton.cdiv(n_cols, _PACK_HIP_THREADS) // 4) * 4
+    fits = (
+        0 < rows
+        and w <= n_cols
+        and n_cols % 4 == 0
+        and logits_shard.stride(0) % 4 == 0
+        and logits_shard.data_ptr() % 16 == 0
+        and cpt <= _PACK_HIP_MAX_CPT
+        # At least w lanes own a column: the kernel's threshold comes from the lane maxima.
+        and triton.cdiv(n_cols, cpt) >= w
+    )
+    return cpt if fits else 0
+
+
+def _pack_hip():
+    """The built HipKernel, or None (other arch, build failure, or first use under graph capture)."""
+    global _pack_hip_kernel
+    if _pack_hip_kernel is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.jit.utils.hipcc import HipKernel, build_hip_module
+
+        arch = current_arch().hip.gcn_arch
+        if arch not in _PACK_HIP_ARCHS:
+            _pack_hip_kernel = False
+            logger.warning(
+                "DFLASH sparse pack HIP kernel disabled: %s is not wave32 gfx1250", arch
+            )
+            return None
+        try:
+            mod = build_hip_module(_PACK_HIP_SRC, "sglang_dflash_sparse_pack_", arch)
+            _pack_hip_kernel = HipKernel(mod, "dflash_sparse_pack_topk")
+        except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
+            _pack_hip_kernel = False
+            detail = e.stderr if isinstance(e, subprocess.CalledProcessError) else e
+            logger.warning("DFLASH sparse pack HIP kernel disabled: %s", detail)
+            return None
+        logger.info(
+            "DFLASH sparse pack: HIP top-k kernel built for %s (one launch per verify step)",
+            arch,
+        )
+    return _pack_hip_kernel or None
+
+
 def pack_shard_topk(
     logits_shard: torch.Tensor, *, max_top_k: int, col_offset: int
 ) -> torch.Tensor:
     """``[rows, 2W]`` int32 of the top ``shard_topk_width(max_top_k)`` raw logits of
     a contiguous fp32 vocab shard: their float bits, then their global ids."""
     assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
-    rows = logits_shard.shape[0]
+    rows, n_cols = logits_shard.shape
     w = shard_topk_width(max_top_k)
-    vals, ids = radix_topk(logits_shard, w, sorted=False)
     out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
+    cpt = _pack_hip_cpt(logits_shard, w) if _SPARSE_PACK_HIP else 0
+    kernel = _pack_hip() if cpt else None
+    if kernel is not None:
+        args = _PackHipArgs(
+            logits_shard.data_ptr(),
+            out.data_ptr(),
+            n_cols,
+            logits_shard.stride(0),
+            col_offset,
+            w,
+            cpt,
+            0,
+        )
+        kernel.launch(
+            rows,
+            args,
+            torch.cuda.current_stream(logits_shard.device).cuda_stream,
+            block=_PACK_HIP_THREADS,
+        )
+        return out
+    vals, ids = radix_topk(logits_shard, w, sorted=False)
     _pack_shard_topk_kernel[(rows,)](
         vals,
         ids,

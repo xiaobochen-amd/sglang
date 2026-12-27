@@ -92,6 +92,13 @@ _is_gfx115 = _is_hip and is_gfx115_supported()
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
 _skip_aiter_unquant = False
+if _is_hip and _use_aiter:
+    from sglang.kernels.ops.gemm import gfx1250_decode_gemm as _gfx1250_decode_gemm
+
+    if not _gfx1250_decode_gemm.ENABLED:
+        _gfx1250_decode_gemm = None
+else:
+    _gfx1250_decode_gemm = None
 
 
 def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
@@ -132,9 +139,9 @@ if _rowmajor_ok:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         flydsl_gemm,
         flydsl_gemm_applies,
+        linear_rowmajor_applies,
         prepare_tiled_weight,
         rowmajor_gemm,
-        rowmajor_gemm_applies,
         tiled_gemm,
         tiled_gemm_applies,
     )
@@ -1191,6 +1198,11 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if _gfx1250_decode_gemm is not None and bias is None and not _skip_aiter_unquant:
+            # gfx1250 decode widths (<= 16 rows): per-shape tuned AITER kernel when the shape is in the table.
+            y = _gfx1250_decode_gemm.mm(x, layer.weight, x.dtype)
+            if y is not None:
+                return y
         # _skip_aiter_unquant marks deterministic mode; the TLX plan also varies with M.
         if (
             _use_tlx_gemm
@@ -1203,7 +1215,7 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
-            and rowmajor_gemm_applies(x, layer.weight)
+            and linear_rowmajor_applies(x, layer.weight)
         ):
             return rowmajor_gemm(x, layer.weight)
         tiled = getattr(layer, "small_m_tiled_weight", None)

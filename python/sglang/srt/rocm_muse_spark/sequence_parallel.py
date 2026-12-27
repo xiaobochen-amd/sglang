@@ -36,6 +36,7 @@ import triton.language as tl
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_into,
+    is_gfx1250,
     is_wmma_weight,
     preshuffle_weight,
     quantize_head_rows_fp8,
@@ -532,6 +533,36 @@ def scatter_routed_mx(
     return payload, scale
 
 
+def unpack_routed_side(
+    gathered: torch.Tensor,
+    ids: torch.Tensor,
+    scores: torch.Tensor,
+    count: torch.Tensor | None,
+    local_experts: tuple[int, int] | None,
+    idw: int,
+    scw: int,
+    k: int,
+) -> torch.Tensor | None:
+    """The routing words of ``sp_gather_routed_mx(mx=True)`` rows into ``ids`` / ``scores`` (``count``: adds their
+    routes, int32 ids only); returns the rank-local ids when ``local_experts`` = (first, count) is given (int32 ids
+    only), else None."""
+    rows = gathered.shape[0]
+    local = (
+        torch.empty_like(ids)
+        if local_experts is not None and ids.dtype == torch.int32
+        else None
+    )
+    has_count = count is not None and ids.dtype == torch.int32
+    first, num = local_experts if local is not None else (0, 0)
+    br = 16
+    _routed_side_unpack_kernel[(triton.cdiv(rows, br),)](
+        gathered, ids.view(torch.int32), scores.view(torch.int32), count if has_count else ids,
+        ids if local is None else local, rows, first, num, k, idw, scw, has_count, local is not None, br,
+        num_warps=4,
+    )  # fmt: skip
+    return local
+
+
 def sp_gather_routed_mx(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -542,6 +573,7 @@ def sp_gather_routed_mx(
     mx: bool = False,
     norm: tuple[torch.Tensor, float] | None = None,
     local_experts: tuple[int, int] | None = None,
+    defer_side: bool = False,
 ) -> tuple[torch.Tensor | tuple, torch.Tensor, torch.Tensor]:
     """``sp_gather_routed`` with the expert input rows sent as MXFP8 under aiter's own MoE input-quant rule and
     widened back to BF16 on arrival (exact): the experts quantize them to the same values, at half the BF16 bytes,
@@ -550,7 +582,10 @@ def sp_gather_routed_mx(
     travelled and only the routing is unpacked; the first return is then (rows int32 [rows, width], id words,
     score words per row, rank-local ids or None), for ``scatter_routed_mx``; ``local_experts`` = (first, count) of
     this rank's experts asks for the local ids (int32 ids only). ``norm`` =
-    (BF16 weight, eps): ``x`` is the pre-norm row and the pack applies that RMSNorm (no separate norm pass)."""
+    (BF16 weight, eps): ``x`` is the pre-norm row and the pack applies that RMSNorm (no separate norm pass).
+    ``defer_side`` (``mx``): the routing words stay packed too; the returned ids / scores are filled (and ``count``
+    added to) by ``mxfp4_moe.run_gfx1250_a8w4``, whose MoE glue launch unpacks them, and the first return carries
+    a fifth item (count, local_experts) for it."""
     n, k = x.shape
     idw = topk_ids[0].numel() * topk_ids.element_size() // 4
     scw = topk_scores[0].numel() * topk_scores.element_size() // 4
@@ -571,18 +606,11 @@ def sp_gather_routed_mx(
     )
     has_count = count is not None and topk_ids.dtype == torch.int32
     if mx:
-        local = (
-            torch.empty_like(ids)
-            if local_experts is not None and topk_ids.dtype == torch.int32
-            else None
+        if defer_side:
+            return (gathered, idw, scw, None, (count if has_count else None, local_experts)), ids, scores
+        local = unpack_routed_side(
+            gathered, ids, scores, count if has_count else None, local_experts, idw, scw, k
         )
-        first, num = local_experts if local is not None else (0, 0)
-        br = 16
-        _routed_side_unpack_kernel[(triton.cdiv(rows, br),)](
-            gathered, ids.view(torch.int32), scores.view(torch.int32), count if has_count else ids,
-            ids if local is None else local, rows, first, num, k, idw, scw, has_count, local is not None, br,
-            num_warps=4,
-        )  # fmt: skip
         return (gathered, idw, scw, local), ids, scores
     out = torch.empty((rows, k), dtype=torch.bfloat16, device=x.device)
     _routed_mx_unpack_kernel[(rows,)](
@@ -684,7 +712,12 @@ def _ulysses_fp8_weight(weight: torch.Tensor, wmma: bool = False):
     fp8_weight = quantize_weight(weight)
     if wmma:
         return wmma_weight(fp8_weight)
-    return preshuffle_weight(fp8_weight) if _ULYSSES_FP8_PRESHUFFLE else fp8_weight
+    # gfx1250 has only the WMMA preshuffle a8w8 GEMM (no CK a8w8): always the preshuffle layout there
+    return (
+        preshuffle_weight(fp8_weight)
+        if _ULYSSES_FP8_PRESHUFFLE or is_gfx1250()
+        else fp8_weight
+    )
 
 
 def ulysses_prepared(attention) -> bool:

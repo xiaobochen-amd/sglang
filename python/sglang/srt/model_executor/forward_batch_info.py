@@ -28,6 +28,7 @@ ScheduleBatch -> ForwardBatch
 from __future__ import annotations
 
 import hashlib
+import os
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -77,6 +78,7 @@ from sglang.srt.runtime_context import (
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.utils.muse_glue import GLUE_CONST, const_scalar
 from sglang.srt.utils import (
     is_cpu,
     is_hip,
@@ -115,6 +117,7 @@ _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_MUSE_NO_DEAD_EVENTS = os.environ.get("SGLANG_MUSE_NO_DEAD_EVENTS", "0") == "1"
 
 
 def _build_forward_token_modalities(
@@ -1541,6 +1544,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 self.global_num_token_non_padded = _host_ints_to_device(
                     [num_tokens], torch.int32, device
                 ).squeeze(0)
+            elif _MUSE_NO_DEAD_EVENTS:
+                # A fill launch, not a pinned H2D: the host allocator's event record after the copy is a ~3 us GPU
+                # bubble on gfx1250 (SGLANG_MUSE_NO_DEAD_EVENTS).
+                self.global_num_token_non_padded = (
+                    const_scalar(num_tokens, torch.int32, device)
+                    if GLUE_CONST
+                    else torch.full((), num_tokens, dtype=torch.int32, device=device)
+                )
             else:
                 self.global_num_token_non_padded = torch.tensor(
                     num_tokens,

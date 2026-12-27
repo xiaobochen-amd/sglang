@@ -361,6 +361,9 @@ PVQK_LAG = 2
 # the back edge, instead of at the top of the body that consumes them. Clamped to
 # num_prefetch; 0 restores the un-carried head. Costs 4 VGPR per carried load.
 PVQK_HEAD_CARRY = 20
+# Contiguous K/V (the varlen and batched layouts): 0 is 1-4% faster at 16K new tokens over 100K-250K cached (D 64, FP8;
+# bitwise; fewer VGPR-MSB switches in the masked loops). The paged layout keeps PVQK_HEAD_CARRY.
+PVQK_HEAD_CARRY_CONTIGUOUS = 0
 # aiter #9737 measured a depth of 32 as 1.5 % faster than 24 at 8 bit and head dim 64; ``p_codes`` builds have the
 # registers for it (their P never exists as f32).
 PVQK_RING_P_CODES = 32
@@ -680,6 +683,11 @@ def _softmax(
         for p_flat in p_flat_list
     ]
 
+    # Fence: without it the scheduler threads the sum tree's v_pk_add_f32 into the exp run as each exp retires,
+    # and every TRANS->VALU switch costs a v_nop / s_delay_alu (plus VGPR-MSB churn): ~20 v_nop, ~30 s_delay_alu
+    # and ~40 s_set_vgpr_msb per tile. A pure exp run then a pure add run is bitwise the same and 5-8% faster on
+    # the Muse prefill shapes (16K new over 100K-250K).
+    rocdl.sched_barrier(0)
     # ---- Row sum: interleaved balanced sum-trees. fadd_t drops reassoc so LLVM's
     # Reassociate does not re-linearize the tree into a serial chain. ----
     # Row sums on 2-vectors (v_pk_add_f32); the two halves combine at the end.
@@ -1564,7 +1572,13 @@ def _attention_core_multi_kv_tiles(
     # consumed after the barrier -- within one body, nothing to carry.
     # The carry is issued a body early, where only V is resident, so it cannot run past V.
     _num_head_carry = (
-        0 if _is_lagging_softmax else min(PVQK_HEAD_CARRY, _num_prefetch, _num_vld)
+        0
+        if _is_lagging_softmax
+        else min(
+            PVQK_HEAD_CARRY_CONTIGUOUS if paged is None else PVQK_HEAD_CARRY,
+            _num_prefetch,
+            _num_vld,
+        )
     )
     assert _num_head_carry <= _num_vld, "carried head must be V loads only"
     _head_carry_idx = len(_init)
@@ -2348,6 +2362,7 @@ def _store_o_lse(
     lse_num_records_bytes,
     stride_lse_seq,
     stride_lse_head,
+    o_f32=False,
 ):
     """Normalize, stage and store O (and optionally LSE) for this wave's num_q_tiles q-tiles.
 
@@ -2368,6 +2383,34 @@ def _store_o_lse(
             inv_denom = inv_denom * v_descale
         inv_denom_vec = fx.Vector.from_elements([inv_denom], fx.Float32).broadcast_to(8)
         o_norm = [o_final[d_tile_idx] * inv_denom_vec for d_tile_idx in range(d_tiles)]
+        if o_f32:
+            # FP32 O (split-KV partials): each lane holds 8 consecutive d of its own packed row
+            # (d = d_tile*16 + (lane//16)*8 + si), stored straight from VGPRs as two b128.
+            o_rsrc = buffer_ops.create_buffer_resource(
+                ptr_O,
+                num_records_bytes=fx.Int64(q_start + q_len) * fx.Int64(stride_o_seq) * fx.Int64(4),
+            )
+            seq = seq_idx[q_tile_idx]
+            live = seq < q_len
+            base = (
+                (q_start + seq) * stride_o_seq
+                + q_head_idx[q_tile_idx] * stride_o_head
+                + (lane_idx // fx.Int32(WMMA_M)) * fx.Int32(8)
+            )
+            for d_tile_idx in range(d_tiles):
+                v = o_norm[d_tile_idx]
+                for half in range(2):
+                    off = base + fx.Int32(d_tile_idx * WMMA_M + half * 4)
+                    buffer_ops.buffer_store(
+                        fx.Vector.from_elements(
+                            [fx.Float32(v[half * 4 + i]) for i in range(4)], fx.Float32
+                        ),
+                        o_rsrc,
+                        live.select(off * fx.Int32(4), fx.Int32(0x7FFFFFFF)),
+                        mask=None,
+                        offset_is_bytes=True,
+                    )
+            continue
         if q_tile_idx > 0:
             rocdl.s_wait_dscnt(0)  # drain prev q-tile's O ring/DS ops before reuse
         o_mgr.store_o_to_vram(
@@ -2475,6 +2518,7 @@ def _attention_epilogue(
     lse_num_records_bytes,
     q_start,
     q_len,
+    o_f32=False,
 ):
     """The O/LSE tail, traced once per build instead of once per warp type.
 
@@ -2535,6 +2579,7 @@ def _attention_epilogue(
         lse_num_records_bytes=lse_num_records_bytes,
         stride_lse_seq=stride_lse_seq,
         stride_lse_head=stride_lse_head,
+        o_f32=o_f32,
     )
 
 
@@ -2672,6 +2717,7 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     page_size: int | None = None,
     p_codes: bool = False,
     listed: bool = False,
+    o_f32: bool = False,
 ):
     """Build the m32x8 device kernel for a given layout ("thd" varlen or "bshd" batched)
     plus config; every parameter here is compile-time and baked into the trace.
@@ -2719,6 +2765,8 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
     HAS_SINK = bool(has_sink)
     GQA_RATIO = int(gqa_ratio)
     NUM_Q_TILES = int(num_q_tiles_per_wave)
+    O_F32 = bool(o_f32)
+    assert not O_F32 or layout == "thd", "FP32 O is a varlen (split-KV partial) option"
     P_CODES = bool(p_codes)
     LISTED = bool(listed)
     assert not LISTED or layout == "paged", "listed: paged layout only"
@@ -2990,13 +3038,12 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                 _softmax_scale = softmax_scale
                 _v_descale = None
 
-            # An empty batch must not enter the core: kv_len==0 would write O/0 = NaN.
-            # Nor a tile past this batch's queries: grid.x is sized by max_seqlen_q, so a
-            # shorter sequence's trailing tiles own no packed row. They would stream the
-            # whole KV band with every row masked and store nothing. The condition is
-            # uniform across the workgroup's waves, so they skip together.
+            # The grid is sized for max_seqlen_q, so in a ragged batch a short sequence
+            # leaves whole WGs past its end with no row to compute or store; without this
+            # guard each such WG still streams its sequence's whole KV band.
             first_row = _m_tile_idx() * fx.Int32(_block_m(NUM_Q_TILES))
             tile_has_rows = first_row < q_len * fx.Int32(GQA_RATIO)
+            # An empty batch must not enter the core: kv_len==0 would write O/0 = NaN.
             if (q_len > fx.Int32(0)) & (kv_len > fx.Int32(0)) & tile_has_rows:
                 _core_kwargs = {
                     "qk_hdim": QK_HDIM,
@@ -3080,9 +3127,10 @@ def build_fmha_fwd_prefill_a8w8_m32x8(
                     epi_state=_epi_state_out,
                     rendezvous=not ONE_KV_TILE,
                     warp_idx=warp_idx,
+                    o_f32=O_F32,
                     **{k: _core_kwargs[k] for k in _EPILOGUE_KEYS},
                 )
-            elif (q_len > fx.Int32(0)) & tile_has_rows:
+            elif (q_len > fx.Int32(0)) & tile_has_rows:  # (BF16 zeros: FP32-O callers never pass empty KV ranges)
                 # Cross-attention tail: q_len>0 but kv_len==0 -> O=0, LSE=-inf (or sink).
                 # A tile past the queries has no row to fill, so it skips this too.
                 _zero_fill_attention(
@@ -3270,6 +3318,7 @@ def _ensure_thd_kernel(
     q_dtype_str: str = DEFAULT_DTYPE,
     kv_dtype_str: str = DEFAULT_DTYPE,
     num_q_tiles_per_wave: int = WMMA_ROW_PER_WAVE,
+    o_f32: bool = False,
 ):
     key = (
         "thd",
@@ -3285,11 +3334,13 @@ def _ensure_thd_kernel(
         str(kv_dtype_str),
         int(num_q_tiles_per_wave),
         bool(one_kv_tile),
+        bool(o_f32),
     )
     if key in _launch_fns:
         return
     kernel = build_fmha_fwd_prefill_a8w8_m32x8(
         layout="thd",
+        o_f32=o_f32,
         qk_hdim=qk_hdim,
         v_hdim=v_hdim,
         mask_left=mask_left,
@@ -3856,6 +3907,8 @@ def flash_attn_varlen_a8w8_m32x8(
     num_q_tiles_per_wave = int(num_q_tiles_per_wave)
 
     one_kv_tile = _pick_one_kv_tile(max_seqlen_k, qk_hdim, v_hdim, kv_dtype_str)
+    o_f32 = out.dtype == torch.float32
+    assert o_f32 or out.dtype == TORCH_O_DTYPE, f"out must be bf16 or fp32, got {out.dtype}"
 
     _ensure_thd_kernel(
         mask_left,
@@ -3870,6 +3923,7 @@ def flash_attn_varlen_a8w8_m32x8(
         q_dtype_str=q_dtype_str,
         kv_dtype_str=kv_dtype_str,
         num_q_tiles_per_wave=num_q_tiles_per_wave,
+        o_f32=o_f32,
     )
 
     _run_compiled(
@@ -3888,6 +3942,7 @@ def flash_attn_varlen_a8w8_m32x8(
                 kv_dtype_str,
                 num_q_tiles_per_wave,
                 one_kv_tile,
+                o_f32,
             )
         ],
         out,

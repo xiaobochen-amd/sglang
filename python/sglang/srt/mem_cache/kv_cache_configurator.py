@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
+    HeadMajorMHATokenToKVPool,
     HybridLinearKVPool,
     HybridReqToTokenPool,
     KVCache,
@@ -3123,6 +3124,10 @@ class KVCacheConfigurator:
             # Passed only when set, so a custom hybrid_pool_class needs to
             # accept it only when it supports the flag.
             kwargs["swa_dtype"] = swa_dtype
+        if self._use_head_major_full_kv(
+            swa_pool_class=swa_pool_class, hybrid_pool_class=hybrid_pool_class
+        ):
+            kwargs["full_kv_pool_class"] = HeadMajorMHATokenToKVPool
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
         # The draft SWA ring must cover the target allocator's full token capacity.
@@ -3150,6 +3155,20 @@ class KVCacheConfigurator:
             **kwargs,
         )
         return token_to_kv_pool
+
+    def _use_head_major_full_kv(
+        self, *, swa_pool_class: type, hybrid_pool_class: Optional[type]
+    ) -> bool:
+        """Whether the target's full-attention sub-pool is head-major
+        (SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE); a draft keeps its own NHD pool."""
+        if self.is_draft_worker or not envs.SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE.get():
+            return False
+        if swa_pool_class is not MHATokenToKVPool or hybrid_pool_class is not None:
+            raise ValueError(
+                "SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE needs the plain MHA SWA composite; "
+                f"got sub-pool {swa_pool_class.__name__}, composite {hybrid_pool_class}"
+            )
+        return True
 
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
         from sglang.srt.configs.model_config import (

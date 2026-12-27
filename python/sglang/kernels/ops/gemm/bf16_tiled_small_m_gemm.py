@@ -16,6 +16,9 @@ the MoE unpooler [8192, 4096] (16.6 vs 19.7 at 64, 20.7 vs 26.3 at 96), the TP4 
 (23.4 us with the sum; one GEMM in place of the pooler and the FP32 router GEMV).
 """
 
+import os
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -138,7 +141,9 @@ _GFX1250_ROW_MAJOR = {
     (8192, 1024, 64): (128, 256, 1, 4, 3),
     (8192, 1024, 128): (128, 128, 1, 4, 3),
     # DFlash draft shapes (attention [2560, 8192], down [8192, 7168], gate_up [14336, 8192]); the down projection
-    # at 128 rows stays on hipBLASLt.
+    # at 128 rows stays on hipBLASLt. The nn.Linear calls up to 64 rows see LINEAR_SKIP_ROW_MAJOR below; [2560, 8192]
+    # also serves the TP4 stacked K/V of the 5 draft layers (fused_kv_materialize's context projection, whose
+    # norm/RoPE kernel sums these partials).
     (2560, 8192, 16): (64, 128, 8, 4, 3),
     (2560, 8192, 32): (64, 256, 4, 8, 3),
     (2560, 8192, 64): (128, 256, 4, 4, 3),
@@ -171,6 +176,31 @@ _GFX1250_ROW_MAJOR_ROT = {
     (4608, 8192, 64): 0,
     (4608, 8192, 128): 0,
 }
+# TP4 fc slice [2048, 40960] of the DFlash draft context projection (SGLANG_MUSE_FC_TP4_ROWMAJOR, default off; graph
+# us vs hipBLASLt on MI455X: 14.2 vs 27.6 at 8 rows, 15.0 vs 27.8 at 16, 16.4 vs 28.5 at 32, 21.3 vs 33.8 at 64).
+if os.environ.get("SGLANG_MUSE_FC_TP4_ROWMAJOR", "0") == "1":
+    _GFX1250_ROW_MAJOR.update(
+        {
+            (2048, 40960, 16): (64, 256, 16, 4, 3),
+            (2048, 40960, 32): (64, 256, 16, 4, 3),
+            (2048, 40960, 64): (128, 128, 16, 4, 3),
+        }
+    )
+# gfx1250: the DFlash draft QKV [2560, 8192], MLP down [8192, 7168] and gate/up [14336, 8192] up to 64 rows leave the
+# row-major path (neither the gfx950 launches above nor gfx1250 retunes of them) for the layer's next choice, aiter's
+# tgemm (gluon a16w16), which beats both at every M 8..64 (us per call, cold weights, one HIP graph per call, the
+# gfx1250 retune -> tgemm: gate_up 31.0 -> 18.3 at 8 rows, 32.5 -> 20.7 at 32, 35.4 -> 27.2 at 64; down 16.9 -> 9.7,
+# 16.8 -> 11.0, 28.5 -> 14.5; QKV 8.3 -> 7.1, 9.6 -> 9.4, 13.8 -> 11.8).
+# The skip applies to nn.Linear call sites only (linear_rowmajor_applies, UnquantizedLinearMethod), and not where a
+# FlyDSL launch is tuned for the shape (tp4_flydsl_launches_gfx1250), which the row-major path runs: the draft QKV shares
+# its [2560, 8192] shape with the stacked K/V context projection, which keeps its row-major launch (on
+# hipBLASLt instead it took 15.1 + 3.0 us vs 6.4 us per decode cycle and lost the split-K sum fold).
+_GFX1250_TGEMM = frozenset(
+    (n, k, bm)
+    for n, k in ((2560, 8192), (8192, 7168), (14336, 8192))
+    for bm in (16, 32, 64)
+)
+LINEAR_SKIP_ROW_MAJOR: frozenset = frozenset()
 # gfx1250: aiter's FlyDSL a16w16 GEMM (TDM pipeline, split-K summed in-kernel in a fixed order) where it beats the
 # incumbent, (N, K, BM) -> (out dtype, launch): the joint router / pooler [4608, 8192] with an FP32 output at 16 rows
 # (one split for the epilogue to sum instead of eight), the unpooler [8192, 4096] at 16 rows, and the DFlash
@@ -271,6 +301,7 @@ try:
         # The TP4 attention O projection [8192, 2048] at 65..128 rows runs faster on aiter's tgemm (6.1-7.3 us)
         # than on this kernel (9.8 us at its best launch, 11.5 us at the MI355X one), so that bucket leaves the table.
         ROW_MAJOR.pop((8192, 2048, 128), None)
+        LINEAR_SKIP_ROW_MAJOR = _GFX1250_TGEMM
         FLYDSL.update(_GFX1250_FLYDSL)
         FLYDSL_ROWS.update(_GFX1250_FLYDSL_ROWS)
 except Exception:
@@ -463,6 +494,15 @@ def _flydsl_entry(m: int, n: int, k: int):
     return FLYDSL.get((n, k, _bm(m)))
 
 
+def linear_rowmajor_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    """rowmajor_gemm_applies for an nn.Linear call site: also off where the layer's next choice wins
+    (LINEAR_SKIP_ROW_MAJOR), unless ``rowmajor_gemm`` runs a tuned FlyDSL launch there."""
+    return rowmajor_gemm_applies(x, weight) and (
+        (*weight.shape, _bm(x.shape[0])) not in LINEAR_SKIP_ROW_MAJOR
+        or flydsl_gemm_applies(x, weight, torch.bfloat16)
+    )
+
+
 def flydsl_gemm_applies(
     x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype
 ) -> bool:
@@ -495,15 +535,21 @@ def rowmajor_gemm_split_k(x: torch.Tensor, weight: torch.Tensor) -> int:
     return rowmajor_gemm_partials_split(x.shape[0], *weight.shape)
 
 
-def rowmajor_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``."""
+def rowmajor_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``; with ``out`` (a contiguous BF16 ``[m, n]``)
+    the split-K sum writes there (same kernels, same bits)."""
+    if out is not None:
+        assert out.shape == (x.shape[0], weight.shape[0]) and out.dtype == torch.bfloat16 and out.is_contiguous()
     if rowmajor_gemm_split_k(x, weight) == 0:
-        return flydsl_gemm(x, weight)
+        y = flydsl_gemm(x, weight)
+        return y if out is None else out.copy_(y)
     p = rowmajor_gemm_partials(x, weight)
     if p.dtype == torch.bfloat16:
-        return p
+        return p if out is None else out.copy_(p)
     m, n = p.shape[1:]
-    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16) if out is None else out
     b, w = _sum_block(m * n)
     _sum_partials[(triton.cdiv(m * n, b),)](p, y, m * n, p.shape[0], b, num_warps=w)
     return y

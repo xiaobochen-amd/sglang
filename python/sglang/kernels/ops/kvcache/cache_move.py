@@ -164,6 +164,111 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
 
 
+@triton.jit(do_not_specialize=["words_tag"])
+def set_kv_buffer_prefix_valid_tiled_fp8_layers(
+    src_k_ptr,
+    src_v_ptr,
+    dst_k_ptr,
+    dst_v_ptr,
+    layer_ptrs_ptr,
+    loc_2d_ptr,
+    commit_len_ptr,
+    k_scale,
+    v_scale,
+    src_k_row_stride,
+    src_v_row_stride,
+    dst_k_row_stride,
+    dst_v_row_stride,
+    block_size,
+    words_src_ptr,  # (HAS_WORDS) host_words' int64 region
+    words_dst_ptr,  # (HAS_WORDS) its pinned host slot
+    words_n,
+    words_tag,
+    N_LAYERS: tl.constexpr,
+    TILES: tl.constexpr,
+    ROW_ELEMS: tl.constexpr,
+    ELEMS_PER_TILE: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    PAGE: tl.constexpr = 1,
+    HEAD_ELEMS: tl.constexpr = 1,
+    HAS_WORDS: tl.constexpr = False,
+):
+    """``set_kv_buffer_prefix_valid_tiled_fp8`` (host-scalar scales) for N_LAYERS layers in one launch: grid axis 2
+    is layer * TILES + tile; ``layer_ptrs_ptr`` [4, N_LAYERS] int64 holds each layer's src K / src V / dst K / dst V
+    address (16-byte aligned). The four layer-0 tensors only give the element types: offsets from a pointer argument
+    must stay inside that tensor (the AMD backend marks arguments under 2 GB with ``tt.pointer_range = 32``), so the
+    per-layer bases are absolute addresses, as in ``copy_all_layer_kv_cache_tiled``. Same per-element arithmetic."""
+    bid = tl.program_id(0)
+    row = tl.program_id(1)
+    lt = tl.program_id(2)
+    layer = lt // TILES
+    tid = lt % TILES
+
+    if HAS_WORDS:
+        # one extra grid slice (lt == N_LAYERS * TILES): its first program runs _host_words_kernel's stores
+        if lt == N_LAYERS * TILES:
+            if bid == 0 and row == 0:
+                wi = tl.arange(0, 16)
+                wm = wi < words_n
+                wv = tl.load(words_src_ptr + wi, mask=wm, other=0) & 0xFFFFFFFF
+                tl.store(words_dst_ptr + wi, (words_tag.to(tl.int64) << 32) | wv, mask=wm)
+            return
+
+    commit_len = tl.load(commit_len_ptr + bid)
+    if row >= commit_len:
+        return
+
+    src_k_ptr = tl.cast(
+        tl.multiple_of(tl.load(layer_ptrs_ptr + layer), 16),
+        tl.pointer_type(src_k_ptr.dtype.element_ty),
+    )
+    src_v_ptr = tl.cast(
+        tl.multiple_of(tl.load(layer_ptrs_ptr + N_LAYERS + layer), 16),
+        tl.pointer_type(src_v_ptr.dtype.element_ty),
+    )
+    dst_k_ptr = tl.cast(
+        tl.multiple_of(tl.load(layer_ptrs_ptr + 2 * N_LAYERS + layer), 16),
+        tl.pointer_type(dst_k_ptr.dtype.element_ty),
+    )
+    dst_v_ptr = tl.cast(
+        tl.multiple_of(tl.load(layer_ptrs_ptr + 3 * N_LAYERS + layer), 16),
+        tl.pointer_type(dst_v_ptr.dtype.element_ty),
+    )
+
+    elem_off = tid * ELEMS_PER_TILE + tl.arange(0, ELEMS_PER_TILE)
+    mask_elem = elem_off < ROW_ELEMS
+
+    loc = tl.load(loc_2d_ptr + bid * block_size + row)
+    src_row = bid * block_size + row
+
+    dst_off = (
+        (elem_off // HEAD_ELEMS) * (PAGE * HEAD_ELEMS)
+        + elem_off % HEAD_ELEMS
+        + (loc % PAGE) * HEAD_ELEMS
+    )
+    loc = loc // PAGE
+
+    src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + elem_off
+    src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + elem_off
+    dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
+    dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
+
+    k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0).to(tl.float32)
+    k_val = k_val * tl.div_rn(1.0, k_scale)
+    k_val = k_val.to(src_k_ptr.dtype.element_ty)
+    k_val = _saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
+    k_val = k_val.to(dst_k_ptr.dtype.element_ty)
+
+    v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0).to(tl.float32)
+    v_val = v_val * tl.div_rn(1.0, v_scale)
+    v_val = v_val.to(src_v_ptr.dtype.element_ty)
+    v_val = _saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
+    v_val = v_val.to(dst_v_ptr.dtype.element_ty)
+
+    tl.store(dst_k_row_ptr, k_val, mask=mask_elem)
+    tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
+
+
 @triton.jit
 def copy_all_layer_kv_cache_tiled(
     data_ptrs,

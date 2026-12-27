@@ -726,6 +726,9 @@ class Envs:
     # HND KV layout folds (page, head) into one paged index for per-kv-head sparse
     # page tables (DP attn); paged backends like trtllm_mha consume it directly.
     SGLANG_USE_HND_KVCACHE = EnvBool(False)
+    # Hybrid SWA targets: full-attention K/V stored head-major ([heads][slots][dim]),
+    # seen as strided [slots, heads, dim] views; NHD's bytes. Unrelated to HND above.
+    SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE = EnvBool(False)
     # --enable-kv-cache-sharding: allocate single-node prefix gather scratch
     # with PyTorch symmetric memory and gather it on copy engines through its
     # CUDA multicast mapping (MulticastAllGather). Without multicast the
@@ -962,6 +965,15 @@ class Envs:
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns
     # instead, for an Engine used as a Python API.
     SGLANG_BLOCK_NONZERO_RANK_CHILDREN = EnvBool(True)
+    # node_rank >= 1 supervisor (multi-node TP; a per-node supervisor): the launcher watches node 0's dist-init
+    # TCPStore and, once node 0 is gone (POLL_S apart, MISSES failed probes in a row) or SIGTERM_GRACE_S after its own
+    # SIGTERM, sends ONE SIGTERM to each of this node's schedulers, waits EXIT_WAIT_S and never sends SIGKILL.
+    # Off: node_rank >= 1 waits for rank 0's ShutdownReq only (the orchestrator is the backstop).
+    SGLANG_FOLLOWER_SUPERVISOR = EnvBool(False)
+    SGLANG_FOLLOWER_SUPERVISOR_POLL_S = EnvFloat(5.0)
+    SGLANG_FOLLOWER_SUPERVISOR_MISSES = EnvInt(3)
+    SGLANG_FOLLOWER_SUPERVISOR_SIGTERM_GRACE_S = EnvFloat(180.0)
+    SGLANG_FOLLOWER_SUPERVISOR_EXIT_WAIT_S = EnvFloat(60.0)
     # Comma-separated bundle indices for Ray Custom PG mode (e.g., "0,1,2,7").
     SGLANG_RAY_BUNDLE_INDICES = EnvStr("")
     # Override the distributed init method used by torch.distributed.init_process_group.
@@ -2281,6 +2293,11 @@ class Envs:
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
+    # With several tokenizer workers, encode a long chat prompt in the worker that
+    # owns its conversation, so its turns share one segment cache.
+    SGLANG_ENABLE_STICKY_PROMPT_ENCODE = EnvBool(True)
+    # Log each chat request's prompt render + encode time (host side, one line a request).
+    SGLANG_LOG_CHAT_PROMPT_ENCODE = EnvBool(False)
     SGLANG_REQUEST_STATE_WAIT_TIMEOUT = EnvInt(4)
     SGLANG_DEFAULT_THINKING = EnvBool(False)
 

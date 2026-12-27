@@ -91,6 +91,9 @@ def reshape_and_cache_flash(
     if slot_idx < 0:
         return
 
+    # 64-bit slot / head math: a head-major pool's head stride is slots * D, so head * stride passes 2^31 above
+    # ~11.2M slots (2^31 / (3 * 64)); same addresses below that, so bitwise.
+    slot_idx = slot_idx.to(tl.int64)
     block_idx = slot_idx // block_size
     block_offset = slot_idx % block_size
 
@@ -134,17 +137,31 @@ def reshape_and_cache_flash(
     tgt_k = (
         block_idx * block_stride
         + block_offset * cache_token_stride
-        + head_idx[:, None] * cache_head_stride
+        + head_idx[:, None].to(tl.int64) * cache_head_stride
         + dim_idx[None, :]
     )
     tgt_v = (
         block_idx * value_block_stride
         + block_offset * value_cache_token_stride
-        + head_idx[:, None] * value_cache_head_stride
+        + head_idx[:, None].to(tl.int64) * value_cache_head_stride
         + dim_idx[None, :]
     )
     tl.store(key_cache_ptr + tgt_k, k, mask=mask)
     tl.store(value_cache_ptr + tgt_v, v, mask=mask)
+
+
+def _check_int32_source_offsets(key, value):
+    # The kernel's source element offset (token * stride + head * D + d) is int32;
+    # past 2^31 it wraps and the load reads below the source tensor.
+    num_tokens, num_heads, head_size = key.shape
+    for name, src in (("key", key), ("value", value)):
+        max_offset = (num_tokens - 1) * src.stride(0) + num_heads * head_size - 1
+        if max_offset >= 2**31:
+            raise ValueError(
+                f"reshape_and_cache_flash: {num_tokens} tokens of {name} stride "
+                f"{src.stride(0)} pass the kernel's int32 source offset "
+                f"(max element offset {max_offset}); split the call"
+            )
 
 
 def launch_reshape_and_cache_flash(
@@ -177,6 +194,7 @@ def launch_reshape_and_cache_flash(
     num_tokens = key.shape[0]
     num_heads = key.shape[1]
     head_size = key.shape[2]
+    _check_int32_source_offsets(key, value)
 
     HEAD_BLOCK = 4
 

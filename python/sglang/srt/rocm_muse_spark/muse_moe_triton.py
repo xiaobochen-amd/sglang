@@ -504,11 +504,61 @@ def _align_small_kernel(
     tl.store(num_post_ptr, (block_start * BLOCK_M).to(tl.int32))
 
 
+@triton.jit
+def _align_small_vec_kernel(
+    ids_ptr,
+    sorted_ptr,
+    expert_ptr,
+    num_post_ptr,
+    n,
+    local_start,
+    cap,
+    num_blocks,
+    E: tl.constexpr,
+    E_P2: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CAP_BLOCK: tl.constexpr,
+    NB_BLOCK: tl.constexpr,
+):
+    """_align_small_kernel's exact outputs without its serial loop over the E local experts (32 us at 64 slots x 64
+    experts on gfx1250): per-slot rank and per-expert counts from [BLOCK, BLOCK] / [E, BLOCK] compare masks, block
+    starts from one cumsum, block owners from one compare-reduce. Slots keep token-slot order inside an expert."""
+    offs = tl.arange(0, BLOCK)
+    valid_slot = offs < n
+    g = tl.load(ids_ptr + offs, mask=valid_slot, other=-1)
+    local = g - local_start
+    ok = valid_slot & (local >= 0) & (local < E)
+    key = tl.where(ok, local, E)
+    same = (key[:, None] == key[None, :]) & (offs[None, :] < offs[:, None])
+    rank = tl.sum(same.to(tl.int32), axis=1)
+    e_offs = tl.arange(0, E_P2)
+    hit = (key[None, :] == e_offs[:, None]) & ok[None, :]
+    cnt = tl.sum(hit.to(tl.int32), axis=1)
+    nb = (cnt + BLOCK_M - 1) // BLOCK_M
+    cum = tl.cumsum(nb, axis=0)
+    start = cum - nb
+    my_start = tl.sum(tl.where(hit, start[:, None], 0), axis=0)
+    pos = my_start * BLOCK_M + rank
+    po = tl.arange(0, CAP_BLOCK)
+    tl.store(sorted_ptr + po, tl.full((CAP_BLOCK,), 0, tl.int32) + n, mask=po < cap)
+    tl.debug_barrier()
+    tl.store(sorted_ptr + pos, offs.to(tl.int32), mask=ok)
+    total = tl.sum(nb, axis=0)
+    bo = tl.arange(0, NB_BLOCK)
+    owner = tl.sum((cum[None, :] <= bo[:, None]).to(tl.int32), axis=1)
+    tl.store(expert_ptr + bo, tl.where(bo < total, owner, -1), mask=bo < num_blocks)
+    tl.store(num_post_ptr, (total * BLOCK_M).to(tl.int32))
+
+
 ALIGN_SMALL_MAX = 64
+# Opt-in knob (default off = stock serial kernel): SGLANG_MUSE_ALIGN_SMALL_VEC=1 runs _align_small_vec_kernel.
+_ALIGN_SMALL_VEC = os.environ.get("SGLANG_MUSE_ALIGN_SMALL_VEC", "0") == "1"
+_ALIGN_SMALL_VEC_WARPS = int(os.environ.get("SGLANG_MUSE_ALIGN_SMALL_VEC_WARPS", "8"))
 
 
 def moe_align_block_size_small(
-    topk_ids: torch.Tensor, num_local_experts: int, local_start: int, block_m: int
+    topk_ids: torch.Tensor, num_local_experts: int, local_start: int, block_m: int, vec=None
 ):
     n = topk_ids.numel()
     dev = topk_ids.device
@@ -519,6 +569,25 @@ def moe_align_block_size_small(
     sorted_ids = torch.empty(cap, dtype=torch.int32, device=dev)
     expert_ids = torch.empty(num_blocks, dtype=torch.int32, device=dev)
     num_post = torch.empty(1, dtype=torch.int32, device=dev)
+    if _ALIGN_SMALL_VEC if vec is None else vec:
+        _align_small_vec_kernel[(1,)](
+            topk_ids.reshape(-1),
+            sorted_ids,
+            expert_ids,
+            num_post,
+            n,
+            local_start,
+            cap,
+            num_blocks,
+            E=E,
+            E_P2=triton.next_power_of_2(E),
+            BLOCK_M=block_m,
+            BLOCK=64,
+            CAP_BLOCK=cap_block,
+            NB_BLOCK=max(2, triton.next_power_of_2(num_blocks)),
+            num_warps=_ALIGN_SMALL_VEC_WARPS,
+        )
+        return sorted_ids, expert_ids, num_post
     _align_small_kernel[(1,)](
         topk_ids.reshape(-1),
         sorted_ids,
@@ -685,11 +754,33 @@ _LARGE_M_FP4 = dict(
     BLOCK_M=64, BLOCK_N=64, BLOCK_K=128, GROUP_M=8, num_warps=4, num_stages=2
 )  # M=1024 564->485us
 CONFIG_TABLE_FP4 = {"small": _SMALL_M_FP4, "mid": _MID_M_FP4, "large": _LARGE_M_FP4}
+# Opt-in knob (default off): SGLANG_MUSE_BF16_SMALL_GFX1250=1 runs gfx1250 BF16 experts (layers 0 / 61) at
+# <= 128 routed slots with the _SMALL_M tile minus waves_per_eu=2 (split-K stays off above 32 slots). Bitwise equal
+# to stock at 8 and 16 verify rows; 1 GPU, 64 local experts, 2 cold layers: 8 rows 145.8 -> 107.0 us/layer at
+# uniform routing, 16 rows 233.8 -> 199.1 (stock picks _MID_M there).
+_BF16_SMALL_GFX1250 = os.environ.get("SGLANG_MUSE_BF16_SMALL_GFX1250", "0") == "1"
+_BF16_SMALL_GFX1250_MAX_ROWS = 128
+_SMALL_M_GFX1250 = {k: v for k, v in _SMALL_M.items() if k != "waves_per_eu"}
+_IS_GFX1250 = None
+
+
+def _is_gfx1250() -> bool:
+    global _IS_GFX1250
+    if _IS_GFX1250 is None:
+        _IS_GFX1250 = bool(is_gfx1250_supported())
+    return _IS_GFX1250
 
 
 def _pick_config(M: int, topk: int, num_local: int, mxfp4: bool = False):
     rows = M * topk
     table = CONFIG_TABLE_FP4 if mxfp4 else CONFIG_TABLE
+    if (
+        _BF16_SMALL_GFX1250
+        and not mxfp4
+        and rows <= _BF16_SMALL_GFX1250_MAX_ROWS
+        and _is_gfx1250()
+    ):
+        return _SMALL_M_GFX1250
     if rows <= 64:
         return table["small"]
     # mid/large crossover measured on MI355X (32 local experts, K=I=4096, graph replay):

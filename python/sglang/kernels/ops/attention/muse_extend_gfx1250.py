@@ -68,8 +68,11 @@ def _tile(
     else:
         page = tl.load(bt + kpos // PAGE).to(tl.int64)
     off = kpos % PAGE
-    kp = K + page[:, None] * k_s0 + off[:, None] * k_s1 + kvh * k_s2 + d[None, :]
-    vp = V + page[:, None] * v_s0 + off[:, None] * v_s1 + kvh * v_s2 + d[None, :]
+    # 64-bit head offset: on a head-major pool the head stride is slots * D, so kvh * k_s2 passes 2^31 above
+    # ~11.2M slots (2^31 / (3 * 64)); the int32 product would wrap. Same addresses below that, so bitwise.
+    kvh64 = kvh.to(tl.int64)
+    kp = K + page[:, None] * k_s0 + off[:, None] * k_s1 + kvh64 * k_s2 + d[None, :]
+    vp = V + page[:, None] * v_s0 + off[:, None] * v_s1 + kvh64 * v_s2 + d[None, :]
     if MASKED:
         k = tl.load(kp, mask=live[:, None], other=0.0)
         v = tl.load(vp, mask=live[:, None], other=0.0)

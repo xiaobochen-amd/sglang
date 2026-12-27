@@ -38,6 +38,8 @@ from sglang.kernels.ops.activation.softcap import (
 from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
+    softcap_row_argmax_partials,
+    softcap_row_argmax_split,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
@@ -121,6 +123,12 @@ def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool
         and hidden_states.dim() == 2
         and hidden_states.dtype == weight.dtype == torch.bfloat16
     )
+
+
+# Target verify on a deferred, softcapped vocab shard: a model whose lm_head can fold the logit scale and
+# softcap_row_argmax's partial step into its epilogue (_compute_lm_head_argmax) runs it, and the accept's
+# deferred_local_argmax launches only the final reduction (same bits; kernels/ops/gemm/lmhead_splitk_fp32.py).
+_MUSE_LMHEAD_ARGMAX = os.environ.get("SGLANG_MUSE_LMHEAD_ARGMAX", "0") == "1"
 
 
 def apply_logit_scale(
@@ -268,6 +276,11 @@ class LogitsProcessorOutput:
     # None means next_token_logits is the full [rows, V] logits.
     next_token_logits_layout: Optional[LogitsLayout] = None
 
+    # Deferred vocab shard (target verify) whose lm_head ran with softcap_row_argmax's partial step in its
+    # epilogue (SGLANG_MUSE_LMHEAD_ARGMAX): per row and column tile of next_token_logits, the softcapped max
+    # and its lowest column (lmhead_splitk_fp32.lmhead_fp32_argmax); deferred_local_argmax reduces them.
+    next_token_argmax_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
     # (--enable-return-aux-hidden-states).
@@ -347,6 +360,7 @@ class LogitsProcessorOutput:
     ) -> None:
         self.next_token_logits = logits
         self.next_token_logits_layout = layout
+        self.next_token_argmax_parts = None
 
     def materialize_logits(
         self, raw_num_tokens: Optional[int] = None
@@ -706,6 +720,9 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # SGLANG_MUSE_LMHEAD_ARGMAX: (logits, (part_val, part_idx)) of the last _get_logits that folded the
+        # argmax partials into its lm_head, until forward() moves them into its output.
+        self._argmax_parts = None
         # Set before graph capture by a megakernel binding that computes the target-verify
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
@@ -998,10 +1015,18 @@ class LogitsProcessor(nn.Module):
                 else None
             )
 
+            argmax_parts, self._argmax_parts = self._argmax_parts, None
+            if (
+                argmax_parts is None
+                or logits_layout is None
+                or argmax_parts[0] is not sampled_logits
+            ):
+                argmax_parts = (None, None)
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
                 next_token_logits=sampled_logits,
                 next_token_logits_layout=logits_layout,
+                next_token_argmax_parts=argmax_parts[1],
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1073,6 +1098,12 @@ class LogitsProcessor(nn.Module):
         )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
         return apply_logit_scale(logits, self.logit_scale)
+
+    def _compute_lm_head_argmax(self, hidden_states: torch.Tensor, lm_head):
+        """SGLANG_MUSE_LMHEAD_ARGMAX: ``(logits, (part_val, part_idx))`` from a head with the logit scale and
+        softcap_row_argmax's partial step in its epilogue (logits as ``_compute_lm_head`` + apply_logit_scale
+        give them), or None where the model has no such head or it does not apply."""
+        return None
 
     def _borrow_logits_buffer_storage(
         self,
@@ -1575,12 +1606,29 @@ class LogitsProcessor(nn.Module):
             and not self.do_tensor_parallel_all_gather
         )
         logits = None
+        self._argmax_parts = None
+        argmax_parts = None
         if (
             self.verify_lm_head is not None
             and embedding_bias is None
             and logits_metadata.forward_mode.is_target_verify()
         ):
             logits = self.verify_lm_head(hidden_states)
+        if (
+            logits is None
+            and _MUSE_LMHEAD_ARGMAX
+            and embedding_bias is None
+            and self.defer_verify_gather
+            and logits_metadata.forward_mode.is_target_verify()
+            and self.final_logit_softcapping
+            and not keeps_lm_head_dtype
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+        ):
+            fused = self._compute_lm_head_argmax(hidden_states, lm_head)
+            if fused is not None:
+                logits, argmax_parts = fused
         if logits is None:
             if keeps_lm_head_dtype:
                 logits_buffer = self._borrow_logits_buffer_storage(
@@ -1596,7 +1644,8 @@ class LogitsProcessor(nn.Module):
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
-        apply_logit_scale(logits, self.logit_scale)
+        if argmax_parts is None:
+            apply_logit_scale(logits, self.logit_scale)
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
@@ -1605,6 +1654,8 @@ class LogitsProcessor(nn.Module):
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()
             ):
+                if argmax_parts is not None:
+                    self._argmax_parts = (logits, argmax_parts)
                 return logits
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
@@ -1745,40 +1796,73 @@ class LogitsProcessor(nn.Module):
         logits_output.replace_next_token_logits(full)
         return full
 
-    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
-        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+    def deferred_gathered_local_argmax(
+        self, logits: torch.Tensor, parts=None
+    ) -> torch.Tensor:
+        """Every rank's ``deferred_local_argmax`` rows, rank-major fp32 [world, num_tokens, 2]."""
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
-        local = self.deferred_local_argmax(logits)
+        local = self.deferred_local_argmax(logits, parts=parts)
         if self.use_row_gather and num_tokens % 2 == 0 and local.is_contiguous():
-            gathered = (
+            return (
                 row_gather(group)
                 .gather_stacked(local.view(-1, 4))
                 .view(group.world_size, num_tokens, 2)
             )
-        else:
-            gathered = torch.empty(
-                (group.world_size, num_tokens, 2),
-                dtype=local.dtype,
-                device=local.device,
-            )
-            group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        gathered = torch.empty(
+            (group.world_size, num_tokens, 2),
+            dtype=local.dtype,
+            device=local.device,
+        )
+        group.all_gather_into_tensor(gathered.view(-1, 2), local)
+        return gathered
+
+    def deferred_argmax(self, logits: torch.Tensor, parts=None) -> torch.Tensor:
+        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
+        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+        gathered = self.deferred_gathered_local_argmax(logits, parts=parts)
         if is_hip():
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
-    def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def deferred_local_argmax(
+        self, logits: torch.Tensor, out: Optional[torch.Tensor] = None, parts=None
+    ) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
-        (the (softcapped) max, its global vocab index)."""
+        (the (softcapped) max, its global vocab index), into ``out`` when given. ``parts``: the output's
+        ``next_token_argmax_parts`` (the shard's lm_head ran the partial step; the logits are unedited)."""
         group = get_parallel().tp_group
         shard_width = logits.shape[1]
         col_offset = group.rank_in_group * shard_width
+        if parts is not None:
+            from sglang.kernels.ops.sampling.softcap_row_argmax import (
+                softcap_row_argmax_final_tiles,
+            )
+
+            return softcap_row_argmax_final_tiles(
+                parts[0], parts[1], logits.shape[0], col_offset, out=out
+            )
         valid_width = self._shard_valid_width(col_offset, shard_width)
         return softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+            logits, self.final_logit_softcapping, valid_width, col_offset, out=out
         )
+
+    def deferred_local_argmax_split(self, logits: torch.Tensor):
+        """deferred_local_argmax's first launch where it takes two (softcap_row_argmax_split): ((part_val,
+        part_idx), col_offset) for a caller that runs softcap_row_argmax_final itself; None (nothing launched)
+        otherwise."""
+        if not softcap_row_argmax_split(logits, self.final_logit_softcapping):
+            return None
+        group = get_parallel().tp_group
+        shard_width = logits.shape[1]
+        col_offset = group.rank_in_group * shard_width
+        assert col_offset + shard_width < 2**24
+        valid_width = self._shard_valid_width(col_offset, shard_width)
+        parts = softcap_row_argmax_partials(
+            logits, self.final_logit_softcapping, valid_width
+        )
+        return parts, col_offset
 
     def _gather_softcap_fused(
         self,

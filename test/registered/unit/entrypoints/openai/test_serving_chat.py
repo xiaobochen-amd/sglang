@@ -405,6 +405,12 @@ class TestChatTemplateCache(CustomTestCase):
             2,
         )
 
+    def test_a_prompt_left_undecoded_is_cached_undecoded(self):
+        for _ in range(2):
+            self.assertEqual(self._render(decode_prompt=False), ([11, 12], None))
+        self.tokenizer_manager.tokenizer.encode.assert_called_once()
+        self.tokenizer_manager.tokenizer.decode.assert_not_called()
+
     def test_non_serializable_input_bypasses_cache(self):
         messages = [{"role": "user", "content": object()}]
         self._render(messages=messages)
@@ -1956,6 +1962,28 @@ class ServingChatTestCase(CustomTestCase):
                 else:
                     self.assertEqual(adapted.text, "rendered prompt")
                     self.assertIsNone(adapted.input_ids)
+
+    def test_text_only_prompt_decodes_only_on_the_text_path(self):
+        self.tm.model_config.is_multimodal = True
+        self.tm.model_config.hf_config.architectures = ["LlamaForCausalLM"]
+        _use_chat_encoding(self.chat, None)
+        self.template_manager.chat_template_name = None
+        self.chat._tokenizer_auto_adds_specials = False
+        self.chat._prompt_text_round_trip_is_lossy = False
+        self.tm.tokenizer.apply_chat_template.return_value = "rendered"
+        self.tm.tokenizer.encode.return_value = [11, 22, 33]
+        self.tm.tokenizer.decode.return_value = "decoded"
+
+        adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
+        self.assertEqual(adapted.input_ids, [11, 22, 33])
+        self.tm.tokenizer.decode.assert_not_called()
+
+        # A caller that takes the text path (the Responses API) gets the text
+        # the eager decode gave.
+        processed = self.chat._process_messages(self.basic_req, True)
+        self.assertIsNone(processed.prompt)
+        self.assertEqual(self.chat._engine_prompt(processed, True), ("text", "decoded"))
+        self.tm.tokenizer.decode.assert_called_once_with([11, 22, 33])
 
     def test_chat_applies_pd_header_overrides(self):
         request = _user_request(

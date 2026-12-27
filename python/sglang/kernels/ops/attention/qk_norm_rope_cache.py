@@ -4,17 +4,46 @@
   Q; the first Q head of each GQA group also normalizes and rotates its K and stores K/V into the FP8 cache
   (optionally through the full -> SWA slot mapping).
 * ``qkv_proj_qk_norm_rope_cache``: the same epilogue fed straight from the BF16 split-K partials of the fused
-  QKV + output-gate projection (``bf16_splitk_gemm``), which also emits V and the gate.
+  QKV + output-gate projection (``bf16_splitk_gemm``), which also emits V and the gate. On gfx1250 (MI455X, TP4)
+  17-32 rows take their partials from ``qkv_fused_gfx1250.qkv_partials`` (one pass over the weight instead of one
+  per 16-row block, same bits); ``SGLANG_MUSE_QKV_FUSED=2`` runs the whole op as one launch for up to 64 rows,
+  ``=0`` keeps the stock path.
 
 The BF16 round trips of the unfused sequence (norm output, query scaling, RoPE products, projection store)
 are explicit, so the results match the separate norm / RoPE / cache-write kernels.
 """
+
+import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
+
+try:
+    from sglang.kernels.ops.attention import qkv_fused_gfx1250 as _fused
+except Exception:  # noqa: BLE001  (no Gluon in this Triton build)
+    _fused = None
+
+logger = logging.getLogger(__name__)
+
+# gfx1250 TP4 (MI455X), ported from mi455x/muse-rocm-port iteration 14: at <= 16 rows with split-K 8 / BK 128 the
+# FP32 partials come from AITER's gfx1250 gluon TDM batched GEMM (same K slices, same bytes as the Triton partials;
+# falls back to them when the gluon kernel is unavailable), and the epilogue runs on grid (m, hq + hk).
+QKV_TDM = os.environ.get("SGLANG_MUSE_QKV_TDM", "0") == "1"
+QKV_SPLIT_EPI = os.environ.get("SGLANG_MUSE_QKV_SPLIT_EPI", "0") == "1"
+_TDM_CFG = (32, 128, 3, 2)  # block N, block K, buffers, warps
+_tdm_kernel = None  # (kernel, layouts) once built, False when the gluon kernel is unavailable
+_live = set()
+
+
+def _note_live(name: str) -> None:
+    if name not in _live:
+        _live.add(name)
+        logger.info("Muse QKV projection: %s live", name)
+
 
 # (max rows, (BN, BK, SK, warps, stages)) of the QKV + gate projection, tuned at N 2304 (TP8) on gfx1250. BK and SK
 # match the default launch, so the partials are bit-identical to it.
@@ -173,6 +202,107 @@ def _qkv_epilogue(
                 tl.store(VC + offset, v.to(tl.float32) / tl.load(VS))
 
 
+@triton.jit
+def _qkv_epilogue_split(
+    P,
+    POS,
+    COS,
+    LOC,
+    MAP,
+    KC,
+    VC,
+    QO,
+    KO,
+    VO,
+    GO,
+    KS,
+    VS,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    SK: tl.constexpr,
+    HQ: tl.constexpr,
+    HK: tl.constexpr,
+    D: tl.constexpr,
+    EPS: tl.constexpr,
+    SCALE: tl.constexpr,
+    ROPE: tl.constexpr,
+    HAS_MAP: tl.constexpr,
+    COS_STRIDE: tl.constexpr,
+):
+    """``_qkv_epilogue`` on grid (M, HQ + HK), same per-element math: programs head < HQ do gate + Q, programs
+    HQ + kh do K, V and the cache write of KV head kh."""
+    token, head = tl.program_id(0), tl.program_id(1)
+    d = tl.arange(0, D)
+    if head < HQ:
+        gate = _project_slice(P, token, (HQ + 2 * HK) * D + head * D, M, N, SK, D)
+        tl.store(GO + token * HQ * D + head * D + d, gate)
+        q = _project_slice(P, token, head * D, M, N, SK, D)
+        q = _norm_rope(q, COS, POS, EPS, SCALE, D, ROPE, True, COS_STRIDE)
+        tl.store(QO + token * HQ * D + head * D + d, q)
+    else:
+        kh = head - HQ
+        k = _project_slice(P, token, HQ * D + kh * D, M, N, SK, D)
+        v = _project_slice(P, token, (HQ + HK) * D + kh * D, M, N, SK, D)
+        k = _norm_rope(k, COS, POS, EPS, 1.0, D, ROPE, False, COS_STRIDE)
+        tl.store(KO + token * HK * D + kh * D + d, k)
+        tl.store(VO + token * HK * D + kh * D + d, v)
+        slot = tl.load(LOC + token).to(tl.int64)
+        if slot >= 0:
+            if HAS_MAP:
+                slot = tl.load(MAP + slot).to(tl.int64)
+            if slot >= 0:
+                offset = slot * HK * D + kh * D + d
+                tl.store(KC + offset, k.to(tl.float32) / tl.load(KS))
+                tl.store(VC + offset, v.to(tl.float32) / tl.load(VS))
+
+
+def _gluon_tdm_kernel():
+    """AITER's gfx1250 gluon TDM batched GEMM and its layouts for ``_TDM_CFG``, or None if unavailable."""
+    global _tdm_kernel
+    if _tdm_kernel is None:
+        try:
+            from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+                create_shared_layouts,
+                create_wmma_layouts,
+            )
+            from aiter.ops.triton._gluon_kernels.gfx1250.gemm.batched.batched_gemm_bf16 import (
+                _KERNEL_MAP,
+            )
+
+            block_n, block_k, _, warps = _TDM_CFG
+            _tdm_kernel = (
+                _KERNEL_MAP["bandwidth_bound"],
+                create_wmma_layouts(warps),
+                create_shared_layouts(16, block_n, block_k, "TN", 16),
+            )
+        except Exception as ex:  # noqa: BLE001
+            logger.warning("Muse QKV projection: gluon TDM GEMM unavailable (%s); Triton partials", ex)
+            _tdm_kernel = False
+    return _tdm_kernel or None
+
+
+def _tdm_partials(x, weight, partials, m, n, k, split_k) -> bool:
+    built = _gluon_tdm_kernel()
+    if built is None:
+        return False
+    kern, (wmma, opa, opb), (sha, shb) = built
+    block_n, block_k, buffers, warps = _TDM_CFG
+    xq, wq = x.view(1, m, k), weight.view(1, n, k).transpose(1, 2)
+    pv = partials.view(split_k, 1, m, n)
+    split = k // split_k
+    kern[(1, split_k * triton.cdiv(m, 16) * (n // block_n))](
+        xq, wq, pv, None, m, n, k,
+        xq.stride(0), xq.stride(1), xq.stride(2), wq.stride(0), wq.stride(1), wq.stride(2),
+        pv.stride(1), pv.stride(2), pv.stride(3), pv.stride(0), 0,
+        BLOCK_M=16, BLOCK_N=block_n, BLOCK_K=block_k, NUM_BUFFERS=min(buffers, split // block_k), LAYOUT="TN",
+        SHARED_LAYOUT_A=sha, SHARED_LAYOUT_B=shb, WMMA_LAYOUT=wmma, OPERAND_LAYOUT_A=opa,
+        OPERAND_LAYOUT_B=opb, ADD_BIAS=False, NUM_KSPLIT=split_k, SPLITK_BLOCK_SIZE=split, num_warps=warps,
+        waves_per_eu=0, cache_modifier=".cg",
+    )
+    _note_live("gluon TDM split-K partials (BN 32, BK 128, split-K 8, 3 buffers, 2 warps)")
+    return True
+
+
 def qk_norm_rope_cache(
     q,
     k,
@@ -234,6 +364,12 @@ def qk_norm_rope_cache(
     return qo, ko
 
 
+def qkv_proj_max_rows(x) -> int:
+    """Rows ``qkv_proj_qk_norm_rope_cache`` takes for ``x``: 64 with the gfx1250 one-launch kernel
+    (``SGLANG_MUSE_QKV_FUSED=2``), else 32."""
+    return _fused.MAX_ROWS if _fused is not None and _fused.enabled(x) else 32
+
+
 def qkv_proj_qk_norm_rope_cache(
     x,
     weight,
@@ -254,8 +390,27 @@ def qkv_proj_qk_norm_rope_cache(
     """Fused QKV + gate projection of ``x`` [M <= 32, 8192] with the QK-norm / RoPE / FP8-cache epilogue.
 
     The weight rows are [Q, K, V, gate] for this rank's heads (head_dim 64), e.g. N 2304 at TP8, 4608 at TP4.
-    Returns (Q [M, HQ*64], K [M, HK*64], V [M, HK*64], gate [M, HQ*64]), BF16.
+    Returns (Q [M, HQ*64], K [M, HK*64], V [M, HK*64], gate [M, HQ*64]), BF16. With ``SGLANG_MUSE_QKV_FUSED=2``
+    on gfx1250 one launch serves M <= 64 (same K partition and rounding points, so the outputs are bitwise those
+    of the two launches below).
     """
+    if _fused is not None and _fused.applies(x, weight, num_heads, num_kv_heads):
+        return _fused.qkv_proj_qk_norm_rope_cache_fused(
+            x,
+            weight,
+            positions,
+            cos_sin,
+            cache_k,
+            cache_v,
+            locations,
+            mapping,
+            eps,
+            q_scale,
+            k_scale,
+            v_scale,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+        )
     m, k = x.shape
     hq, hk, d = num_heads, num_kv_heads, 64
     n = (2 * hq + 2 * hk) * d
@@ -269,21 +424,32 @@ def qkv_proj_qk_norm_rope_cache(
         cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
     )
     partials = torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
-    bf16_splitk_gemm_partials(
-        x,
-        weight,
-        partials,
-        block_n=block_n,
-        block_k=block_k,
-        split_k=split_k,
-        num_warps=warps,
-        num_stages=stages,
-    )
+    tdm = QKV_TDM and hq == 32 and m <= 16 and split_k == 8 and block_k == 128  # TP4, as measured
+    if _fused is not None and _fused.partials_apply(x, weight):
+        # gfx1250 TP4, 17-32 rows (c32 port): the same FP32 partials (8 x 1024 K slices, bit-identical) in one
+        # weight pass
+        _fused.qkv_partials(x, weight, partials)
+    elif not (tdm and _tdm_partials(x, weight, partials, m, n, k, split_k)):
+        bf16_splitk_gemm_partials(
+            x,
+            weight,
+            partials,
+            block_n=block_n,
+            block_k=block_k,
+            split_k=split_k,
+            num_warps=warps,
+            num_stages=stages,
+        )
     qo = torch.empty((m, hq * d), device=x.device, dtype=torch.bfloat16)
     ko = torch.empty((m, hk * d), device=x.device, dtype=torch.bfloat16)
     vo = torch.empty_like(ko)
     go = torch.empty_like(qo)
-    _qkv_epilogue[(m, hq)](
+    if QKV_SPLIT_EPI and m <= 16:  # Port 2's measured range; 17-32 rows keep the stock epilogue (c32 routing)
+        _note_live("split epilogue (grid m x (hq + hk))")
+        epilogue, grid = _qkv_epilogue_split, (m, hq + hk)
+    else:
+        epilogue, grid = _qkv_epilogue, (m, hq)
+    epilogue[grid](
         partials,
         positions,
         cos_sin,

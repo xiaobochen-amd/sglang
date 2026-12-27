@@ -14,6 +14,8 @@ import logging
 import torch
 
 from sglang.kernels.ops.moe.router_pooler_topk import (
+    FP8_JOINT_GFX1250,
+    FP8_JOINT_GFX1250_MAX_M,
     FP8_JOINT_MAX_M,
     FP8_JOINT_MIN_M,
     joint_router_pooler_applies,
@@ -36,9 +38,12 @@ JOINT_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER.get()
 JOINT_POOLER_FP8 = (
     JOINT_ROUTER_POOLER
     and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
-    and not (
-        torch.cuda.is_available()
-        and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+    and (
+        FP8_JOINT_GFX1250  # opt-in: the FP8 pooler copy for the gfx1250 FP8 joint form (<= 16 rows)
+        or not (
+            torch.cuda.is_available()
+            and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
+        )
     )
 )
 _JOINT_ROWS = (8, 16, 24)
@@ -102,10 +107,11 @@ def _routing_front_matches(moe, x: torch.Tensor) -> bool:
     )
 
 
-def route_with_shared_pooler(moe, x: torch.Tensor, quant_out=None, x_fp8=None):
+def route_with_shared_pooler(moe, x: torch.Tensor, quant_out=None, x_fp8=None, sharded=False):
     """(top-8 scores, expert ids, normalized expert input, MXFP4 input or None) for ``x``; requires
     ``can_share_router_pooler``. ``quant_out`` receives the compact A4 input on the shared (not joint) path.
-    ``x_fp8`` = (per-row FP8 copy of ``x``, scales) from the boundary kernel for the FP8 pooler tiles."""
+    ``x_fp8`` = (per-row FP8 copy of ``x``, scales) from the boundary kernel for the FP8 pooler tiles.
+    ``sharded`` (``sharded_proj.route_applies``): the joint path runs with the pooler sharded over TP."""
     m = x.shape[0]
     norm_weight = moe.pre_expert_norm._get_effective_weight()
     if (
@@ -145,6 +151,10 @@ def route_with_shared_pooler(moe, x: torch.Tensor, quant_out=None, x_fp8=None):
     ):
         packed = moe.router_pooler_packed_weight
         assert moe.pre_expert_proj.weight.data_ptr() == packed.data_ptr()
+        if sharded:
+            from sglang.srt.rocm_muse_spark import sharded_proj
+
+            return *sharded_proj.joint_route(moe, x, norm_weight, quant_out), quant_out
         key = ("joint", moe.layer_idx, m)
         if key not in _logged:
             _logged.add(key)

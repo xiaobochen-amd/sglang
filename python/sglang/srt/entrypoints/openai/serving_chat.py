@@ -57,7 +57,7 @@ from sglang.srt.entrypoints.openai import (
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     encode_prompt_segments,
-    parallel_prompt_encode,
+    encode_rendered_prompt,
 )
 from sglang.srt.entrypoints.openai.protocol import (
     JSON_RESPONSE_FORMATS,
@@ -96,6 +96,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
     request_chat_template_error,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.sticky_prompt_encode import (
+    conversation_key,
+    sticky_prompt_encoder_for,
+)
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
     tool_call_constraint_key,
@@ -1509,6 +1513,9 @@ class OpenAIServingChat(OpenAIServingBase):
             max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
             max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
         )
+        self._sticky_prompt_encoder = sticky_prompt_encoder_for(
+            self.tokenizer_manager.tokenizer
+        )
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
         )
@@ -2501,6 +2508,11 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
+            if processed_messages.prompt is None:
+                # _apply_jinja_template left the decode to the text path.
+                return "text", self.tokenizer_manager.tokenizer.decode(
+                    processed_messages.prompt_ids
+                )
             return "text", processed_messages.prompt
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
@@ -2508,6 +2520,21 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _can_reuse_text_only_prompt_ids(
         self, processed_messages: MessageProcessingResult, is_multimodal: bool
+    ) -> bool:
+        return (
+            isinstance(processed_messages.prompt_ids, list)
+            and bool(processed_messages.prompt_ids)
+            and self._text_only_prompt_ids_suffice(
+                is_multimodal,
+                processed_messages.image_data,
+                processed_messages.video_data,
+                processed_messages.audio_data,
+                processed_messages.modalities,
+            )
+        )
+
+    def _text_only_prompt_ids_suffice(
+        self, is_multimodal: bool, image_data, video_data, audio_data, modalities
     ) -> bool:
         # Moss-VL invokes its processor for text-only requests, and that processor
         # requires the rendered text rather than pre-tokenized ids.
@@ -2522,12 +2549,10 @@ class OpenAIServingChat(OpenAIServingBase):
             and self.template_manager.chat_template_name is None
             and not self._prompt_text_round_trip_is_lossy
             and not self._tokenizer_auto_adds_specials
-            and isinstance(processed_messages.prompt_ids, list)
-            and bool(processed_messages.prompt_ids)
-            and not processed_messages.image_data
-            and not processed_messages.video_data
-            and not processed_messages.audio_data
-            and not processed_messages.modalities
+            and not image_data
+            and not video_data
+            and not audio_data
+            and not modalities
         )
 
     def _prepare_reasoning_effort(self, request: ChatCompletionRequest) -> None:
@@ -2602,7 +2627,16 @@ class OpenAIServingChat(OpenAIServingBase):
         is_multimodal = self.tokenizer_manager.model_config.is_multimodal
 
         # Process messages and apply chat template
+        t_encode = time.perf_counter()
         processed_messages = self._process_messages(request, is_multimodal)
+        if envs.SGLANG_LOG_CHAT_PROMPT_ENCODE.get():
+            ids = processed_messages.prompt_ids
+            # (WARNING: the multi-tokenizer worker processes log nothing below it)
+            logger.warning(
+                "chat prompt encode: %.2f ms, %d ids",
+                (time.perf_counter() - t_encode) * 1e3,
+                len(ids) if isinstance(ids, list) else -1,
+            )
         # Build sampling parameters
         sampling_params = request.to_sampling_params(
             stop=processed_messages.stop,
@@ -3825,6 +3859,14 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            # A text-only prompt reaches the engine as ids, so its text is decoded
+            # only if a caller takes the text path (_engine_prompt).
+            defer_decode = (
+                not self.uses_qwen4_thinking_kwargs
+                and self._text_only_prompt_ids_suffice(
+                    is_multimodal, image_data, video_data, audio_data, modalities
+                )
+            )
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -3833,6 +3875,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
                     add_generation_prompt=add_generation_prompt is not False,
+                    decode_prompt=not defer_decode,
                 )
             except Exception:
                 # If the first attempt fails, try with flat function-only format.
@@ -3850,6 +3893,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
                         add_generation_prompt=add_generation_prompt is not False,
+                        decode_prompt=not defer_decode,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
                     # Template errors (e.g., from raise_exception in Jinja templates)
@@ -3866,11 +3910,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 decoded_prompt = None
 
             if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
-                )
+                if decoded_prompt is not None:
+                    prompt = decoded_prompt
+                elif defer_decode and prompt_ids:
+                    prompt = None
+                else:
+                    prompt = self.tokenizer_manager.tokenizer.decode(prompt_ids)
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -3896,6 +3941,7 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
+        decode_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
         if use_cache:
@@ -3959,12 +4005,12 @@ class OpenAIServingChat(OpenAIServingBase):
                     return_dict=False,
                     **template_kwargs,
                 )
-                prompt_ids = parallel_prompt_encode(
-                    self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+                prompt_ids = self._encode_rendered_prompt(
+                    rendered_prompt, encode_kwargs, messages
                 )
         decoded_prompt = (
             self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
+            if cache_key is not None and decode_prompt
             else None
         )
 
@@ -3974,6 +4020,17 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._chat_template_cache.popitem(last=False)
 
         return prompt_ids, decoded_prompt
+
+    def _encode_rendered_prompt(
+        self, rendered_prompt: str, encode_kwargs: Dict[str, Any], messages
+    ) -> List[int]:
+        if self._sticky_prompt_encoder is not None:
+            return self._sticky_prompt_encoder.encode(
+                conversation_key(messages), rendered_prompt, encode_kwargs
+            )
+        return encode_rendered_prompt(
+            self.tokenizer_manager.tokenizer, rendered_prompt, encode_kwargs
+        )
 
     def _apply_conversation_template(
         self,

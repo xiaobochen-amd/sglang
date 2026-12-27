@@ -44,8 +44,10 @@ from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
+    set_kv_buffer_prefix_valid_tiled_fp8_layers,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+from sglang.kernels.ops.memory.host_words import launch_host_words
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
@@ -391,6 +393,148 @@ def _set_kv_buffer_prefix_valid_impl(
     )
 
 
+# Batched FP8 prefix-valid commits: inside ``batch_prefix_valid_fp8()`` the launches of
+# ``_set_kv_buffer_prefix_valid_impl_fp8`` are recorded and, at exit, issued as ONE multi-layer launch
+# when they agree on everything but the per-layer tensors (else one by one, as without the context).
+_PREFIX_VALID_FP8_BATCH: Optional[list] = None
+_PREFIX_VALID_FP8_OFFS: dict = {}
+
+
+@contextmanager
+def batch_prefix_valid_fp8(enabled: bool = True, words: Optional[tuple] = None):
+    """``words`` (``HostWordRing.reserve``'s): stored by an extra program of the multi-layer launch, or by their own
+    launch after the context's launches where that launch does not run."""
+    global _PREFIX_VALID_FP8_BATCH
+    if not enabled or _PREFIX_VALID_FP8_BATCH is not None:
+        yield
+        if words is not None:
+            launch_host_words(words)
+        return
+    calls: list = []
+    _PREFIX_VALID_FP8_BATCH = calls
+    try:
+        yield
+    finally:
+        _PREFIX_VALID_FP8_BATCH = None
+    if not _flush_prefix_valid_fp8(calls, words) and words is not None:
+        launch_host_words(words)
+
+
+def _prefix_valid_fp8_launch(c: dict) -> None:
+    set_kv_buffer_prefix_valid_tiled_fp8[c["grid"]](
+        c["k"],
+        c["v"],
+        c["k_cache"],
+        c["v_cache"],
+        c["loc_2d"],
+        c["commit_lens"],
+        c["k_scale"],
+        c["v_scale"],
+        int(c["k"].stride(0)),
+        int(c["v"].stride(0)),
+        int(c["k_cache"].stride(0)),
+        int(c["v_cache"].stride(0)),
+        int(c["loc_2d"].shape[1]),
+        ROW_ELEMS=c["row_dim"],
+        ELEMS_PER_TILE=c["elems_per_tile"],
+        FP8_MAX=torch.finfo(c["k_cache"].dtype).max,
+        K_SCALE_IS_TENSOR=c["k_scale_is_tensor"],
+        V_SCALE_IS_TENSOR=c["v_scale_is_tensor"],
+        PAGE=c["page_size"],
+        HEAD_ELEMS=c["head_dim"],
+        num_warps=c["num_warps"],
+        num_stages=2,
+    )
+
+
+def _flush_prefix_valid_fp8(calls: list, words: Optional[tuple] = None) -> bool:
+    """Returns whether ``words`` rode the multi-layer launch."""
+    if not calls:
+        return False
+    c0 = calls[0]
+    same = ("loc_2d", "commit_lens")
+    uniform = ("row_dim", "elems_per_tile", "num_warps", "page_size", "head_dim", "grid")
+
+    def _matches(c):
+        return (
+            not c["k_scale_is_tensor"]
+            and not c["v_scale_is_tensor"]
+            and isinstance(c["k_scale"], float)
+            and isinstance(c["v_scale"], float)
+            and c["k_scale"] == c0["k_scale"]
+            and c["v_scale"] == c0["v_scale"]
+            and all(
+                c[n].data_ptr() == c0[n].data_ptr()
+                and c[n].shape == c0[n].shape
+                and c[n].stride() == c0[n].stride()
+                and c[n].dtype == c0[n].dtype
+                for n in same
+            )
+            and all(c[n] == c0[n] for n in uniform)
+            and all(
+                c[n].dtype == c0[n].dtype and c[n].stride(0) == c0[n].stride(0)
+                for n in ("k", "v", "k_cache", "v_cache")
+            )
+        )
+
+    if len(calls) < 2 or not all(_matches(c) for c in calls):
+        for c in calls:
+            _prefix_valid_fp8_launch(c)
+        return False
+    n = len(calls)
+    key = tuple(
+        (c["k"].data_ptr(), c["v"].data_ptr(), c["k_cache"].data_ptr(), c["v_cache"].data_ptr())
+        for c in calls
+    )
+    if any(p % 16 for p in sum(key, ())):
+        for c in calls:
+            _prefix_valid_fp8_launch(c)
+        return False
+    ptrs = _PREFIX_VALID_FP8_OFFS.get(key)
+    if ptrs is None:
+        # absolute per-layer addresses (an offset from one tensor argument into another breaks the backend's 32-bit
+        # pointer-range assumption); built once per tensor set, outside graph capture
+        rows = [[k[i] for k in key] for i in range(4)]
+        if len(_PREFIX_VALID_FP8_OFFS) > 64:
+            _PREFIX_VALID_FP8_OFFS.clear()
+        ptrs = torch.tensor(rows, dtype=torch.int64, device=c0["k"].device)
+        _PREFIX_VALID_FP8_OFFS[key] = ptrs
+    grid = c0["grid"]
+    has_words = words is not None
+    w_src, w_dst, w_n, w_tag = words if has_words else (c0["commit_lens"], c0["commit_lens"], 0, 0)
+    set_kv_buffer_prefix_valid_tiled_fp8_layers[(grid[0], grid[1], grid[2] * n + int(has_words))](
+        c0["k"],
+        c0["v"],
+        c0["k_cache"],
+        c0["v_cache"],
+        ptrs,
+        c0["loc_2d"],
+        c0["commit_lens"],
+        c0["k_scale"],
+        c0["v_scale"],
+        int(c0["k"].stride(0)),
+        int(c0["v"].stride(0)),
+        int(c0["k_cache"].stride(0)),
+        int(c0["v_cache"].stride(0)),
+        int(c0["loc_2d"].shape[1]),
+        w_src,
+        w_dst,
+        w_n,
+        w_tag,
+        N_LAYERS=n,
+        TILES=grid[2],
+        ROW_ELEMS=c0["row_dim"],
+        ELEMS_PER_TILE=c0["elems_per_tile"],
+        FP8_MAX=torch.finfo(c0["k_cache"].dtype).max,
+        PAGE=c0["page_size"],
+        HEAD_ELEMS=c0["head_dim"],
+        HAS_WORDS=has_words,
+        num_warps=c0["num_warps"],
+        num_stages=2,
+    )
+    return has_words
+
+
 def _set_kv_buffer_prefix_valid_impl_fp8(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -435,6 +579,28 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         int(loc_2d.shape[1]),
         triton.cdiv(row_dim, elems_per_tile),
     )
+    if _PREFIX_VALID_FP8_BATCH is not None:
+        _PREFIX_VALID_FP8_BATCH.append(
+            dict(
+                k=k,
+                v=v,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                loc_2d=loc_2d,
+                commit_lens=commit_lens,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                row_dim=row_dim,
+                elems_per_tile=elems_per_tile,
+                num_warps=num_warps,
+                k_scale_is_tensor=k_scale_is_tensor,
+                v_scale_is_tensor=v_scale_is_tensor,
+                page_size=page_size,
+                head_dim=head_dim,
+                grid=grid,
+            )
+        )
+        return
     set_kv_buffer_prefix_valid_tiled_fp8[grid](
         k,
         v,
@@ -4275,6 +4441,125 @@ class PageMajorMHATokenToKVPool(MHATokenToKVPool):
         raise NotImplementedError(
             "prefix-valid commit is unsupported under the page-major layout "
             "(_set_kv_buffer_prefix_valid_impl assumes 3-D contiguous + row_dim)."
+        )
+
+
+def _head_major_zeros(
+    *, rows: int, head_num: int, head_dim: int, dtype: torch.dtype, device: str
+) -> torch.Tensor:
+    # [rows, heads, dim] over [heads][rows][dim] storage: strides (dim, rows * dim, 1).
+    return torch.zeros((head_num, rows, head_dim), dtype=dtype, device=device).permute(
+        1, 0, 2
+    )
+
+
+class HeadMajorMHATokenToKVPool(MHATokenToKVPool):
+    """MHA pool whose per-layer K and V are stored head-major, [heads][slots][dim].
+
+    Each buffer is the usual [slots, heads, dim] tensor as a strided view (strides
+    (dim, slots * dim, 1)), so slot-indexed reads and writes through it are
+    layout-correct and stride-aware kernels read it unchanged; byte (slot s, head h,
+    dim d) is (h * slots + s) * dim + d, the layout the gfx1250 Muse decode kernels
+    detect. Same bytes per slot as NHD. Paths that address flat slot rows (the
+    tiled slot copy, store_cache, prefix-valid commit, PD and host-pool transfer)
+    are replaced or refused here.
+    """
+
+    def __init__(
+        self,
+        *args,
+        enable_kv_cache_copy: bool = False,
+        **kwargs,
+    ):
+        # The tiled slot copy takes stride(0) as the row width; moves use the
+        # strided native move instead.
+        super().__init__(*args, enable_kv_cache_copy=False, **kwargs)
+
+    def _create_buffers(self):
+        if (
+            self.is_quantized_kv_cache
+            or self.post_capture_active
+            or self.use_hnd
+            or self.kv_cache_layout != "nhd"
+        ):
+            raise NotImplementedError(
+                "the head-major KV pool takes an unquantized, statically allocated "
+                f"NHD-shaped pool; got layout {self.kv_cache_layout!r}, "
+                f"quantized={self.is_quantized_kv_cache}, "
+                f"post_capture={self.post_capture_active}"
+            )
+        super()._create_buffers()
+
+    def _create_buffers_normal(self):
+        rows = self.size + self.page_size
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            with (
+                torch.cuda.use_mem_pool(self.custom_mem_pool)
+                if self.enable_custom_mem_pool
+                else nullcontext()
+            ):
+                self.k_buffer = [
+                    _head_major_zeros(
+                        rows=rows,
+                        head_num=self.head_num,
+                        head_dim=self.head_dim,
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+                self.v_buffer = [
+                    _head_major_zeros(
+                        rows=rows,
+                        head_num=self.head_num,
+                        head_dim=self.v_head_dim,
+                        dtype=self.store_dtype,
+                        device=self.device,
+                    )
+                    for _ in range(self.layer_num)
+                ]
+
+    def set_kv_buffer(self, *args, dcp_kv_mask=None, **kwargs):
+        if dcp_kv_mask is not None:
+            raise NotImplementedError(
+                "dcp_kv_mask writes flat slot rows; unsupported on the head-major pool"
+            )
+        super().set_kv_buffer(*args, **kwargs)
+
+    def _store_kv_layer(
+        self,
+        layer_idx: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+    ):
+        # store_cache writes flat slot rows; index through the strided views instead.
+        self.k_buffer[layer_idx][loc] = cache_k.reshape(
+            -1, self.head_num, self.head_dim
+        )
+        self.v_buffer[layer_idx][loc] = cache_v.reshape(
+            -1, self.head_num, self.v_head_dim
+        )
+
+    def _move_kv_cache_impl(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        move_kv_cache_native(self.k_buffer, self.v_buffer, tgt_loc, src_loc)
+
+    def set_kv_buffer_prefix_valid(self, *args, **kwargs):
+        raise NotImplementedError(
+            "prefix-valid commit writes flat slot rows; unsupported on the "
+            "head-major pool"
+        )
+
+    def get_contiguous_buf_infos(self):
+        raise NotImplementedError(
+            "PD KV transfer registers flat slot rows; unsupported on the "
+            "head-major pool"
+        )
+
+    def get_device_pool_infos(self):
+        raise NotImplementedError(
+            "host KV pools (hicache) copy flat slot rows; unsupported on the "
+            "head-major pool"
         )
 
 
