@@ -920,7 +920,7 @@ class Envs:
     # Launch on node_rank >= 1 blocks until its schedulers exit; False returns
     # instead, for an Engine used as a Python API.
     SGLANG_BLOCK_NONZERO_RANK_CHILDREN = EnvBool(True)
-    # node_rank >= 1 supervisor (multi-node TP; ATOM's per-node supervisor): the launcher watches node 0's dist-init
+    # node_rank >= 1 supervisor (multi-node TP; a per-node supervisor): the launcher watches node 0's dist-init
     # TCPStore and, once node 0 is gone (POLL_S apart, MISSES failed probes in a row) or SIGTERM_GRACE_S after its own
     # SIGTERM, sends ONE SIGTERM to each of this node's schedulers, waits EXIT_WAIT_S and never sends SIGKILL.
     # Off: node_rank >= 1 waits for rank 0's ShutdownReq only (the orchestrator is the backstop).

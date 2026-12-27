@@ -2243,8 +2243,7 @@ def _block_until_follower_schedulers_exit(
 
 class _FollowerSupervisor(threading.Thread):
     """``SGLANG_FOLLOWER_SUPERVISOR`` on a node_rank >= 1 launcher (multi-node
-    TP), after ATOM's per-node supervisor (atom/model_engine/tp_multinode.py
-    ``_supervise``).
+    TP): a per-node supervisor.
 
     Node 0 ends its own schedulers (ShutdownReq, then its 15 s kill), but on
     node_rank >= 1 nothing ends them: SIGTERM here only waits for the rank-0

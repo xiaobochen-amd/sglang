@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -27,15 +29,20 @@ from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
-from sglang.srt.utils import is_cuda, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+# SGLANG_MUSE_SIM_ACCEPT_FUSED (default off): the forced accept takes CUDA's fused
+# kernel on HIP too, the same .cuh built by hipcc.
+SIM_ACCEPT_FUSED_HIP = (
+    is_hip() and os.environ.get("SGLANG_MUSE_SIM_ACCEPT_FUSED", "0") == "1"
+)
 
 if _is_npu:
     from sgl_kernel_npu.operators import sampler as npu_sampler_ops
 
-if _is_cuda:
+if _is_cuda or SIM_ACCEPT_FUSED_HIP:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
     )
@@ -1045,7 +1052,7 @@ def apply_dflash_simulated_acceptance(
     elif real_draft_tokens:
         target_bonus_tokens = target_predict[:, forced_num_correct_drafts]
 
-    if _is_cuda and candidates.is_cuda:
+    if (_is_cuda or SIM_ACCEPT_FUSED_HIP) and candidates.is_cuda:
         dflash_simulated_accept(
             candidates=candidates,
             target_bonus_tokens=target_bonus_tokens,
@@ -1078,6 +1085,39 @@ def apply_dflash_simulated_acceptance(
         bonus_tokens.to(dtype=accept_tokens.dtype)
     )
     return None
+
+
+def prewarm_dflash_simulated_accept(device: torch.device) -> None:
+    """Loads SGLANG_MUSE_SIM_ACCEPT_FUSED's JIT module at startup, so a hipcc build
+    never runs while serving, and logs whether the JIT cache already held it."""
+    from sglang.kernels.jit.utils.compile.cache import cache_root
+
+    root = cache_root()
+    pattern = "*/*speculative_dflash_simulated_accept/build-*/deps-*/*.so"
+    builds_before = sorted(root.glob(pattern))
+    tic = time.perf_counter()
+    tokens = torch.zeros((1, 2), dtype=torch.int64, device=device)
+    lens = torch.zeros((1,), dtype=torch.int64, device=device)
+    dflash_simulated_accept(
+        candidates=tokens,
+        target_bonus_tokens=tokens[:, 0],
+        forced_num_accept_tokens=1,
+        num_correct_drafts_out=torch.zeros((1,), dtype=torch.int32, device=device),
+        num_accept_tokens_out=torch.zeros((1,), dtype=torch.int32, device=device),
+        bonus_tokens_out=torch.zeros((1,), dtype=torch.int64, device=device),
+        out_tokens=torch.zeros_like(tokens),
+        fixed_token=0,
+        prefix_lens=lens,
+        new_seq_lens_out=torch.zeros_like(lens),
+    )
+    torch.cuda.synchronize(device)
+    hit = bool(builds_before) and sorted(root.glob(pattern)) == builds_before
+    logger.info(
+        "SGLANG_MUSE_SIM_ACCEPT_FUSED: dflash_simulated_accept JIT %s, %.1f s (cache %s)",
+        "cache hit" if hit else "built",
+        time.perf_counter() - tic,
+        root,
+    )
 
 
 def compute_dflash_sampling_correct_drafts_and_bonus(

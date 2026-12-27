@@ -83,7 +83,7 @@ def selected_monokernel(cfg: Any) -> Optional[tuple[str, str]]:
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-# TP8S 12-24 (user rule: every cross-node in-kernel poll deadline <= 5 s): MUSE_DEADLINE_S (the d5 mono env word) is
+# 12-24 (every cross-node in-kernel poll deadline <= 5 s): MUSE_DEADLINE_S (the d5 mono env word) is
 # read, and the result is clamped to MUSE_DEADLINE_CAP_S = 5.0 s. Host-side runtime guard word only (no codegen change).
 MUSE_DEADLINE_CAP_S = 5.0
 

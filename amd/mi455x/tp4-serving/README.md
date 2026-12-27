@@ -1,5 +1,15 @@
 # Muse Spark Open on 4x MI455X (TP4 / EP4): the SGLang side
 
+## Current best TEP8 c=1 configuration (2026-12-26)
+
+The tip of this branch is also the SGLang side of the best measured TEP8 c=1 configuration (TP 8 + EP 8 on 2 nodes x
+4 MI455X, one request at a time): AgentX c=1 P90 938.0 tok/s/user, 3,507 tok/s/chip, GSM8K-200 0.975 [M, 2026-12-26].
+Its python/sglang files that differ from `afeee9ccff` (64 files) go over the image's SGLang. The launch, the env files,
+the bench commands and the result are in the sgl-amd-mono fork, branch `mi455x/tp4-mono`, directory
+`scripts/muse_tp8/repro/c1_best_1226/` (README.md there). The sections below describe the earlier TP4 build.
+
+## TP4 build
+
 This branch (`mi455x/tp4-serving`) is SGLang `afeee9ccff`, the SGLang of
 `lmsysorg/sglang-rocm:v1.0.0-rocm101-mi45x-20261215`, plus seven code commits. The commits change or add 47 files
 under `python/sglang`: 33 modified, 14 added. Together with the sgl-amd-mono monokernels they serve Muse Spark Open

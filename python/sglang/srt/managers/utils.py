@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
-from sglang.kernels.ops.memory.host_words import MAX_WORDS, HostWordRing
+from sglang.kernels.ops.memory.host_words import MAX_WORDS
+from sglang.kernels.ops.memory.host_words import RING as _host_words
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
@@ -52,7 +53,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-_host_words = HostWordRing()
 
 
 # Async copy of the top logprobs to the host: one copy for the [rows, k] tensor
@@ -176,6 +176,8 @@ class GenerationBatchResult:
     # (int64 region, token count, batch size): next_token_ids and accept_lens (int32) are its two back-to-back
     # parts, copied to host as one (copy_to_cpu checks the two tensors still are those parts).
     packed_d2h: Optional[tuple] = None
+    # (SGLANG_MUSE_SK_HOST_WORDS) packed_d2h's words, already stored by a launch of the forward: (tokens, lens, done)
+    host_words: Optional[tuple] = None
 
     block_accept_lens: Optional[torch.Tensor] = None
 
@@ -320,6 +322,11 @@ class GenerationBatchResult:
                 ):
                     # (no copy, no event: ``copy_done`` polls the words)
                     say_once("host", "a step's tokens reach the host as tagged words")
+                    premade, self.host_words = self.host_words, None
+                    if premade is not None and premade[0].shape == ids.shape and premade[1].shape == lens.shape:
+                        say_once("host_sk", "the words are stored by the draft KV commit launch (SGLANG_MUSE_SK_HOST_WORDS)")
+                        self.next_token_ids, self.accept_lens, self.copy_done = premade
+                        return
                     self.next_token_ids, self.accept_lens, self.copy_done = _host_words.put(
                         region, ids.shape, lens.shape
                     )

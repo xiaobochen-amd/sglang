@@ -162,7 +162,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["words_tag"])
 def set_kv_buffer_prefix_valid_tiled_fp8_layers(
     src_k_ptr,
     src_v_ptr,
@@ -178,6 +178,10 @@ def set_kv_buffer_prefix_valid_tiled_fp8_layers(
     dst_k_row_stride,
     dst_v_row_stride,
     block_size,
+    words_src_ptr,  # (HAS_WORDS) host_words' int64 region
+    words_dst_ptr,  # (HAS_WORDS) its pinned host slot
+    words_n,
+    words_tag,
     N_LAYERS: tl.constexpr,
     TILES: tl.constexpr,
     ROW_ELEMS: tl.constexpr,
@@ -185,6 +189,7 @@ def set_kv_buffer_prefix_valid_tiled_fp8_layers(
     FP8_MAX: tl.constexpr,
     PAGE: tl.constexpr = 1,
     HEAD_ELEMS: tl.constexpr = 1,
+    HAS_WORDS: tl.constexpr = False,
 ):
     """``set_kv_buffer_prefix_valid_tiled_fp8`` (host-scalar scales) for N_LAYERS layers in one launch: grid axis 2
     is layer * TILES + tile; ``layer_ptrs_ptr`` [4, N_LAYERS] int64 holds each layer's src K / src V / dst K / dst V
@@ -196,6 +201,16 @@ def set_kv_buffer_prefix_valid_tiled_fp8_layers(
     lt = tl.program_id(2)
     layer = lt // TILES
     tid = lt % TILES
+
+    if HAS_WORDS:
+        # one extra grid slice (lt == N_LAYERS * TILES): its first program runs _host_words_kernel's stores
+        if lt == N_LAYERS * TILES:
+            if bid == 0 and row == 0:
+                wi = tl.arange(0, 16)
+                wm = wi < words_n
+                wv = tl.load(words_src_ptr + wi, mask=wm, other=0) & 0xFFFFFFFF
+                tl.store(words_dst_ptr + wi, (words_tag.to(tl.int64) << 32) | wv, mask=wm)
+            return
 
     commit_len = tl.load(commit_len_ptr + bid)
     if row >= commit_len:

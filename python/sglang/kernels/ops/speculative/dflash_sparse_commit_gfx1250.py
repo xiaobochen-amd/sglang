@@ -23,9 +23,61 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.language.random import philox_impl
 
 # _merge_support_kernel and _sparse_chain_accept_kernel launch with Triton's default.
 _NUM_WARPS = 4
+
+# The in-kernel draw's scalar args carry bit 62, so they are int64 at every value and a new step never recompiles.
+_RNG_BIAS = 1 << 62
+# torch's grid-stride distribution kernel: one block of 256 threads, curand_uniform4 per thread, for numel <= 256.
+_TORCH_DIST_BLOCK = 256
+
+
+@triton.jit
+def _torch_uniform(seed_lo_b, seed_hi_b, off4_b, idx):
+    """torch.Tensor.uniform_(0, 1) of element ``idx`` of a contiguous CUDA/HIP fp32 tensor of at most 256 elements,
+    drawn at the default generator's (seed, offset = 4 * off4): curand_init(seed, subsequence=idx, offset), the x lane
+    of curand_uniform4 (rocrand: 2^-32 + v * 2^-32), then torch's reversal of 1.0 to 0.0."""
+    m32 = 0xFFFFFFFF
+    k0 = (seed_lo_b & m32).to(tl.uint32)
+    k1 = (seed_hi_b & m32).to(tl.uint32)
+    off4 = off4_b & 0x3FFFFFFFFFFFFFFF  # drops _RNG_BIAS (bit 62)
+    zero = idx.to(tl.uint32) * 0
+    c0 = zero + (off4 & m32).to(tl.uint32)
+    c1 = zero + ((off4 >> 32) & m32).to(tl.uint32)
+    r0, _, _, _ = philox_impl(c0, c1, idx.to(tl.uint32), zero, k0, k1, 10)
+    u = r0.to(tl.float32) * 2.3283064365386963e-10 + 2.3283064365386963e-10
+    return tl.where(u == 1.0, 0.0, u)
+
+
+@triton.jit(do_not_specialize=["seed_lo_b", "seed_hi_b", "off4_b"])
+def _torch_uniform_fill_kernel(out_ptr, n, seed_lo_b, seed_hi_b, off4_b, BLOCK: tl.constexpr):
+    j = tl.arange(0, BLOCK)
+    tl.store(out_ptr + j, _torch_uniform(seed_lo_b, seed_hi_b, off4_b, j), mask=j < n)
+
+
+def torch_uniform_draw(numel: int, device: torch.device) -> Optional[Tuple[int, int, int]]:
+    """Advance ``device``'s default generator exactly as ``uniform_`` on a contiguous ``numel``-element fp32 tensor there
+    would, and return that draw's args for ``_torch_uniform`` (None where this form does not hold: more than 256
+    elements, another current device, or a stream capture, whose draws the graph's own offsets serve)."""
+    if numel > _TORCH_DIST_BLOCK or device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index != torch.cuda.current_device():
+        return None
+    gen = torch.cuda.default_generators[index]
+    seed = gen.initial_seed()
+    offset = gen.get_offset()
+    # calc_execution_policy: one block, one curand_uniform4 per thread -> the philox offset advances by 4.
+    gen.set_offset(offset + 4)
+    return (seed & 0xFFFFFFFF) | _RNG_BIAS, (seed >> 32) | _RNG_BIAS, (offset // 4) | _RNG_BIAS
+
+
+def torch_uniform_fill(out: torch.Tensor, draw: Tuple[int, int, int]) -> None:
+    """``out`` (contiguous fp32, at most 256 elements) := the values ``uniform_`` drew at ``draw`` (gate / tests)."""
+    n = out.numel()
+    _torch_uniform_fill_kernel[(1,)](out, n, *draw, BLOCK=triton.next_power_of_2(max(n, 16)), num_warps=1)
 
 
 @triton.jit
@@ -45,7 +97,7 @@ def _support_probs_dev(
     return e / tl.sum(e, axis=0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rng_seed_lo", "rng_seed_hi", "rng_off4"])
 def _sparse_commit_kernel(
     gathered_ptr,  # [WORLD, num_rows, 2W] int32 (the pack's all-gather, rank-major)
     sup_vals_ptr,  # [num_rows, K_BLOCK] fp32 out
@@ -85,6 +137,10 @@ def _sparse_commit_kernel(
     softcap,
     max_top_k,
     vocab_size,
+    pool_ptr,  # [2 * NUM_SLOTS - 1] fp32 out (RNG_IN): the draft block's coins, then the accept's
+    rng_seed_lo,
+    rng_seed_hi,
+    rng_off4,
     W: tl.constexpr,
     WORLD: tl.constexpr,
     N_BLOCK: tl.constexpr,  # next_power_of_2(WORLD * W)
@@ -94,6 +150,7 @@ def _sparse_commit_kernel(
     KS: tl.constexpr,
     KS_BLOCK: tl.constexpr,
     HAS_RELAY: tl.constexpr,
+    RNG_IN: tl.constexpr,  # one request: the pool's uniform_ drawn here (torch's philox), not loaded
 ):
     # ---- _merge_support_kernel at this program's verify row
     mrow = tl.program_id(0).to(tl.int64)
@@ -133,6 +190,15 @@ def _sparse_commit_kernel(
     offs = tl.arange(0, K_BLOCK)
     ks = tl.arange(0, KS_BLOCK)
     ks_mask = ks < KS
+    if RNG_IN:
+        # the pool's uniform_ (draw_with_accept): element j of [2 * NUM_SLOTS - 1]; the accept's coins sit at
+        # NUM_SLOTS - 1 + s, its final draw last. Each pick is one nonzero lane plus zeros: exact.
+        pj = tl.arange(0, 2 * BLOCK)
+        pool_u = _torch_uniform(rng_seed_lo, rng_seed_hi, rng_off4, pj)
+        if mrow == 0:
+            tl.store(pool_ptr + pj, pool_u, mask=pj < 2 * NUM_SLOTS - 1)
+        coin_rng = tl.sum(tl.where(pj == NUM_SLOTS - 1 + s, pool_u, 0.0), axis=0)
+        final_rng = tl.sum(tl.where(pj == 2 * NUM_SLOTS - 2, pool_u, 0.0), axis=0)
     temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
     top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
     top_k = tl.minimum(tl.maximum(top_k, 1), vocab_size)
@@ -156,7 +222,10 @@ def _sparse_commit_kernel(
             other=0.0,
         ).to(tl.float32)
         q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
-        coin = tl.load(uni_ptr + pid * uni_stride + s)
+        if RNG_IN:
+            coin = coin_rng
+        else:
+            coin = tl.load(uni_ptr + pid * uni_stride + s)
         q_is_prob = (q > 0.0) & (q <= 1.0)
         accept = (q_is_prob & (coin * q < p)).to(tl.int32)
         # the walk stopped here (go == 0): the residual of p and the selector's q at row s
@@ -178,7 +247,10 @@ def _sparse_commit_kernel(
     sorted_ids = (keys >> 32).to(tl.int32)
     sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
     cdf = tl.cumsum(sorted_val, axis=0)
-    target_u = tl.load(uni_final_ptr + pid) * norm_sum
+    if RNG_IN:
+        target_u = final_rng * norm_sum
+    else:
+        target_u = tl.load(uni_final_ptr + pid) * norm_sum
     final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
     if final_token == 2147483647:
         final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
@@ -301,13 +373,21 @@ def sparse_commit(
     future_indices: Optional[torch.Tensor] = None,
     relay_seq_lens: Optional[torch.Tensor] = None,
     relay_tokens: Optional[torch.Tensor] = None,
+    rng_pool: Optional[torch.Tensor] = None,
+    rng_draw: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``merge_shard_topk`` -> ``sparse_chain_speculative_sampling`` -> ``zeros_like`` -> ``dflash_commit_block``
     (-> the relay scatters ``relay_seq_lens[future_indices] = new_seq_lens``, ``relay_tokens[future_indices] =
     bonus``) in one launch, bit for bit. ``gathered`` [world * bs * block, 2W] int32 is the pack's rank-major
     all-gather. Returns ``(sup_vals, sup_ids, correct_len int32, bonus int64, cap_trim int32)``; the commit outputs
-    go to ``out_tokens`` / ``accept_lens_out`` / ``new_seq_lens_out``."""
+    go to ``out_tokens`` / ``accept_lens_out`` / ``new_seq_lens_out``. With ``rng_pool`` (one request, contiguous fp32
+    [2 * block - 1]) and ``rng_draw`` (``torch_uniform_draw``'s args), the launch also makes ``rng_pool.uniform_()``'s
+    values at that draw, stores them there, and takes its coins from them (``uniform_samples*`` are not read)."""
     bs, num_slots = candidates.shape
+    rng_in = rng_draw is not None
+    if rng_in:
+        assert bs == 1 and rng_pool is not None and rng_pool.dtype == torch.float32 and rng_pool.is_contiguous()
+        assert rng_pool.numel() == 2 * num_slots - 1
     num_rows = bs * num_slots
     w = gathered.shape[1] // 2
     k_block = max(16, triton.next_power_of_2(max_top_k))
@@ -359,6 +439,8 @@ def sparse_commit(
         softcap,
         max_top_k,
         vocab_size,
+        rng_pool if rng_in else uniform_samples,
+        *(rng_draw if rng_in else (_RNG_BIAS, _RNG_BIAS, _RNG_BIAS)),
         W=w,
         WORLD=world,
         N_BLOCK=triton.next_power_of_2(world * w),
@@ -368,6 +450,7 @@ def sparse_commit(
         KS=ks,
         KS_BLOCK=triton.next_power_of_2(ks),
         HAS_RELAY=has_relay,
+        RNG_IN=rng_in,
         num_warps=_NUM_WARPS,
     )
     return sup_vals, sup_ids, correct_len, bonus, cap_trim

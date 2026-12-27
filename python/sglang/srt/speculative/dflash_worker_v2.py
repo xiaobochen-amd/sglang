@@ -108,6 +108,7 @@ from sglang.srt.speculative.dflash_sparse_verify import (
     SparseSupport,
 )
 from sglang.srt.speculative.dflash_utils import (
+    SIM_ACCEPT_FUSED_HIP,
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     block_accept_tokens,
@@ -117,6 +118,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
+    prewarm_dflash_simulated_accept,
 )
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
@@ -183,7 +185,10 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_RNG, checking, expect_equal
+from sglang.kernels.ops.memory.host_words import MAX_WORDS as HOST_WORDS_MAX
+from sglang.kernels.ops.memory.host_words import RING as HOST_WORDS_RING
+from sglang.kernels.ops.memory.host_words import launch_host_words
+from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_HOST, GLUE_RNG, checking, expect_equal
 from sglang.srt.utils import (
     async_h2d,
     is_cuda,
@@ -383,7 +388,7 @@ def _selector_lattice(draft_model, block_hidden, anchor_token_ids):
 # Candidates, lattice scores, tokens and q equal the stock chain bit for bit; the projection is an in-order FP32 sum
 # (hipBLASLt's split-K order differs, same error vs FP64), identical on every rank.
 _MUSE_DRAFT_SELECT_GFX1250 = os.environ.get("SGLANG_MUSE_DRAFT_SELECT_GFX1250", "0") == "1"
-# (ED2 head, lane DRAFT port; default off) the gfx1250 selection's head after lmhead_proj in fewer, shorter launches
+# (ED2 head; default off) the gfx1250 selection's head after lmhead_proj in fewer, shorter launches
 # (with SGLANG_MUSE_DRAFT_SELECT_GFX1250): the local top-k on int32 keys (dflash_select_gfx1250.topk_packed_keys), the
 # rows' temperature / greedy resolve folded into the lattice launch, and the walk with the lattices loaded up front
 # (select_walk2). Same tokens / candidates / q bits.
@@ -438,6 +443,14 @@ _MUSE_DRAFT_PREP_ONE = os.environ.get("SGLANG_MUSE_DRAFT_PREP_ONE", "0") == "1"
 # R6K PA1 (HIP): a sparse sampled verify's support merge, accept, cutoff zeros, commit and relay scatters in one
 # launch after the served pack + all-gather (dflash_sparse_commit_gfx1250; every output bitwise the served chain's).
 _MUSE_R6K_PA1 = os.environ.get("SGLANG_MUSE_R6K_PA1", "0") == "1"
+# (with R6K_PA1 and SGLANG_MUSE_GLUE_FOLD & 16, one request; default off) the pool's uniform_ inside the PA1 launch:
+# torch's philox at the generator's own (seed, offset), which advances as uniform_ advances it. Same values, same
+# generator state after; one launch less.
+_MUSE_PA1_RNG = os.environ.get("SGLANG_MUSE_PA1_RNG", "0") == "1"
+# (with SGLANG_MUSE_GLUE_FOLD & 32 and SET_KV_ONE_LAUNCH, one request; default off) a step's host words stored by an
+# extra program of the draft KV commit's multi-layer launch instead of their own launch after the step. The words then
+# say that every launch before that commit finished (the tokens are final), not the step's last launch.
+_MUSE_SK_HOST_WORDS = os.environ.get("SGLANG_MUSE_SK_HOST_WORDS", "0") == "1"
 
 
 def _gfx1250_select_static_ok(draft_model) -> bool:
@@ -623,6 +636,20 @@ class _SelectorDraftSampler:
         self._drawn = True
         coins = self._pool[:, self.block_size - 1 :]
         return coins[:, : block - 1], coins[:, block - 1]
+
+    def draw_with_accept_in_launch(self, bs: int, block: int):
+        """(SGLANG_MUSE_PA1_RNG) ``draw_with_accept`` left to the accept launch: the generator advances here as the
+        pool's ``uniform_`` would, and the launch makes and stores the same values. Returns (pool row, draw args), or
+        None where ``draw_with_accept`` must run."""
+        if not self._draws_ahead or bs != 1 or block != self.block_size:
+            return None
+        from sglang.kernels.ops.speculative.dflash_sparse_commit_gfx1250 import torch_uniform_draw
+
+        draw = torch_uniform_draw(self._pool.numel(), self._pool.device)
+        if draw is None:
+            return None
+        self._drawn = True
+        return self._pool[0], draw
 
     def _block_uniforms(self, bs: int) -> torch.Tensor:
         u = self.uniforms[:bs]
@@ -1111,6 +1138,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._r6k_accept: Optional[tuple] = None
         self._r6k_pa1_logged = False
         self._r6k_pa1_refused = False
+        # SGLANG_MUSE_SK_HOST_WORDS: this step's reserved host words, until the draft KV commit takes them.
+        self._sk_words: Optional[tuple] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.block_size), device=self.device
@@ -1651,6 +1680,8 @@ class DFlashWorkerV2(BaseSpecWorker):
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
+        if SIMULATE_ACC_LEN > 0 and SIM_ACCEPT_FUSED_HIP:
+            prewarm_dflash_simulated_accept(self.device)
         # HIP has no sampling-verify prewarm below; compile the sparse verify here (no collective, same on every rank).
         if is_hip() and self._hosts_draft and self._sparse_verify is not None and self.selector is not None:
             self._sparse_verify.prewarm(
@@ -3484,11 +3515,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        words, self._sk_words = self._sk_words, None
         with batch_prefix_valid_fp8(
             enabled=_MUSE_SET_KV_ONE_LAUNCH
             and ctx_cache_loc_2d is not None
             and commit_lens is not None
-            and not torch.cuda.is_current_stream_capturing()
+            and not torch.cuda.is_current_stream_capturing(),
+            words=words,
         ):
             if early_kv is not None:
                 torch.cuda.current_stream(self.device).wait_event(self._early_fc_done)
@@ -3818,6 +3851,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         packed = next(b for b in self._packed_tok_len_bufs if b.data_ptr() == base)
         return packed[: n + (bs + 1) // 2], n, bs
 
+    def _reserve_sk_host_words(self, *, batch: ScheduleBatch, accept, layout) -> Optional[tuple]:
+        """(SGLANG_MUSE_SK_HOST_WORDS) The words copy_to_cpu would put for this step, reserved for the draft KV commit's
+        launch: ``HostWordRing.reserve``'s (words, (tokens, lens, done)), or None (copy_to_cpu keeps its own launch).
+        copy_to_cpu takes them only where it takes the words path at all."""
+        if not (_MUSE_SK_HOST_WORDS and _MUSE_SET_KV_ONE_LAUNCH and GLUE_HOST) or batch.return_logprob:
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            return None  # a replay would store this step's tag again
+        if accept.cap_trim_lens is not None or layout is not None:
+            return None
+        packed = self._packed_d2h_region(accept.tokens, accept.accept_lens)
+        if packed is None:
+            return None
+        region, n_tok, nb = packed
+        if nb != 1 or region.numel() != n_tok + 1 or region.numel() > HOST_WORDS_MAX:
+            return None
+        return HOST_WORDS_RING.reserve(region, accept.tokens.reshape(-1).shape, accept.accept_lens.shape)
+
     def _next_accept_bonus_buffers(
         self, bs: int
     ) -> tuple[
@@ -3915,8 +3966,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                 gathered, world=tp_group.world_size, softcap=target_lp.final_logit_softcapping, max_top_k=max_top_k
             )
         bs, block = candidates.shape
-        coins = self._draft_sampler.draw_with_accept(bs, block) if hasattr(self._draft_sampler, "draw_with_accept") else None
-        if coins is not None:
+        in_launch = (
+            self._draft_sampler.draw_with_accept_in_launch(bs, block)
+            if _MUSE_PA1_RNG and hasattr(self._draft_sampler, "draw_with_accept_in_launch")
+            else None
+        )
+        coins = (
+            None
+            if in_launch is not None
+            else self._draft_sampler.draw_with_accept(bs, block) if hasattr(self._draft_sampler, "draw_with_accept") else None
+        )
+        if in_launch is not None:
+            # (the launch makes the pool's values; these views are passed, not read)
+            uniform_samples, uniform_samples_final = in_launch[0][block - 1 : 2 * block - 2].view(1, -1), in_launch[0][-1:]
+        elif coins is not None:
             uniform_samples, uniform_samples_final = coins
         else:
             uniform_samples = torch.rand((bs, block - 1), dtype=torch.float32, device=candidates.device)
@@ -3949,13 +4012,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             future_indices=None if relay is None else future_indices,
             relay_seq_lens=None if relay is None else relay.new_seq_lens,
             relay_tokens=None if relay is None else relay.output_tokens,
+            rng_pool=None if in_launch is None else in_launch[0],
+            rng_draw=None if in_launch is None else in_launch[1],
         )
         self._r6k_accept = (num_correct, bonus, cap_trim, accept_lens, accept_tokens, new_seq_lens)
         if not self._r6k_pa1_logged and get_parallel().tp_rank == 0:
             self._r6k_pa1_logged = True
             logger.info(
-                "R6K PA1: a sparse sampled verify's merge, accept and commit run in one launch (relay scatters %s)",
+                "R6K PA1: a sparse sampled verify's merge, accept and commit run in one launch (relay scatters %s, "
+                "pool draw %s)",
                 "on" if relay is not None else "off",
+                "in the launch (SGLANG_MUSE_PA1_RNG)" if in_launch is not None else "served",
             )
         if relay is not None:
             # publish / stash skip the scatters the launch made (as after dflash_verify_commit's relay scatters)
@@ -4187,6 +4254,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=new_seq_lens,
             )
             cap_trim_lens = None
+            if SIM_ACCEPT_FUSED_HIP:
+                # The kernel rewrites the relayed outputs without a version bump;
+                # publish / stash must scatter the forced values, as after the eager overwrite.
+                self._commit_relay_pending = None
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + accept_lens.to(prefix_lens.dtype)
 
@@ -5228,6 +5299,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             else self._draft_write_ids(iteration_ids)
         )
         preprojected = None
+        sk_words = self._reserve_sk_host_words(batch=batch, accept=accept, layout=layout)
+        self._sk_words = None if sk_words is None else sk_words[0]
         if one_gather_fc is not None:
             # project_target_hidden's tail on the fc slices the accept's all-gather brought
             with (
@@ -5258,6 +5331,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
             ),
         )
+        if self._sk_words is not None:
+            # the append took no path through the batched commit: the words' own launch, right after it
+            launch_host_words(self._sk_words)
+            self._sk_words = None
 
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
@@ -5287,6 +5364,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
             packed_d2h=self._packed_d2h_region(accept.tokens, accept.accept_lens),
+            host_words=None if sk_words is None else sk_words[1],
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,

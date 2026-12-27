@@ -46,6 +46,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8_layers,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+from sglang.kernels.ops.memory.host_words import launch_host_words
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
@@ -397,10 +398,14 @@ _PREFIX_VALID_FP8_OFFS: dict = {}
 
 
 @contextmanager
-def batch_prefix_valid_fp8(enabled: bool = True):
+def batch_prefix_valid_fp8(enabled: bool = True, words: Optional[tuple] = None):
+    """``words`` (``HostWordRing.reserve``'s): stored by an extra program of the multi-layer launch, or by their own
+    launch after the context's launches where that launch does not run."""
     global _PREFIX_VALID_FP8_BATCH
     if not enabled or _PREFIX_VALID_FP8_BATCH is not None:
         yield
+        if words is not None:
+            launch_host_words(words)
         return
     calls: list = []
     _PREFIX_VALID_FP8_BATCH = calls
@@ -408,7 +413,8 @@ def batch_prefix_valid_fp8(enabled: bool = True):
         yield
     finally:
         _PREFIX_VALID_FP8_BATCH = None
-    _flush_prefix_valid_fp8(calls)
+    if not _flush_prefix_valid_fp8(calls, words) and words is not None:
+        launch_host_words(words)
 
 
 def _prefix_valid_fp8_launch(c: dict) -> None:
@@ -438,9 +444,10 @@ def _prefix_valid_fp8_launch(c: dict) -> None:
     )
 
 
-def _flush_prefix_valid_fp8(calls: list) -> None:
+def _flush_prefix_valid_fp8(calls: list, words: Optional[tuple] = None) -> bool:
+    """Returns whether ``words`` rode the multi-layer launch."""
     if not calls:
-        return
+        return False
     c0 = calls[0]
     same = ("loc_2d", "commit_lens")
     uniform = ("row_dim", "elems_per_tile", "num_warps", "page_size", "head_dim", "grid")
@@ -470,7 +477,7 @@ def _flush_prefix_valid_fp8(calls: list) -> None:
     if len(calls) < 2 or not all(_matches(c) for c in calls):
         for c in calls:
             _prefix_valid_fp8_launch(c)
-        return
+        return False
     n = len(calls)
     key = tuple(
         (c["k"].data_ptr(), c["v"].data_ptr(), c["k_cache"].data_ptr(), c["v_cache"].data_ptr())
@@ -479,7 +486,7 @@ def _flush_prefix_valid_fp8(calls: list) -> None:
     if any(p % 16 for p in sum(key, ())):
         for c in calls:
             _prefix_valid_fp8_launch(c)
-        return
+        return False
     ptrs = _PREFIX_VALID_FP8_OFFS.get(key)
     if ptrs is None:
         # absolute per-layer addresses (an offset from one tensor argument into another breaks the backend's 32-bit
@@ -490,7 +497,9 @@ def _flush_prefix_valid_fp8(calls: list) -> None:
         ptrs = torch.tensor(rows, dtype=torch.int64, device=c0["k"].device)
         _PREFIX_VALID_FP8_OFFS[key] = ptrs
     grid = c0["grid"]
-    set_kv_buffer_prefix_valid_tiled_fp8_layers[(grid[0], grid[1], grid[2] * n)](
+    has_words = words is not None
+    w_src, w_dst, w_n, w_tag = words if has_words else (c0["commit_lens"], c0["commit_lens"], 0, 0)
+    set_kv_buffer_prefix_valid_tiled_fp8_layers[(grid[0], grid[1], grid[2] * n + int(has_words))](
         c0["k"],
         c0["v"],
         c0["k_cache"],
@@ -505,6 +514,10 @@ def _flush_prefix_valid_fp8(calls: list) -> None:
         int(c0["k_cache"].stride(0)),
         int(c0["v_cache"].stride(0)),
         int(c0["loc_2d"].shape[1]),
+        w_src,
+        w_dst,
+        w_n,
+        w_tag,
         N_LAYERS=n,
         TILES=grid[2],
         ROW_ELEMS=c0["row_dim"],
@@ -512,9 +525,11 @@ def _flush_prefix_valid_fp8(calls: list) -> None:
         FP8_MAX=torch.finfo(c0["k_cache"].dtype).max,
         PAGE=c0["page_size"],
         HEAD_ELEMS=c0["head_dim"],
+        HAS_WORDS=has_words,
         num_warps=c0["num_warps"],
         num_stages=2,
     )
+    return has_words
 
 
 def _set_kv_buffer_prefix_valid_impl_fp8(
