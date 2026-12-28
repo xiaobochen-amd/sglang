@@ -204,12 +204,18 @@ class MuseSpark1xLogitsProcessor(OSSLogitsProcessor):
             return None
         shard_width = w.shape[0]
         start = get_parallel().tp_group.rank_in_group * shard_width
+        from sglang.srt.utils import muse_glue
+
+        ep = muse_glue.take_epoch() if muse_glue.VFOLD_EPOCH_IN_LMHEAD else None
+        if ep is not None:
+            muse_glue.say_once("vfold_ep", "the lm_head argmax launch advances the step epoch (SGLANG_MUSE_VFOLD & 4)")
         logits, part_val, part_idx = lmhead_fp32_argmax(
             x,
             w,
             scale=self.logit_scale,
             softcap=self.final_logit_softcapping,
             valid_width=self._shard_valid_width(start, shard_width),
+            epoch=ep,
         )
         return logits, (part_val, part_idx)
 

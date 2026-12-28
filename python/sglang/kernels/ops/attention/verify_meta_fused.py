@@ -146,14 +146,24 @@ def _verify_meta_fill_kernel(
     DRAFT_NUM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    HOIST: tl.constexpr = False,
 ):
     block_id = tl.program_id(0)
     kv_len = tl.load(seq_lens_ptr).to(tl.int64) + DRAFT_NUM
     if block_id == 0:
         o = tl.arange(0, FILL_BLOCK)
-        for i in tl.static_range(N_FILL):
-            m = o < fill_sizes[i]
-            tl.store(fill_dsts[i] + o, tl.load(fill_srcs[i] + o, mask=m, other=0), mask=m)
+        if HOIST:
+            # (SGLANG_MUSE_VFOLD & 1) every source loaded before the first store: no source is a slot this launch
+            # writes (``fill_source``), so the copies wait one load round trip instead of one each; the same values
+            vals = ()
+            for i in tl.static_range(N_FILL):
+                vals = vals + (tl.load(fill_srcs[i] + o, mask=o < fill_sizes[i], other=0),)
+            for i in tl.static_range(N_FILL):
+                tl.store(fill_dsts[i] + o, vals[i], mask=o < fill_sizes[i])
+        else:
+            for i in tl.static_range(N_FILL):
+                m = o < fill_sizes[i]
+                tl.store(fill_dsts[i] + o, tl.load(fill_srcs[i] + o, mask=m, other=0), mask=m)
         ml = o < num_loc
         loc = tl.load(loc_ptr + o, mask=ml, other=0).to(tl.int64)
         # (a negative id indexes from the end, as the served fancy index does)
@@ -221,6 +231,7 @@ def verify_meta_fill_fused(
     swa_slot_mapping: torch.Tensor,
     seqlen_k: torch.Tensor,
     seqlen_k_i32: torch.Tensor,
+    hoist: bool = False,
 ) -> None:
     """(SGLANG_MUSE_GLUE_FOLD & 8) One request: ``verify_meta_fused``, the verify graph's pending input-slot copies
     ``fill`` [(slot, source)] and ``swa_out_cache_loc = swa_slot_mapping[out_cache_loc]`` in one launch. Every input that
@@ -249,4 +260,5 @@ def verify_meta_fill_fused(
         DRAFT_NUM=draft_num,
         PAGE_SIZE=page_size,
         BLOCK_SIZE=block,
+        **({"HOIST": True} if hoist else {}),
     )

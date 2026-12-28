@@ -31,6 +31,24 @@ logger = logging.getLogger(__name__)
 GLUE = int(os.environ.get("SGLANG_MUSE_GLUE_FOLD", "0"))
 GLUE_RELAY, GLUE_CONST, GLUE_DRAFT, GLUE_VERIFY, GLUE_RNG, GLUE_HOST, GLUE_TOPK = (bool(GLUE & (1 << b)) for b in range(7))
 GLUE_CHECK = int(os.environ.get("SGLANG_MUSE_GLUE_CHECK", "0"))
+# SGLANG_MUSE_VFOLD: bit mask of bitwise folds around a one-request DFlash step (default 0).
+#   1: the verify metadata launch loads every slot source before its first store.
+#   2: the draft prep writes the bonus token in front of the draft walk's output, so the verify block is not copied.
+#   4: the lm_head argmax launch advances the monokernel step epoch (EPOCH_HANDOFF) instead of a separate add.
+#   8: the sparse commit launch loads every accept / commit input before its merge.
+VFOLD = int(os.environ.get("SGLANG_MUSE_VFOLD", "0"))
+VFOLD_META_HOIST, VFOLD_DRAFT_IN_PLACE, VFOLD_EPOCH_IN_LMHEAD, VFOLD_COMMIT_HOIST = (
+    bool(VFOLD & (1 << b)) for b in range(4)
+)
+# The monokernel step epoch (int32, element 0), set by the monokernel forward before the logits processor. The launch
+# that advances it takes it; if it is still set afterwards, the forward adds it itself, in the same stream position.
+EPOCH_HANDOFF = [None]
+
+
+def take_epoch():
+    ep = EPOCH_HANDOFF[0]
+    EPOCH_HANDOFF[0] = None
+    return ep
 
 DRAFT_SLOTS = ("input_ids", "positions", "out_cache_loc", "req_pool_indices", "seq_lens")
 

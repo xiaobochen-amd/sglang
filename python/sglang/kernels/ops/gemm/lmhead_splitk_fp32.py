@@ -74,6 +74,8 @@ def _lmhead_argmax(
     BK: tl.constexpr,
     HAS_SCALE: tl.constexpr,
     SUB: tl.constexpr = 0,
+    EP=None,
+    HAS_EP: tl.constexpr = False,
 ):
     # _lmhead_partial at SK = 1 (same loads, dots and order), then in the epilogue: the logit scale (the
     # ``logits.mul_(scale)`` that follows the head), the store, and softcap_row_argmax's partial step on the
@@ -81,6 +83,11 @@ def _lmhead_argmax(
     # SUB > 0: per row and SUB-column group of the tile instead -> PV / PI [M, NT * (BN // SUB)]. A max across the
     # whole tile costs ~5 us at 8 rows on gfx1250 (the cross-warp step); 16-column groups stay inside one warp.
     pn, pm = tl.program_id(0), tl.program_id(1)
+    if HAS_EP:
+        # (SGLANG_MUSE_VFOLD & 4) the target step's epoch moves on here, not in its own add launch: every launch of the
+        # step that reads it ended before this one began (stream order)
+        if (pn == 0) & (pm == 0):
+            tl.store(EP, tl.load(EP) + 1)
     m = pm * BM + tl.arange(0, BM)
     n = pn * BN + tl.arange(0, BN)
     k = tl.arange(0, BK)
@@ -350,6 +357,7 @@ def lmhead_fp32_argmax(
     scale,
     softcap: float,
     valid_width: int,
+    epoch: torch.Tensor = None,
 ):
     """``lmhead_fp32(x, w)`` with ``logits.mul_(scale)`` (None: unscaled) and softcap_row_argmax's partial step
     folded into its epilogue. Returns ``(logits, part_val, part_idx)``: the FP32 logits bit for bit those of the
@@ -393,5 +401,6 @@ def lmhead_fp32_argmax(
         sub,
         num_warps=warps,
         num_stages=stages,
+        **({"EP": epoch, "HAS_EP": True} if epoch is not None else {}),
     )
     return y, part_val, part_idx

@@ -18,6 +18,10 @@ scans the vocabulary in the chain sampler. Here instead:
 Off the support p = 0, so the support holds the whole residual. The final CDF is
 walked in token-id order, the order the dense kernel scans the vocabulary, so both
 pick the same token for the same coin up to fp32 summation order.
+
+With ``--speculative-use-block-verification`` the accept is block verification
+(``_block_row_terms`` per row, ``_block_verify_select``, ``_block_verify_bonus``): the same support, the same draws,
+the dense kernel's rule.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import ctypes
 import logging
 import os
 import subprocess
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 import triton
@@ -150,6 +154,88 @@ def _support_probs(
 
 
 @triton.jit
+def _block_row_terms(ids, p_val, kept, draft_token, qi, qv):
+    """One verify row's block-verification terms, the chain accept's own arithmetic on that row: p and q at the row's
+    draft token (p is 0 off the support), and the selector's q at each support id (the ids are distinct per row),
+    guarded as the dense residual guards q."""
+    p_d = tl.sum(tl.where(kept & (ids == draft_token), p_val, 0.0), axis=0)
+    q_d = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
+    match = ids[:, None] == qi[None, :]
+    q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
+    q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
+    return p_d, q_d, q_sup
+
+
+@triton.jit
+def _block_verify_select(p2, q2, p_d, q_d, kept, coins, NUM_SLOTS: tl.constexpr, SLOTS_BLOCK: tl.constexpr):
+    """Block verification's accept (Sun et al. 2024, arXiv:2403.10444, Algorithm 2), the rule of
+    ``speculative_sampling_classic_kernel`` with ``BLOCK_VERIFICATION`` on the support: row s of ``p2`` / ``q2`` holds p and
+    the guarded q of verify row s on its kept top-k, lane s of ``p_d`` / ``q_d`` p and q at draft s + 1, lane i of
+    ``coins`` prefix i's coin (the coin of draft i). Off the support p = 0, so every residual mass lives on it.
+    Returns (tau = accepted drafts, r_tau, the residual's normalizer or -1)."""
+    rows = tl.arange(0, SLOTS_BLOCK)
+    # prefix weights r_i = min(r_{i-1} * p_i / q_i, 1) (0 where q is not a probability), the dense kernel's serial
+    # arithmetic; lane i holds r_i (r_0 = 1)
+    r = 1.0
+    r_vec = tl.where(rows == 0, 1.0, 0.0)
+    for step in tl.static_range(1, NUM_SLOTS):
+        ps = tl.sum(tl.where(rows == step - 1, p_d, 0.0), axis=0)
+        qs = tl.sum(tl.where(rows == step - 1, q_d, 0.0), axis=0)
+        q_is_prob = (qs > 0.0) & (qs <= 1.0)
+        r = tl.where(q_is_prob, tl.minimum(r * ps / qs, 1.0), 0.0)
+        r_vec = tl.where(rows == step, r, r_vec)
+    # every prefix i at once (lane i): the residual mass R_i = sum(max(r_i * p_i - q_i, 0)) for 1 <= i <= NUM_SLOTS - 2
+    # and 0 < r_i < 1, h_i = R_i / (R_i + 1 - r_i) there and h_i = r_i otherwise; the prefix passes when its coin is
+    # below r_i and below h_i. The dense kernel walks the prefixes from the longest down and takes the first that
+    # passes: the largest passing i.
+    mass = tl.sum(tl.where(kept[None, :], tl.maximum(r_vec[:, None] * p2 - q2, 0.0), 0.0), axis=1)
+    inner = (rows >= 1) & (rows < NUM_SLOTS - 1) & (r_vec > 0.0) & (r_vec < 1.0)
+    h = tl.where(inner, mass / (mass + 1.0 - r_vec), r_vec)
+    passes = (rows >= 1) & (rows < NUM_SLOTS) & (coins < r_vec) & (coins < h)
+    tau = tl.max(tl.where(passes, rows, 0), axis=0)
+    sel = rows == tau
+    scale = tl.sum(tl.where(sel, r_vec, 0.0), axis=0)  # r_tau (1 for tau = 0)
+    # the dense kernel reuses R_tau as the residual's normalizer where it computed one (-1: none)
+    norm_sum = tl.sum(tl.where(sel, tl.where(inner, mass, -1.0), 0.0), axis=0)
+    return tau, scale, norm_sum
+
+
+@triton.jit
+def _block_verify_bonus(p2, q2, kept, tau, scale, norm_sum, ids_row, u_final, NUM_SLOTS: tl.constexpr,
+                        SLOTS_BLOCK: tl.constexpr):
+    """The bonus token: p of the last row if every draft is accepted, else the residual max(r_tau * p - q, 0) of row
+    tau, sampled with the final coin over the support walked in token-id order, as the dense kernel scans the
+    vocabulary. ``ids_row`` is row tau's support ids."""
+    rows = tl.arange(0, SLOTS_BLOCK)
+    at = rows[:, None] == tau
+    p_row = tl.sum(tl.where(at, p2, 0.0), axis=0)
+    q_row = tl.sum(tl.where(at, q2, 0.0), axis=0)
+    if tau == NUM_SLOTS - 1:
+        val = p_row
+    else:
+        diff = scale * p_row - q_row
+        val = tl.where(diff > 0.0, diff, 0.0)
+    val = tl.where(kept, val, 0.0)
+    if norm_sum < 0.0:
+        norm_sum = tl.sum(val, axis=0)
+    # A degenerate residual falls back to p, as the chain's sparse accept does.
+    if norm_sum <= 0.0:
+        val = tl.where(kept, p_row, 0.0)
+        norm_sum = tl.sum(val, axis=0)
+    # val >= +0, so its bits stay in the low half
+    sid = tl.where(kept, ids_row, 2147483647).to(tl.int64)
+    keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
+    sorted_ids = (keys >> 32).to(tl.int32)
+    sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+    cdf = tl.cumsum(sorted_val, axis=0)
+    target_u = u_final * norm_sum
+    final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
+    if final_token == 2147483647:
+        final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
+    return final_token
+
+
+@triton.jit
 def _sparse_chain_accept_kernel(
     sup_vals_ptr,  # [bs * NUM_SLOTS, K_BLOCK] fp32
     sup_ids_ptr,  # [bs * NUM_SLOTS, K_BLOCK] int32
@@ -175,6 +261,8 @@ def _sparse_chain_accept_kernel(
     K_BLOCK: tl.constexpr,
     KS: tl.constexpr,
     KS_BLOCK: tl.constexpr,
+    BLOCK_VERIFICATION: tl.constexpr = False,  # passed only when on: the off kernel is the served one
+    SLOTS_BLOCK: tl.constexpr = 8,  # next_power_of_2(NUM_SLOTS), block verification only
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, K_BLOCK)
@@ -186,83 +274,120 @@ def _sparse_chain_accept_kernel(
     top_k = tl.minimum(top_k, max_top_k)
     kept = offs < top_k
 
-    num_correct = 0
-    cur_row = 0
-    step = 1
-    go = 1
-    while (step < NUM_SLOTS) and (go == 1):
-        draft_token = tl.load(candidates_ptr + pid * cand_stride + step).to(tl.int32)
+    if BLOCK_VERIFICATION:
+        # every verify row's terms (the row-parallel work of the one-launch commit), then the accept and the bonus
+        lanes = tl.arange(0, SLOTS_BLOCK)
+        p2 = tl.zeros((SLOTS_BLOCK, K_BLOCK), dtype=tl.float32)
+        q2 = tl.zeros((SLOTS_BLOCK, K_BLOCK), dtype=tl.float32)
+        p_d = tl.zeros((SLOTS_BLOCK,), dtype=tl.float32)
+        q_d = tl.zeros((SLOTS_BLOCK,), dtype=tl.float32)
+        for srow in tl.static_range(0, NUM_SLOTS):
+            row = pid * NUM_SLOTS + srow
+            ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
+            p_val = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
+            p2 = tl.where((lanes == srow)[:, None], p_val[None, :], p2)
+            if srow < NUM_SLOTS - 1:
+                draft_token = tl.load(candidates_ptr + pid * cand_stride + (srow + 1)).to(tl.int32)
+                qi = tl.load(
+                    q_ids_ptr + pid * q_ids_stride_b + srow * q_ids_stride_s + ks,
+                    mask=ks_mask,
+                    other=-1,
+                ).to(tl.int32)
+                qv = tl.load(
+                    q_vals_ptr + pid * q_vals_stride_b + srow * q_vals_stride_s + ks,
+                    mask=ks_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                pd_s, qd_s, q_sup = _block_row_terms(ids, p_val, kept, draft_token, qi, qv)
+                q2 = tl.where((lanes == srow)[:, None], q_sup[None, :], q2)
+                p_d = tl.where(lanes == srow, pd_s, p_d)
+                q_d = tl.where(lanes == srow, qd_s, q_d)
+        coins = tl.load(uni_ptr + pid * uni_stride + (lanes - 1), mask=(lanes >= 1) & (lanes < NUM_SLOTS), other=1.0)
+        tau, scale, norm_sum = _block_verify_select(p2, q2, p_d, q_d, kept, coins, NUM_SLOTS, SLOTS_BLOCK)
+        ids_row = tl.load(sup_ids_ptr + (pid * NUM_SLOTS + tau) * K_BLOCK + offs)
+        final_token = _block_verify_bonus(
+            p2, q2, kept, tau, scale, norm_sum, ids_row, tl.load(uni_final_ptr + pid), NUM_SLOTS, SLOTS_BLOCK
+        )
+        tl.store(correct_len_ptr + pid, tau.to(tl.int32))
+        tl.store(bonus_ptr + pid, final_token.to(tl.int64))
+    else:
+        num_correct = 0
+        cur_row = 0
+        step = 1
+        go = 1
+        while (step < NUM_SLOTS) and (go == 1):
+            draft_token = tl.load(candidates_ptr + pid * cand_stride + step).to(tl.int32)
+            row = pid * NUM_SLOTS + cur_row
+            ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
+            probs = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
+            p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
+            qi = tl.load(
+                q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
+                mask=ks_mask,
+                other=-1,
+            ).to(tl.int32)
+            qv = tl.load(
+                q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
+                mask=ks_mask,
+                other=0.0,
+            ).to(tl.float32)
+            q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
+            coin = tl.load(uni_ptr + pid * uni_stride + (step - 1))
+            q_is_prob = (q > 0.0) & (q <= 1.0)
+            if q_is_prob & (coin * q < p):
+                num_correct += 1
+                cur_row = step
+                step += 1
+            else:
+                go = 0
+
+        tl.store(correct_len_ptr + pid, num_correct.to(tl.int32))
+
         row = pid * NUM_SLOTS + cur_row
         ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
-        probs = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
-        p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
-        q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
-        coin = tl.load(uni_ptr + pid * uni_stride + (step - 1))
-        q_is_prob = (q > 0.0) & (q <= 1.0)
-        if q_is_prob & (coin * q < p):
-            num_correct += 1
-            cur_row = step
-            step += 1
+        p_val = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
+        if go == 1:
+            # Every draft accepted: sample the bonus from p of the last row.
+            val = p_val
         else:
-            go = 0
-
-    tl.store(correct_len_ptr + pid, num_correct.to(tl.int32))
-
-    row = pid * NUM_SLOTS + cur_row
-    ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
-    p_val = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
-    if go == 1:
-        # Every draft accepted: sample the bonus from p of the last row.
-        val = p_val
-    else:
-        # q at each support id: the selector's candidate ids are distinct per
-        # row, so the matching entry is the scattered dense q.
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
-        match = ids[:, None] == qi[None, :]
-        q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
-        q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
-        diff = p_val - q_sup
-        val = tl.where(diff > 0.0, diff, 0.0)
-    val = tl.where(kept, val, 0.0)
-    norm_sum = tl.sum(val, axis=0)
-    # A degenerate residual (q >= p on the whole support) falls back to p, where the
-    # dense kernel emits token vocab_size - 1.
-    if norm_sum <= 0.0:
-        val = tl.where(kept, p_val, 0.0)
+            # q at each support id: the selector's candidate ids are distinct per
+            # row, so the matching entry is the scattered dense q.
+            qi = tl.load(
+                q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
+                mask=ks_mask,
+                other=-1,
+            ).to(tl.int32)
+            qv = tl.load(
+                q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
+                mask=ks_mask,
+                other=0.0,
+            ).to(tl.float32)
+            match = ids[:, None] == qi[None, :]
+            q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
+            q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
+            diff = p_val - q_sup
+            val = tl.where(diff > 0.0, diff, 0.0)
+        val = tl.where(kept, val, 0.0)
         norm_sum = tl.sum(val, axis=0)
+        # A degenerate residual (q >= p on the whole support) falls back to p, where the
+        # dense kernel emits token vocab_size - 1.
+        if norm_sum <= 0.0:
+            val = tl.where(kept, p_val, 0.0)
+            norm_sum = tl.sum(val, axis=0)
 
-    # CDF in token-id order, as the dense kernel scans the vocabulary:
-    # sort (id << 32 | value bits); val >= 0, so its bits stay in the low half.
-    sid = tl.where(kept, ids, 2147483647).to(tl.int64)
-    keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
-    sorted_ids = (keys >> 32).to(tl.int32)
-    sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
-    cdf = tl.cumsum(sorted_val, axis=0)
-    target_u = tl.load(uni_final_ptr + pid) * norm_sum
-    final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
-    if final_token == 2147483647:
-        # Rounding left target_u at the top of the CDF: the last token with mass.
-        final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
-    tl.store(bonus_ptr + pid, final_token.to(tl.int64))
+        # CDF in token-id order, as the dense kernel scans the vocabulary:
+        # sort (id << 32 | value bits); val >= 0, so its bits stay in the low half.
+        sid = tl.where(kept, ids, 2147483647).to(tl.int64)
+        keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
+        sorted_ids = (keys >> 32).to(tl.int32)
+        sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+        cdf = tl.cumsum(sorted_val, axis=0)
+        target_u = tl.load(uni_final_ptr + pid) * norm_sum
+        final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
+        if final_token == 2147483647:
+            # Rounding left target_u at the top of the CDF: the last token with mass.
+            final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
+        tl.store(bonus_ptr + pid, final_token.to(tl.int64))
 
 
 def _pack_hip_cpt(logits_shard: torch.Tensor, w: int) -> int:
@@ -396,8 +521,10 @@ def sparse_chain_speculative_sampling(
     vocab_size: int,
     uniform_samples: torch.Tensor,
     uniform_samples_final: torch.Tensor,
+    block_verification: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Chain rejection sample on the support: ``(correct_len int32 [bs], bonus int64 [bs])``."""
+    """Chain rejection sample on the support: ``(correct_len int32 [bs], bonus int64 [bs])``. With
+    ``block_verification``, the dense block-verification rule on the support (same draws, same outputs)."""
     bs, num_slots = candidates.shape
     k_block = sup_vals.shape[-1]
     ks = q_ids.shape[-1]
@@ -432,5 +559,10 @@ def sparse_chain_speculative_sampling(
         K_BLOCK=k_block,
         KS=ks,
         KS_BLOCK=triton.next_power_of_2(ks),
+        **(
+            {"BLOCK_VERIFICATION": True, "SLOTS_BLOCK": triton.next_power_of_2(num_slots)}
+            if block_verification
+            else {}
+        ),
     )
     return correct_len, bonus

@@ -25,6 +25,12 @@ import triton.language as tl
 from triton.language.extra import libdevice
 from triton.language.random import philox_impl
 
+from sglang.kernels.ops.speculative.dflash_sparse_verify import (
+    _block_row_terms,
+    _block_verify_bonus,
+    _block_verify_select,
+)
+
 # _merge_support_kernel and _sparse_chain_accept_kernel launch with Triton's default.
 _NUM_WARPS = 4
 
@@ -151,9 +157,31 @@ def _sparse_commit_kernel(
     KS_BLOCK: tl.constexpr,
     HAS_RELAY: tl.constexpr,
     RNG_IN: tl.constexpr,  # one request: the pool's uniform_ drawn here (torch's philox), not loaded
+    HOIST: tl.constexpr = False,
+    BLOCK_VERIFICATION: tl.constexpr = False,  # passed only when on: the off kernel is the served one
 ):
-    # ---- _merge_support_kernel at this program's verify row
     mrow = tl.program_id(0).to(tl.int64)
+    if HOIST:
+        # (SGLANG_MUSE_VFOLD & 8) every input the accept and the commit read, loaded before the merge: none is written by
+        # this launch, so their round trips overlap the merge's instead of following its barrier (the same values)
+        h_pid = mrow // NUM_SLOTS
+        h_s = mrow - h_pid * NUM_SLOTS
+        h_live = h_s < NUM_SLOTS - 1
+        h_ks = tl.arange(0, KS_BLOCK)
+        h_cols = tl.arange(0, BLOCK)
+        h_temp = tl.load(temps_ptr + h_pid * temps_stride)
+        h_topk = tl.load(top_ks_ptr + h_pid)
+        h_draft = tl.load(candidates_ptr + h_pid * cand_stride + (h_s + 1), mask=h_live, other=0)
+        h_qi = tl.load(q_ids_ptr + h_pid * q_ids_stride_b + h_s * q_ids_stride_s + h_ks, mask=(h_ks < KS) & h_live, other=-1)
+        h_qv = tl.load(q_vals_ptr + h_pid * q_vals_stride_b + h_s * q_vals_stride_s + h_ks, mask=(h_ks < KS) & h_live, other=0.0)
+        if not RNG_IN:
+            h_coin = tl.load(uni_ptr + h_pid * uni_stride + h_s, mask=h_live, other=0.0)
+            h_ufin = tl.load(uni_final_ptr + h_pid)
+        h_prefix = tl.load(prefix_lens_ptr + h_pid * prefix_lens_stride)
+        h_drafts = tl.load(candidates_ptr + h_pid * cand_stride + (h_cols + 1), mask=h_cols < NUM_SLOTS - 1, other=0)
+        if HAS_RELAY:
+            h_req = tl.load(future_indices_ptr + h_pid)
+    # ---- _merge_support_kernel at this program's verify row
     moffs = tl.arange(0, N_BLOCK)
     valid = moffs < WORLD * W
     r = (moffs // W).to(tl.int64)
@@ -199,79 +227,165 @@ def _sparse_commit_kernel(
             tl.store(pool_ptr + pj, pool_u, mask=pj < 2 * NUM_SLOTS - 1)
         coin_rng = tl.sum(tl.where(pj == NUM_SLOTS - 1 + s, pool_u, 0.0), axis=0)
         final_rng = tl.sum(tl.where(pj == 2 * NUM_SLOTS - 2, pool_u, 0.0), axis=0)
-    temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
-    top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
+    if HOIST:
+        temperature = h_temp.to(tl.float32)
+        top_k = h_topk.to(tl.int32)
+    else:
+        temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
+        top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
     top_k = tl.minimum(tl.maximum(top_k, 1), vocab_size)
     top_k = tl.minimum(top_k, max_top_k)
     kept = offs < top_k
-    ids = tl.load(sup_ids_ptr + mrow * K_BLOCK + offs, cache_modifier=".cg")
-    p_val = _support_probs_dev(sup_vals_ptr, mrow, offs, kept, temperature, K_BLOCK)
-    accept = tl.full((), 0, tl.int32)
-    if s < NUM_SLOTS - 1:
-        # the walk's step s + 1 (cur_row = s): accept iff q is a probability and coin * q < p
-        draft_token = tl.load(candidates_ptr + pid * cand_stride + (s + 1)).to(tl.int32)
-        p = tl.sum(tl.where(kept & (ids == draft_token), p_val, 0.0), axis=0)
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + s * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + s * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
-        q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
-        if RNG_IN:
-            coin = coin_rng
+    if BLOCK_VERIFICATION:
+        # this row's block-verification terms (the chain accept's per-row arithmetic), stored device-scope in the
+        # accept scratch, one row of [p (K_BLOCK) | q at the support ids (K_BLOCK) | p, q at the draft] as fp32 bits;
+        # the request's last program runs the accept on them (below)
+        ids = tl.load(sup_ids_ptr + mrow * K_BLOCK + offs, cache_modifier=".cg")
+        p_val = _support_probs_dev(sup_vals_ptr, mrow, offs, kept, temperature, K_BLOCK)
+        b_row = accept_bits_ptr + mrow * (2 * K_BLOCK + 2)
+        tl.store(b_row + offs, p_val.to(tl.int32, bitcast=True), cache_modifier=".cg")
+        if s < NUM_SLOTS - 1:
+            if HOIST:
+                draft_token = h_draft.to(tl.int32)
+                qi = h_qi.to(tl.int32)
+                qv = h_qv.to(tl.float32)
+            else:
+                draft_token = tl.load(candidates_ptr + pid * cand_stride + (s + 1)).to(tl.int32)
+                qi = tl.load(
+                    q_ids_ptr + pid * q_ids_stride_b + s * q_ids_stride_s + ks,
+                    mask=ks_mask,
+                    other=-1,
+                ).to(tl.int32)
+                qv = tl.load(
+                    q_vals_ptr + pid * q_vals_stride_b + s * q_vals_stride_s + ks,
+                    mask=ks_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            p_d, q_d, q_sup = _block_row_terms(ids, p_val, kept, draft_token, qi, qv)
         else:
-            coin = tl.load(uni_ptr + pid * uni_stride + s)
-        q_is_prob = (q > 0.0) & (q <= 1.0)
-        accept = (q_is_prob & (coin * q < p)).to(tl.int32)
-        # the walk stopped here (go == 0): the residual of p and the selector's q at row s
-        match = ids[:, None] == qi[None, :]
-        q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
-        q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
-        diff = p_val - q_sup
-        val = tl.where(diff > 0.0, diff, 0.0)
+            p_d = tl.full((), 0.0, tl.float32)
+            q_d = tl.full((), 0.0, tl.float32)
+            q_sup = tl.zeros((K_BLOCK,), dtype=tl.float32)
+        tl.store(b_row + K_BLOCK + offs, q_sup.to(tl.int32, bitcast=True), cache_modifier=".cg")
+        tl.store(b_row + 2 * K_BLOCK, p_d.to(tl.int32, bitcast=True), cache_modifier=".cg")
+        tl.store(b_row + 2 * K_BLOCK + 1, q_d.to(tl.int32, bitcast=True), cache_modifier=".cg")
     else:
-        # every draft accepted (go == 1): p of the last row
-        val = p_val
-    val = tl.where(kept, val, 0.0)
-    norm_sum = tl.sum(val, axis=0)
-    if norm_sum <= 0.0:
-        val = tl.where(kept, p_val, 0.0)
+        ids = tl.load(sup_ids_ptr + mrow * K_BLOCK + offs, cache_modifier=".cg")
+        p_val = _support_probs_dev(sup_vals_ptr, mrow, offs, kept, temperature, K_BLOCK)
+        accept = tl.full((), 0, tl.int32)
+        if s < NUM_SLOTS - 1:
+            # the walk's step s + 1 (cur_row = s): accept iff q is a probability and coin * q < p
+            if HOIST:
+                draft_token = h_draft.to(tl.int32)
+            else:
+                draft_token = tl.load(candidates_ptr + pid * cand_stride + (s + 1)).to(tl.int32)
+            p = tl.sum(tl.where(kept & (ids == draft_token), p_val, 0.0), axis=0)
+            if HOIST:
+                qi = h_qi.to(tl.int32)
+                qv = h_qv.to(tl.float32)
+            else:
+                qi = tl.load(
+                    q_ids_ptr + pid * q_ids_stride_b + s * q_ids_stride_s + ks,
+                    mask=ks_mask,
+                    other=-1,
+                ).to(tl.int32)
+                qv = tl.load(
+                    q_vals_ptr + pid * q_vals_stride_b + s * q_vals_stride_s + ks,
+                    mask=ks_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
+            if RNG_IN:
+                coin = coin_rng
+            elif HOIST:
+                coin = h_coin
+            else:
+                coin = tl.load(uni_ptr + pid * uni_stride + s)
+            q_is_prob = (q > 0.0) & (q <= 1.0)
+            accept = (q_is_prob & (coin * q < p)).to(tl.int32)
+            # the walk stopped here (go == 0): the residual of p and the selector's q at row s
+            match = ids[:, None] == qi[None, :]
+            q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
+            q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
+            diff = p_val - q_sup
+            val = tl.where(diff > 0.0, diff, 0.0)
+        else:
+            # every draft accepted (go == 1): p of the last row
+            val = p_val
+        val = tl.where(kept, val, 0.0)
         norm_sum = tl.sum(val, axis=0)
-    sid = tl.where(kept, ids, 2147483647).to(tl.int64)
-    keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
-    sorted_ids = (keys >> 32).to(tl.int32)
-    sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
-    cdf = tl.cumsum(sorted_val, axis=0)
-    if RNG_IN:
-        target_u = final_rng * norm_sum
-    else:
-        target_u = tl.load(uni_final_ptr + pid) * norm_sum
-    final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
-    if final_token == 2147483647:
-        final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
-    # Device-scope stores: the request's last program, maybe on another XCD, reads them.
-    tl.store(stop_bonus_ptr + mrow, final_token.to(tl.int64), cache_modifier=".cg")
-    tl.store(accept_bits_ptr + mrow, accept, cache_modifier=".cg")
+        if norm_sum <= 0.0:
+            val = tl.where(kept, p_val, 0.0)
+            norm_sum = tl.sum(val, axis=0)
+        sid = tl.where(kept, ids, 2147483647).to(tl.int64)
+        keys = tl.sort((sid << 32) | val.to(tl.int32, bitcast=True).to(tl.int64))
+        sorted_ids = (keys >> 32).to(tl.int32)
+        sorted_val = (keys & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+        cdf = tl.cumsum(sorted_val, axis=0)
+        if RNG_IN:
+            target_u = final_rng * norm_sum
+        elif HOIST:
+            target_u = h_ufin * norm_sum
+        else:
+            target_u = tl.load(uni_final_ptr + pid) * norm_sum
+        final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
+        if final_token == 2147483647:
+            final_token = tl.max(tl.where(sorted_val > 0.0, sorted_ids, -1), axis=0)
+        # Device-scope stores: the request's last program, maybe on another XCD, reads them.
+        tl.store(stop_bonus_ptr + mrow, final_token.to(tl.int64), cache_modifier=".cg")
+        tl.store(accept_bits_ptr + mrow, accept, cache_modifier=".cg")
 
     # The barrier waits for this program's stores before the ticket's atomic is issued.
     tl.debug_barrier()
     arrived = tl.atomic_add(ticket_ptr + pid, 1, sem="relaxed")
     if arrived == NUM_SLOTS - 1:
         cols = tl.arange(0, BLOCK)
-        # the walk's stop: the first rejecting row among 0..NUM_SLOTS - 2, else every draft accepted
-        acc_bits = tl.load(
-            accept_bits_ptr + pid * NUM_SLOTS + cols,
-            mask=cols < NUM_SLOTS - 1,
-            other=0,
-            cache_modifier=".cg",
-        )
-        num_correct = tl.min(tl.where((acc_bits == 0) & (cols < NUM_SLOTS - 1), cols, NUM_SLOTS - 1), axis=0)
-        bonus_token = tl.load(stop_bonus_ptr + pid * NUM_SLOTS + num_correct, cache_modifier=".cg")
+        if BLOCK_VERIFICATION:
+            # every row's terms are stored: block verification over the request's rows (dflash_sparse_verify's
+            # _block_verify_select / _block_verify_bonus, the chain kernel's arithmetic)
+            b_base = accept_bits_ptr + (pid * NUM_SLOTS) * (2 * K_BLOCK + 2)
+            b_live = cols < NUM_SLOTS
+            b_off = cols[:, None] * (2 * K_BLOCK + 2) + offs[None, :]
+            p2 = tl.load(b_base + b_off, mask=b_live[:, None], other=0, cache_modifier=".cg").to(tl.float32, bitcast=True)
+            q2 = tl.load(b_base + K_BLOCK + b_off, mask=b_live[:, None], other=0, cache_modifier=".cg").to(
+                tl.float32, bitcast=True
+            )
+            b_pd = tl.load(
+                b_base + cols * (2 * K_BLOCK + 2) + 2 * K_BLOCK, mask=b_live, other=0, cache_modifier=".cg"
+            ).to(tl.float32, bitcast=True)
+            b_qd = tl.load(
+                b_base + cols * (2 * K_BLOCK + 2) + 2 * K_BLOCK + 1, mask=b_live, other=0, cache_modifier=".cg"
+            ).to(tl.float32, bitcast=True)
+            if RNG_IN:
+                # prefix i's coin is the accept's coin i - 1: pool element NUM_SLOTS - 2 + i (lane 0 unused)
+                b_coins = tl.sum(
+                    tl.where((pj[None, :] == NUM_SLOTS - 2 + cols[:, None]) & (cols[:, None] >= 1), pool_u[None, :], 0.0),
+                    axis=1,
+                )
+                b_final = final_rng
+            else:
+                b_coins = tl.load(
+                    uni_ptr + pid * uni_stride + (cols - 1), mask=(cols >= 1) & (cols < NUM_SLOTS), other=1.0
+                )
+                if HOIST:
+                    b_final = h_ufin
+                else:
+                    b_final = tl.load(uni_final_ptr + pid)
+            num_correct, b_scale, b_norm = _block_verify_select(p2, q2, b_pd, b_qd, kept, b_coins, NUM_SLOTS, BLOCK)
+            b_ids = tl.load(sup_ids_ptr + (pid * NUM_SLOTS + num_correct) * K_BLOCK + offs, cache_modifier=".cg")
+            bonus_token = _block_verify_bonus(
+                p2, q2, kept, num_correct, b_scale, b_norm, b_ids, b_final, NUM_SLOTS, BLOCK
+            ).to(tl.int64)
+        else:
+            # the walk's stop: the first rejecting row among 0..NUM_SLOTS - 2, else every draft accepted
+            acc_bits = tl.load(
+                accept_bits_ptr + pid * NUM_SLOTS + cols,
+                mask=cols < NUM_SLOTS - 1,
+                other=0,
+                cache_modifier=".cg",
+            )
+            num_correct = tl.min(tl.where((acc_bits == 0) & (cols < NUM_SLOTS - 1), cols, NUM_SLOTS - 1), axis=0)
+            bonus_token = tl.load(stop_bonus_ptr + pid * NUM_SLOTS + num_correct, cache_modifier=".cg")
         tl.store(correct_len_ptr + pid, num_correct.to(tl.int32))
         tl.store(bonus_ptr + pid, bonus_token)
 
@@ -280,15 +394,21 @@ def _sparse_commit_kernel(
 
         # ---- _dflash_commit_block_kernel for request pid
         num_accept = num_correct.to(tl.int32) + 1
-        prefix_len = tl.load(prefix_lens_ptr + pid * prefix_lens_stride)
+        if HOIST:
+            prefix_len = h_prefix
+        else:
+            prefix_len = tl.load(prefix_lens_ptr + pid * prefix_lens_stride)
         new_seq_len = prefix_len + num_accept
         tl.store(accept_lens_ptr + pid * accept_lens_stride, num_accept)
         tl.store(new_seq_lens_ptr + pid * new_seq_lens_stride, new_seq_len)
-        drafts = tl.load(
-            candidates_ptr + pid * cand_stride + (cols + 1),
-            mask=cols < NUM_SLOTS - 1,
-            other=0,
-        ).to(tl.int64)
+        if HOIST:
+            drafts = h_drafts.to(tl.int64)
+        else:
+            drafts = tl.load(
+                candidates_ptr + pid * cand_stride + (cols + 1),
+                mask=cols < NUM_SLOTS - 1,
+                other=0,
+            ).to(tl.int64)
         tl.store(
             out_tokens_ptr + pid * out_tokens_row_stride + cols,
             tl.where(cols == num_correct, bonus_token, drafts),
@@ -297,7 +417,10 @@ def _sparse_commit_kernel(
 
         if HAS_RELAY:
             # FutureMap.publish / stash into the adopted relay buffers (dflash_verify_commit's scatters).
-            req = tl.load(future_indices_ptr + pid).to(tl.int64)
+            if HOIST:
+                req = h_req.to(tl.int64)
+            else:
+                req = tl.load(future_indices_ptr + pid).to(tl.int64)
             tl.store(relay_seq_lens_ptr + req, new_seq_len.to(tl.int64))
             tl.store(relay_tokens_ptr + req, bonus_token)
 
@@ -375,6 +498,8 @@ def sparse_commit(
     relay_tokens: Optional[torch.Tensor] = None,
     rng_pool: Optional[torch.Tensor] = None,
     rng_draw: Optional[Tuple[int, int, int]] = None,
+    hoist: bool = False,
+    block_verification: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``merge_shard_topk`` -> ``sparse_chain_speculative_sampling`` -> ``zeros_like`` -> ``dflash_commit_block``
     (-> the relay scatters ``relay_seq_lens[future_indices] = new_seq_lens``, ``relay_tokens[future_indices] =
@@ -382,7 +507,9 @@ def sparse_commit(
     all-gather. Returns ``(sup_vals, sup_ids, correct_len int32, bonus int64, cap_trim int32)``; the commit outputs
     go to ``out_tokens`` / ``accept_lens_out`` / ``new_seq_lens_out``. With ``rng_pool`` (one request, contiguous fp32
     [2 * block - 1]) and ``rng_draw`` (``torch_uniform_draw``'s args), the launch also makes ``rng_pool.uniform_()``'s
-    values at that draw, stores them there, and takes its coins from them (``uniform_samples*`` are not read)."""
+    values at that draw, stores them there, and takes its coins from them (``uniform_samples*`` are not read).
+    ``block_verification``: the accept is ``sparse_chain_speculative_sampling``'s block verification (the request's last
+    program runs it on the stored support; the rows only merge), same draws, same outputs."""
     bs, num_slots = candidates.shape
     rng_in = rng_draw is not None
     if rng_in:
@@ -433,7 +560,8 @@ def sparse_commit(
         relay_seq_lens if has_relay else new_seq_lens_out,
         relay_tokens if has_relay else bonus,
         state.tickets_for(bs),
-        torch.empty((num_rows,), dtype=torch.int32, device=device),
+        # (block verification: each row's terms, [p | q at the support ids | p, q at the draft] as fp32 bits)
+        torch.empty((num_rows * (2 * k_block + 2) if block_verification else num_rows,), dtype=torch.int32, device=device),
         torch.empty((num_rows,), dtype=torch.int64, device=device),
         num_rows,
         softcap,
@@ -452,5 +580,7 @@ def sparse_commit(
         HAS_RELAY=has_relay,
         RNG_IN=rng_in,
         num_warps=_NUM_WARPS,
+        **({"HOIST": True} if hoist else {}),
+        **({"BLOCK_VERIFICATION": True} if block_verification else {}),
     )
     return sup_vals, sup_ids, correct_len, bonus, cap_trim

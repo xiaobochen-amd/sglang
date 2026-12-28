@@ -1,6 +1,139 @@
 # Muse Spark Open on 4x MI455X (TP4 / EP4): the SGLang side
 
-## Current best TEP8 c=1 configuration (2026-12-26)
+## Current best TEP8 c=1 configuration (2026-12-27)
+
+The 2026-12-26 configuration (next section) plus `SGLANG_MUSE_VFOLD=15`, block verification on the sparse verify's
+top-k support, and four monokernel switches of the sgl-amd-mono fork (branch `mi455x/tp4-mono`,
+`scripts/muse_tp8/repro/c1_best_1227/`): FP8 pooler / unpooler weights, the draft's layer-0 table, FP8 qkv_proj weights
+and FP8 full-layer attention.
+
+Measured 2026-12-27 on 2 nodes x 4 MI455X (these changes on SGLang `afeee9ccff`): AgentX c=1 P90 1,005.9 tok/s/user over
+a short AgentX window (the official 3,600 s window: about 965, range 946-1046), 3,545 tok/s/chip, cycle 4.171 ms,
+GSM8K-200 0.955, with simulated acceptance 4.18 (the block verifier's golden AL).
+
+The 2026-12-27 image recipe's c=1 commands with seven switches, the FlyDSL path and one server flag changed (`NODE_RANK`,
+`DIST_INIT` and `NIC` as in the recipe), on both nodes within a minute of each other:
+
+```bash
+unset NCCL_MIN_NCHANNELS
+export NCCL_SOCKET_IFNAME=$NIC GLOO_SOCKET_IFNAME=$NIC
+export AITER_CONFIG_GROUPED_FMOE=/sgl-workspace/sgl-amd-mono/scripts/muse_spark_tp4/cfg/gfx1250_tp4_ep4_a8w4_merged_fmoe.csv
+export HF_HUB_OFFLINE=1 HIP_VISIBLE_DEVICES=0,1,2,3 HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
+export HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 MUSE_DEADLINE_S=5 NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=1 PYTHONHASHSEED=0
+export PYTHONNOUSERSITE=1 PYTHONPATH=/opt/muse/flydsl-mono:/sgl-workspace/sgl-amd-mono   # FlyDSL 0.5.0 first, as measured
+
+# SGLang
+export SGLANG_DISABLE_CUDNN_CHECK=1 SGLANG_FOLLOWER_SUPERVISOR=1 SGLANG_GFX1250_DECODE_GEMM=1
+export SGLANG_GFX1250_DECODE_GEMM_SHAPES=8192x2048,14336x8192,8192x7168 SGLANG_MUSE_ALIGN_SMALL_VEC=1
+export SGLANG_MUSE_BF16_SMALL_GFX1250=1 SGLANG_MUSE_COMPACT_REBUILD_FUSED=1 SGLANG_MUSE_DRAFT_ATTN_BLOCK_N=64
+export SGLANG_MUSE_DRAFT_ATTN_MAX_BS=2 SGLANG_MUSE_DRAFT_ATTN_SPLITS=32 SGLANG_MUSE_DRAFT_FULL_EMBED=1
+export SGLANG_MUSE_DRAFT_HEAD_FUSE=1 SGLANG_MUSE_DRAFT_PREP_FOLD=1 SGLANG_MUSE_DRAFT_PREP_ONE=1
+export SGLANG_MUSE_DRAFT_SELECT_GFX1250=1 SGLANG_MUSE_DRAFT_TOPK_TILES=1 SGLANG_MUSE_FC_TP4_ROWMAJOR=1
+export SGLANG_MUSE_GFX1250_SHARDED_PROJ=1 SGLANG_MUSE_GLUE_FOLD=127 SGLANG_MUSE_KVPROJ_SUM_FOLD=1
+export SGLANG_MUSE_LMHEAD_ARGMAX=1 SGLANG_MUSE_LMHEAD_ARGMAX_SUB=1 SGLANG_MUSE_LMHEAD_NCFG=1
+export SGLANG_MUSE_NORM_RESIDUAL_HOIST=1 SGLANG_MUSE_NO_DEAD_EVENTS=1 SGLANG_MUSE_ONE_D2H=1 SGLANG_MUSE_ONE_GATHER=1
+export SGLANG_MUSE_ONE_GATHER_MERGE=1 SGLANG_MUSE_OPROJ_SMALL_M=1 SGLANG_MUSE_PA1_RNG=1 SGLANG_MUSE_QKV_FUSED=1
+export SGLANG_MUSE_QKV_SPLIT_EPI=1 SGLANG_MUSE_QKV_TDM=1 SGLANG_MUSE_R6K_PA1=1 SGLANG_MUSE_SCHED_ON_FORWARD_STREAM=1
+export SGLANG_MUSE_SET_KV_ONE_LAUNCH=1 SGLANG_MUSE_SHARDED_PROJ_EXACT=0 SGLANG_MUSE_SIM_ACCEPT_FUSED=1
+export SGLANG_MUSE_SK_HOST_WORDS=1 SGLANG_MUSE_VERIFY_COMMIT_FUSED=1 SGLANG_MUSE_VERIFY_FULL_FP8_SMALL=0
+export SGLANG_MUSE_VFOLD=15
+export SGLANG_MUSE_VERIFY_FULL_SPLITS=128 SGLANG_MUSE_VERIFY_META_FOLD=1 SGLANG_MUSE_VERIFY_SWA_SPLITS=32
+export SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH=1 SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1
+export SGLANG_OPT_DFLASH_SPARSE_PACK_HIP=1 SGLANG_OPT_DFLASH_SPARSE_VERIFY=1 SGLANG_OPT_SCHEDULER_SHM_SYNC=1
+export SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS=1 SGLANG_ROCM_MUSE_GFX1250_MOE_GLUE=1 SGLANG_TIMEOUT_KEEP_ALIVE=900
+export SGLANG_USE_HEAD_MAJOR_FULL_KVCACHE=1 SGLANG_WARMUP_TIMEOUT=1800
+
+# monokernels
+export SGLANG_AMD_MONO_ATTN_LV=5779248932598252607 SGLANG_AMD_MONO_ATTN_PLAN=0 SGLANG_AMD_MONO_DRAFT_DEV_GAP=4
+export SGLANG_AMD_MONO_DRAFT_IPF_KB=16 SGLANG_AMD_MONO_DRAFT_KERNELS=1 SGLANG_AMD_MONO_DRAFT_PEER_GAP=2
+export SGLANG_AMD_MONO_FIN_PARTS=8 SGLANG_AMD_MONO_K1_DOM=0 SGLANG_AMD_MONO_K1_FPL=0 SGLANG_AMD_MONO_K1_HGAP=2
+export SGLANG_AMD_MONO_K1_HPF=0 SGLANG_AMD_MONO_K1_HPFN=1 SGLANG_AMD_MONO_K1_HPIPE=1 SGLANG_AMD_MONO_K1_HSPLIT=4
+export SGLANG_AMD_MONO_K1_PACK=1 SGLANG_AMD_MONO_K1_RES=0 SGLANG_AMD_MONO_K1_RS=0 SGLANG_AMD_MONO_K1_WL=1
+export SGLANG_AMD_MONO_K1_XA=0 SGLANG_AMD_MONO_K1_XDAF=2 SGLANG_AMD_MONO_K1_XGAP=0 SGLANG_AMD_MONO_K1_XPF=0
+export SGLANG_AMD_MONO_K2_OGJ=0 SGLANG_AMD_MONO_K3_BNDJ=3 SGLANG_AMD_MONO_K3_BND_GAP=2 SGLANG_AMD_MONO_K3_BND_LATE=0
+export SGLANG_AMD_MONO_K3_BND_NOREL=1 SGLANG_AMD_MONO_K3_BUD2=1 SGLANG_AMD_MONO_K3_DIESLOT=1 SGLANG_AMD_MONO_K3_DNJ=3
+export SGLANG_AMD_MONO_K3_DNPRE=1 SGLANG_AMD_MONO_K3_FFL_GAP=8 SGLANG_AMD_MONO_K3_FIN_GAP=2
+export SGLANG_AMD_MONO_K3_FIN_LATE=1 SGLANG_AMD_MONO_K3_PFX=2 SGLANG_AMD_MONO_K3_SENT=1 SGLANG_AMD_MONO_K3_UP3_TP8=0
+export SGLANG_AMD_MONO_K3_WAVE=2 SGLANG_AMD_MONO_K3_YD=0 SGLANG_AMD_MONO_L0_TABLE=1 SGLANG_AMD_MONO_MUSE_ATTNX_OROT=1
+export SGLANG_AMD_MONO_MUSE_ATTNX_PFREP=2 SGLANG_AMD_MONO_MUSE_ATTNX_RIPF=32 SGLANG_AMD_MONO_MUSE_ATTNX_RTE=1
+export SGLANG_AMD_MONO_MUSE_AUX_FOLD=1 SGLANG_AMD_MONO_MUSE_COVER=layer SGLANG_AMD_MONO_MUSE_CRFIX_DOMH=1
+export SGLANG_AMD_MONO_MUSE_CRFIX_K1F=1 SGLANG_AMD_MONO_MUSE_CRFIX_OGR=1 SGLANG_AMD_MONO_MUSE_D8MLP=1
+export SGLANG_AMD_MONO_MUSE_DD_LAZY=1 SGLANG_AMD_MONO_MUSE_DEV_GAP=8 SGLANG_AMD_MONO_MUSE_DFR=136
+export SGLANG_AMD_MONO_MUSE_DOMH_LATE=1 SGLANG_AMD_MONO_MUSE_DRH_BAR=2 SGLANG_AMD_MONO_MUSE_DRH_RING3=1
+export SGLANG_AMD_MONO_MUSE_FANOUT=rot,xfw SGLANG_AMD_MONO_MUSE_FDR_C1=2 SGLANG_AMD_MONO_MUSE_FDR_CP=1
+export SGLANG_AMD_MONO_MUSE_FEW_GAP=2 SGLANG_AMD_MONO_MUSE_FFNJ=3 SGLANG_AMD_MONO_MUSE_IPF_KB=16,8
+export SGLANG_AMD_MONO_MUSE_K1_RV=1 SGLANG_AMD_MONO_MUSE_K2_BFREE=1 SGLANG_AMD_MONO_MUSE_K2_BLITE=0
+export SGLANG_AMD_MONO_MUSE_K2_PFT=0 SGLANG_AMD_MONO_MUSE_K2_RLOCAL=32 SGLANG_AMD_MONO_MUSE_K2_RT=0
+export SGLANG_AMD_MONO_MUSE_K2_XND=1 SGLANG_AMD_MONO_MUSE_K3_BUDDY=1 SGLANG_AMD_MONO_MUSE_K3_PLANREG=1
+export SGLANG_AMD_MONO_MUSE_MGAP=0 SGLANG_AMD_MONO_MUSE_MSPLIT=4 SGLANG_AMD_MONO_MUSE_NEXTL_XS=1
+export SGLANG_AMD_MONO_MUSE_NEXTL_XSP=0 SGLANG_AMD_MONO_MUSE_NOSCAL=0 SGLANG_AMD_MONO_MUSE_NOVOPD=1
+export SGLANG_AMD_MONO_MUSE_OG_HINT=1 SGLANG_AMD_MONO_MUSE_OG_TAG=1 SGLANG_AMD_MONO_MUSE_ONEOBJ=1
+export SGLANG_AMD_MONO_MUSE_O_SENT=0 SGLANG_AMD_MONO_MUSE_PEER_GAP=2 SGLANG_AMD_MONO_MUSE_PFEN=1
+export SGLANG_AMD_MONO_MUSE_PIPE2=7 SGLANG_AMD_MONO_MUSE_PSHARD=1 SGLANG_AMD_MONO_MUSE_ROT=0
+export SGLANG_AMD_MONO_MUSE_SS1W=1 SGLANG_AMD_MONO_MUSE_TP=8 SGLANG_AMD_MONO_PEER_MEM=fabric
+export SGLANG_AMD_MONO_ROUTE_SPLIT=1 SGLANG_AMD_MONO_UNP_FULL=1 SGLANG_AMD_MONO_XFAB=1
+export SGLANG_AMD_MONO_XFAB_MAX_KB=1024 SGLANG_AMD_MONO_XFAB_OPS=ag
+export SGLANG_AMD_MONO_MUSE_DL0T=1 SGLANG_AMD_MONO_MUSE_FP8QKV=1 SGLANG_AMD_MONO_MUSE_FP8R=1
+
+cd /tmp   # not in /sgl-workspace: its aiter directory would hide the installed package
+python3 -m sglang.launch_server \
+  --model-path /models/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tp-size 8 \
+  --ep-size 8 \
+  --nnodes 2 \
+  --node-rank $NODE_RANK \
+  --dist-init-addr $DIST_INIT \
+  --attention-backend aiter \
+  --page-size 16 \
+  --kv-cache-dtype fp8_e4m3 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests 1 \
+  --cuda-graph-max-bs-decode 1 \
+  --chunked-prefill-size 8192 \
+  --prefill-decode-interval 64 \
+  --min-free-slots-delay 1 \
+  --disable-cuda-graph-padding \
+  --stream-interval 20 \
+  --schedule-policy shortest-prefill-first \
+  --swa-full-tokens-ratio 0.2 \
+  --cuda-graph-max-bs-prefill 8192 \
+  --cuda-graph-backend-prefill breakable \
+  --scheduler-recv-interval 1 \
+  --tokenizer-worker-num 4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path /models/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-attention-backend triton \
+  --speculative-num-draft-tokens 8 \
+  --speculative-draft-window-size 2048 \
+  --mm-attention-backend triton_attn \
+  --reasoning-parser muse \
+  --tool-call-parser muse \
+  --watchdog-timeout 1800 \
+  --served-model-name amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --enable-metrics \
+  --random-seed 42 \
+  --enable-amd-monokernel \
+  --max-total-tokens 14647408 \
+  --speculative-use-block-verification \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+| change against the 2026-12-26 commands | what | numerics |
+| --- | --- | --- |
+| `SGLANG_AMD_MONO_MUSE_FP8R=1`, `SGLANG_AMD_MONO_UNP_FULL=1`, `SGLANG_AMD_MONO_MUSE_K2_RLOCAL=32` | pooler + unpooler W8A16 (E4M3, a scale a row), replicated on every rank; the packed router copy is re-packed after the expert placement | weight rounding; error and routing flips at or below the per-channel FP8 form's |
+| `SGLANG_AMD_MONO_MUSE_DL0T=1` | the draft kernel's layer-0 front from a per-token table | bitwise |
+| `SGLANG_AMD_MONO_MUSE_FP8QKV=1` | K1's qkv_proj W8A16 (E4M3, a scale a row) | weight rounding; at or below the per-channel FP8 form |
+| `SGLANG_AMD_MONO_ATTN_LV=5779248932598252607` | the attention word + bit 35: the full-layer loop on the FP8 cache bytes | within the FP8 attention reference form's error and flips |
+| `SGLANG_MUSE_VFOLD=15` | four glue folds around the DFlash step (below) | bitwise |
+| `--speculative-use-block-verification` | block verification on the sparse top-k support | the sampled verify only; greedy unchanged |
+| `PYTHONPATH=/opt/muse/flydsl-mono:...` | FlyDSL 0.5.0, the version the monokernel objects were measured with (the image's manual c=1 commands run its FlyDSL 0.5.5; the validated configuration is 0.5.0) | - |
+
+For a benchmark, set `SGLANG_SIMULATE_ACC_LEN=4.18` instead of 4.05: with block verification the benchmark's golden
+acceptance length at 8 draft tokens is 4.18 (`scripts/muse_spark_tp4/golden_sim_al.py` in the sgl-amd-mono branch picks
+it from the server flags).
+
+## TEP8 c=1 configuration of 2026-12-26
 
 This branch contains the SGLang side of the best measured TEP8 c=1 configuration (TP 8 + EP 8 on 2 nodes x 4 MI455X, one
 request at a time): AgentX c=1 P90 938.0 tok/s/user, 3,507 tok/s/chip, GSM8K-200 0.975 [M, 2026-12-26]. That was measured
@@ -97,6 +230,8 @@ numerics against stock SGLang.
 | `SGLANG_MUSE_DRAFT_ATTN_SPLITS`, `_BLOCK_N`, `_MAX_BS` | draft split-KV attention at up to 2 requests | draft only, at most 1 BF16 ulp |
 | `SGLANG_MUSE_FC_TP4_ROWMAJOR` | draft fc slice on the row-major split-K launch | draft only, rounding |
 | `SGLANG_MUSE_GFX1250_SHARDED_PROJ`, `_SHARDED_PROJ_EXACT` | router pooler / unpooler split over TP4, gathered inside the consumer kernels with bounded polls | fast mode: fixed-order K split, error against float64 about 6x lower than stock's; `EXACT=1` is bitwise |
+| `SGLANG_MUSE_VFOLD` | a bit mask: 1 the verify metadata launch loads its slot sources before its first store; 2 the verify's draft block assembled in place by the draft prep; 4 the target step's epoch add in the lm_head argmax launch (with the monokernel runner's deferred add); 8 the sparse commit loads its inputs before its merge | bitwise |
+| `--speculative-use-block-verification` (server flag) | with `SGLANG_OPT_DFLASH_SPARSE_VERIFY`, block verification on the merged top-k support (chain accept and the one-launch commit) instead of the dense gather | sampled verify: the dense block kernel's decisions up to fp32 summation order |
 
 `launch.sh` also sets these existing SGLang / ROCm options: `SGLANG_OPT_SCHEDULER_SHM_SYNC=1` and
 `HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0`.
