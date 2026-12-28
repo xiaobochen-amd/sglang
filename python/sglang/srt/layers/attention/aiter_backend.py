@@ -47,7 +47,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
 )
-from sglang.srt.utils.muse_glue import checking, expect_equal
+from sglang.srt.utils.muse_glue import checking, expect_equal, say_switch
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
@@ -5135,6 +5135,7 @@ class AiterAttnBackend(AttentionBackend):
                     verify_seqlen_k = verify_seqlen_k_i32 = verify_kv_order = None
                     if _MUSE_VERIFY_META_FOLD:
                         # qo_indptr, page tables and the verify KV lengths in one launch (bitwise; integer only).
+                        say_switch("SGLANG_MUSE_VERIFY_META_FOLD", "verify metadata in one launch")
                         if self.muse_reuse_verify_lengths:
                             verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
                             verify_seqlen_k_i32 = self.cuda_graph_verify_seqlen_k_i32[

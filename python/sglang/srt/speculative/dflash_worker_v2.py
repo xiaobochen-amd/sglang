@@ -189,7 +189,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.kernels.ops.memory.host_words import MAX_WORDS as HOST_WORDS_MAX
 from sglang.kernels.ops.memory.host_words import RING as HOST_WORDS_RING
 from sglang.kernels.ops.memory.host_words import launch_host_words
-from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_HOST, GLUE_RNG, checking, expect_equal
+from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_HOST, GLUE_RNG, checking, expect_equal, say_switch
 from sglang.srt.utils import (
     async_h2d,
     is_cuda,
@@ -4828,6 +4828,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             _MUSE_COMPACT_REBUILD_FUSED and self._use_triton_compact_rebuild
         ):
             # Same rows and lengths as the branch below, in one launch.
+            say_switch("SGLANG_MUSE_COMPACT_REBUILD_FUSED", "draft lengths and page rows in one launch")
             self._fill_compact_seq_lens_cpu_bound(
                 batch_seq_lens_cpu=batch.seq_lens_cpu,
                 nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
