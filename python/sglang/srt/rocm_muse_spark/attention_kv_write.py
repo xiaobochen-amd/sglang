@@ -5,7 +5,7 @@ attention layer with ``save_kv_cache=False``, the usual SGLang pattern for produ
 (bailing_moe, gemma4):
 
 * ``qkv_proj_norm_rope_kv_write`` (``SGLANG_ROCM_MUSE_FUSED_QKV_CACHE``): up to 32 rows (64 with the gfx1250
-  one-launch kernel, ``SGLANG_MUSE_QKV_FUSED=2``), the QKV + output-gate projection's split-K partials feed the
+  one-launch kernel, ``SGLANG_MUSE_QKV_FUSED=2``; 128 with ``SGLANG_ROCM_MUSE_DENSE_TDM``), the QKV + output-gate projection's split-K partials feed the
   QK-norm / RoPE / cache-store epilogue.
 * ``qk_norm_rope_kv_write`` (``SGLANG_ROCM_MUSE_QK_ROPE_CACHE``): up to 64 rows, from the projected Q/K/V.
 
@@ -133,7 +133,7 @@ def qkv_proj_norm_rope_kv_write(
     projection = attention.qkv_proj
     if not (
         x.ndim == 2
-        and 0 < x.shape[0] <= qkv_proj_max_rows(x)
+        and 0 < x.shape[0] <= qkv_proj_max_rows(x, projection.weight)
         and x.shape[1] == 8192
         and x.dtype == torch.bfloat16
         and x.is_contiguous()

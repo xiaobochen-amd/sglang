@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm import tp4_flydsl_launches_gfx1250 as tp4_launches
+from sglang.srt.environ import envs
 
 MIN_M = 17
 MAX_M = 64
@@ -236,6 +237,11 @@ _GFX1250_FLYDSL = {
 # (one launch per power-of-two bucket there); ranges start above 128 rows, so the row-major split-K paths (pooler /
 # unpooler / joint router, up to 128 rows) never see them.
 FLYDSL_ROWS: dict = {}
+# gfx1250, SGLANG_ROCM_MUSE_DENSE_TDM: tdm_partial_gemm_gfx1250.LAUNCH, which then serves its (N, K, BM) buckets of
+# ROW_MAJOR with its own SK (not always a power of two), and QKV_LAUNCH for the fused QKV projection
+# (qk_norm_rope_cache). Empty when the switch is off.
+TDM: dict = {}
+QKV_TDM: dict = {}
 # gfx1250 TP4 verify / DFlash draft at the AgentX widths (M = 8 x bs; extend batches can have any width). Only the row
 # ranges that measured faster than what ran there at every 8th width from 129 to 512 rows (aiter tgemm's untuned Triton
 # default or hipBLASLt; CUDA-graph timed, >= 1.5 GB of rotating weights, opt/check_rows_noregress.py); the widths
@@ -286,6 +292,7 @@ _GFX1250_FLYDSL_ROWS: dict = {
         ),
     ),
 }
+_on_gfx1250 = False
 try:
     if (
         torch.cuda.is_available()
@@ -304,8 +311,14 @@ try:
         LINEAR_SKIP_ROW_MAJOR = _GFX1250_TGEMM
         FLYDSL.update(_GFX1250_FLYDSL)
         FLYDSL_ROWS.update(_GFX1250_FLYDSL_ROWS)
+        _on_gfx1250 = True
 except Exception:
     pass
+if _on_gfx1250 and envs.SGLANG_ROCM_MUSE_DENSE_TDM.get():
+    from sglang.kernels.ops.gemm import tdm_partial_gemm_gfx1250 as _tdm
+
+    TDM.update(_tdm.LAUNCH)
+    QKV_TDM.update(_tdm.QKV_LAUNCH)
 
 
 @triton.jit
@@ -557,7 +570,8 @@ def rowmajor_gemm(
 
 def rowmajor_gemm_partials_split(m: int, n: int, k: int) -> int:
     """K partitions (SK) of the tuned row-major launch for ``m`` rows of an ``[n, k]`` weight (one if untuned)."""
-    cfg = ROW_MAJOR.get((n, k, _bm(m)))
+    key = (n, k, _bm(m))
+    cfg = TDM.get(key) or ROW_MAJOR.get(key)
     return cfg[2] if cfg else 1
 
 
@@ -567,6 +581,10 @@ def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     m, k = x.shape
     n = weight.shape[0]
     bm = _bm(m)
+    if (n, k, bm) in TDM:
+        from sglang.kernels.ops.gemm.tdm_partial_gemm_gfx1250 import tdm_partials
+
+        return tdm_partials(x, weight, bm, TDM[(n, k, bm)])
     bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
     p = (
         torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
