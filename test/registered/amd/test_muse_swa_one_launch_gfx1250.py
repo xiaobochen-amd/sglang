@@ -25,7 +25,7 @@ DEVICE = "cuda"
 BF16, FP8 = torch.bfloat16, torch.float8_e4m3fn
 # one TP4 rank; 8 tokens per request; 16-key pages
 HQ, HK, D, QL, PAGE, WINDOW = 32, 4, 64, 8, 16, 2047
-SCALE, EPS = 0.1875, 1e-5
+SCALE, EPS = 0.125, 1e-5  # as served: SCALE is compiled into the kernel
 KERNELS = frozenset(("swa_splitkv", "swa_gqa", "full_v2"))
 TOL = 7e-3  # relative error of one head of one token (root mean square over its 64 values)
 
@@ -84,7 +84,7 @@ class Batch:
         self.q, self.k, self.v = q.to(DEVICE), k.to(DEVICE), v.to(DEVICE)
         self.table = table.to(DEVICE)
         self.seq_lens = torch.tensor(lengths, device=DEVICE)
-        self.k_scale = torch.tensor([0.125], device=DEVICE)
+        self.k_scale = torch.tensor([0.1875], device=DEVICE)
         # every fourth batch has values so small that the epsilon of the norm counts
         self.v_scale = torch.tensor([0.3 if seed % 4 else 0.0006], device=DEVICE)
         # the last of the four parts of a QKV + gate row, as the fused projection returns it
