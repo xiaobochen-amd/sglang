@@ -154,6 +154,9 @@ def launch_tdm_partial(x, weight, partials, bm, bn, bk, sk, buffers):
     m, k = x.shape
     n = weight.shape[0]
     assert m <= bm and n % bn == 0 and k % bk == 0 and 2 <= buffers <= k // bk // sk
+    from sglang.srt.utils.muse_glue import say_switch
+
+    say_switch("SGLANG_ROCM_MUSE_DENSE_TDM", "dense products with one workgroup a CU")
     _tdm_partial[(n // bn, sk)](
         x,
         weight,
