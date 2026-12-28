@@ -59,6 +59,8 @@ def _dflash_draft_prep_full_kernel(
     PAGE: tl.constexpr,
     HAS_WINDOW: tl.constexpr,
     RBLOCK: tl.constexpr,
+    bonus_out_ptr=None,
+    HAS_BONUS_OUT: tl.constexpr = False,
 ):
     task = tl.program_id(0)
     seq = tl.load(prefix_lens_ptr).to(tl.int64)
@@ -88,6 +90,9 @@ def _dflash_draft_prep_full_kernel(
         swa_at = tl.where(slot_ids < 0, slot_ids + full_to_swa_len, slot_ids)
         swa_loc = tl.load(full_to_swa_ptr + swa_at, mask=row_mask, other=0)
         tl.store(block_ids_out_ptr + cols, block_ids, mask=row_mask)
+        if HAS_BONUS_OUT:
+            # (SGLANG_MUSE_VFOLD & 2) the bonus in front of the draft walk's tokens: the verify's draft block in place
+            tl.store(bonus_out_ptr, tl.load(bonus_tokens_ptr).to(tl.int64))
         tl.store(positions_out_ptr + cols, logical_pos, mask=row_mask)
         tl.store(cache_loc_out_ptr + cols, slot_ids, mask=row_mask)
         tl.store(swa_loc_out_ptr + cols, swa_loc.to(swa_loc_out_ptr.dtype.element_ty), mask=row_mask)
@@ -159,6 +164,7 @@ def dflash_draft_prep_full(
     swa_loc_out: torch.Tensor,
     slots: dict,
     meta: dict,
+    bonus_out: torch.Tensor = None,
 ) -> torch.Tensor:
     """One request's draft prep and the draft replay's prep. ``slots``: the draft graph's five input slots by name;
     ``meta``: ``TritonAttnBackend.muse_draft_meta_buffers``. Returns ``draft_lens_out``."""
@@ -183,6 +189,7 @@ def dflash_draft_prep_full(
         ),
         "dense full_to_swa": full_to_swa.ndim == 1 and full_to_swa.is_contiguous(),
         "int32 lengths": draft_lens_out.dtype == torch.int32 and meta["kv_indptr"].dtype == torch.int32,
+        "an int64 bonus slot": bonus_out is None or (bonus_out.dtype == torch.int64 and bonus_out.numel() == 1),
     }
     bad = [k for k, ok in checks.items() if not ok]
     if bad:
@@ -235,5 +242,6 @@ def dflash_draft_prep_full(
         HAS_WINDOW=has_window,
         RBLOCK=rblock,
         num_warps=4,
+        **({"bonus_out_ptr": bonus_out, "HAS_BONUS_OUT": True} if bonus_out is not None else {}),
     )
     return draft_lens_out

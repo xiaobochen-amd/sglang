@@ -189,7 +189,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.kernels.ops.memory.host_words import MAX_WORDS as HOST_WORDS_MAX
 from sglang.kernels.ops.memory.host_words import RING as HOST_WORDS_RING
 from sglang.kernels.ops.memory.host_words import launch_host_words
-from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_HOST, GLUE_RNG, checking, expect_equal
+from sglang.srt.utils.muse_glue import GLUE_DRAFT, GLUE_HOST, GLUE_RNG, VFOLD_COMMIT_HOIST, VFOLD_DRAFT_IN_PLACE, checking, expect_equal, say_once
 from sglang.srt.utils import (
     async_h2d,
     is_cuda,
@@ -585,7 +585,13 @@ class _SelectorDraftSampler:
         self._force_greedy = ForceGreedy(device)
         max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
         self.max_bs = max_bs
-        self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
+        # out_ext: one slot in front of ``out`` for the bonus token, so [bonus, drafts] is contiguous
+        self.out_ext = None
+        if VFOLD_DRAFT_IN_PLACE:
+            self.out_ext = torch.empty((max_bs * gamma + 1,), dtype=torch.int64, device=device)
+            self.out = self.out_ext[1:]
+        else:
+            self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
         # Written by the graph, or read after it; the addresses are baked into the
         # captured graph.
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
@@ -1732,6 +1738,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     future_indices=i64(bs) if relay else None,
                     relay_seq_lens=i64(bs) if relay else None,
                     relay_tokens=i64(bs) if relay else None,
+                    hoist=VFOLD_COMMIT_HOIST,
                 )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
@@ -3794,6 +3801,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         block prep into ``block_ids`` / ``positions_2d`` / ``verify_out_cache_loc_2d``, the full-table noise
         embedding into the draft graph's input_embeds slot and the compact rebuild. Returns (noise embedding, compact
         draft lengths), or None (nothing launched) where the step takes the three: a path they do not all serve."""
+        self._draft_block_in_place = False
         if not (
             _MUSE_DRAFT_PREP_ONE
             and not self.__dict__.get("_draft_prep_one_off", False)
@@ -3909,9 +3917,12 @@ class DFlashWorkerV2(BaseSpecWorker):
                 page_size=self._draft_compact_page_size,
                 full_to_swa=full_to_swa,
             )
+            ext = self._draft_out_ext()
             lens = dflash_draft_prep_full(
-                **common, draft_lens_out=self._draft_lens_buf, swa_loc_out=swa_loc, slots=slots, meta=meta
+                **common, draft_lens_out=self._draft_lens_buf, swa_loc_out=swa_loc, slots=slots, meta=meta,
+                bonus_out=ext[:1] if ext is not None else None,
             )
+            self._draft_block_in_place = ext is not None
             if outs is not None:
                 got = {
                     "block_ids": block_ids, "positions": positions_2d, "cache_loc": verify_out_cache_loc_2d,
@@ -4012,6 +4023,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._accept_tokens_bufs[slot][:bs],
             self._new_seq_lens_bufs[slot][:bs],
         )
+
+    # Set by the draft prep when it wrote the bonus slot in front of the draft walk's output (SGLANG_MUSE_VFOLD & 2).
+    _draft_block_in_place = False
+
+    def _draft_out_ext(self) -> Optional[torch.Tensor]:
+        return getattr(self._draft_sampler, "out_ext", None) if VFOLD_DRAFT_IN_PLACE else None
+
+    def _take_draft_block_in_place(self) -> bool:
+        ready, self._draft_block_in_place = self._draft_block_in_place, False
+        return ready
 
     def _r6k_pa1_ok(self) -> bool:
         """SGLANG_MUSE_R6K_PA1 serves this worker's sparse sampled steps: gfx1250 (its hand-off between programs relies
@@ -4127,6 +4148,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             relay_tokens=None if relay is None else relay.output_tokens,
             rng_pool=None if in_launch is None else in_launch[0],
             rng_draw=None if in_launch is None else in_launch[1],
+            hoist=VFOLD_COMMIT_HOIST,
         )
         self._r6k_accept = (num_correct, bonus, cap_trim, accept_lens, accept_tokens, new_seq_lens)
         if not self._r6k_pa1_logged and get_parallel().tp_rank == 0:
@@ -5121,16 +5143,29 @@ class DFlashWorkerV2(BaseSpecWorker):
                     lm_head=lm_head,
                 ).view(bs, int(self.block_size) - 1)
 
-        draft_tokens = self._draft_block_tokens_buf[:bs]
-        if not (
-            bs == 1
-            and self._batched_small_copy
-            and try_small_copy(
-                [draft_tokens[:, 0], draft_tokens[:, 1:]], [block_ids[:, 0], draft_next]
-            )
+        ext = self._draft_out_ext()
+        if (
+            ext is not None
+            and bs == 1
+            and self._take_draft_block_in_place()
+            and draft_next.dtype == torch.int64
+            and draft_next.is_contiguous()
+            and tuple(draft_next.shape) == (1, int(self.block_size) - 1)
+            and draft_next.data_ptr() == ext.data_ptr() + ext.element_size()
         ):
-            draft_tokens[:, 0].copy_(block_ids[:, 0])
-            draft_tokens[:, 1:].copy_(draft_next)
+            say_once("vfold_dt", "the verify's draft block is the draft walk's buffer (SGLANG_MUSE_VFOLD & 2)")
+            draft_tokens = ext[: int(self.block_size)].view(1, int(self.block_size))
+        else:
+            draft_tokens = self._draft_block_tokens_buf[:bs]
+            if not (
+                bs == 1
+                and self._batched_small_copy
+                and try_small_copy(
+                    [draft_tokens[:, 0], draft_tokens[:, 1:]], [block_ids[:, 0], draft_next]
+                )
+            ):
+                draft_tokens[:, 0].copy_(block_ids[:, 0])
+                draft_tokens[:, 1:].copy_(draft_next)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(draft_tokens, positions=positions_2d)

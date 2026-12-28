@@ -47,7 +47,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
 )
-from sglang.srt.utils.muse_glue import checking, expect_equal
+from sglang.srt.utils.muse_glue import VFOLD_META_HOIST, checking, expect_equal
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
@@ -3651,7 +3651,7 @@ class AiterAttnBackend(AttentionBackend):
         self._muse_fill = None
         swa_loc = self.cuda_graph_swa_out_cache_loc[: loc.shape[0]]
         if not checking("verify prep"):
-            verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, **meta)
+            verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, hoist=VFOLD_META_HOIST, **meta)
             return
         outs = {f"slot {i}": d for i, (d, _) in enumerate(fill)}
         outs.update(
@@ -3665,7 +3665,7 @@ class AiterAttnBackend(AttentionBackend):
         before = {k: v.clone() for k, v in outs.items()}
         for v in outs.values():
             v.fill_(-7)
-        verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, **meta)
+        verify_meta_fill_fused(fill=fill, out_cache_loc=loc, swa_out_cache_loc=swa_loc, hoist=VFOLD_META_HOIST, **meta)
         folded = {k: v.clone() for k, v in outs.items()}
         for v in outs.values():
             v.fill_(-7)

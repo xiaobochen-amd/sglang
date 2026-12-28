@@ -151,9 +151,30 @@ def _sparse_commit_kernel(
     KS_BLOCK: tl.constexpr,
     HAS_RELAY: tl.constexpr,
     RNG_IN: tl.constexpr,  # one request: the pool's uniform_ drawn here (torch's philox), not loaded
+    HOIST: tl.constexpr = False,
 ):
-    # ---- _merge_support_kernel at this program's verify row
     mrow = tl.program_id(0).to(tl.int64)
+    if HOIST:
+        # (SGLANG_MUSE_VFOLD & 8) every input the accept and the commit read, loaded before the merge: none is written by
+        # this launch, so their round trips overlap the merge's instead of following its barrier (the same values)
+        h_pid = mrow // NUM_SLOTS
+        h_s = mrow - h_pid * NUM_SLOTS
+        h_live = h_s < NUM_SLOTS - 1
+        h_ks = tl.arange(0, KS_BLOCK)
+        h_cols = tl.arange(0, BLOCK)
+        h_temp = tl.load(temps_ptr + h_pid * temps_stride)
+        h_topk = tl.load(top_ks_ptr + h_pid)
+        h_draft = tl.load(candidates_ptr + h_pid * cand_stride + (h_s + 1), mask=h_live, other=0)
+        h_qi = tl.load(q_ids_ptr + h_pid * q_ids_stride_b + h_s * q_ids_stride_s + h_ks, mask=(h_ks < KS) & h_live, other=-1)
+        h_qv = tl.load(q_vals_ptr + h_pid * q_vals_stride_b + h_s * q_vals_stride_s + h_ks, mask=(h_ks < KS) & h_live, other=0.0)
+        if not RNG_IN:
+            h_coin = tl.load(uni_ptr + h_pid * uni_stride + h_s, mask=h_live, other=0.0)
+            h_ufin = tl.load(uni_final_ptr + h_pid)
+        h_prefix = tl.load(prefix_lens_ptr + h_pid * prefix_lens_stride)
+        h_drafts = tl.load(candidates_ptr + h_pid * cand_stride + (h_cols + 1), mask=h_cols < NUM_SLOTS - 1, other=0)
+        if HAS_RELAY:
+            h_req = tl.load(future_indices_ptr + h_pid)
+    # ---- _merge_support_kernel at this program's verify row
     moffs = tl.arange(0, N_BLOCK)
     valid = moffs < WORLD * W
     r = (moffs // W).to(tl.int64)
@@ -199,8 +220,12 @@ def _sparse_commit_kernel(
             tl.store(pool_ptr + pj, pool_u, mask=pj < 2 * NUM_SLOTS - 1)
         coin_rng = tl.sum(tl.where(pj == NUM_SLOTS - 1 + s, pool_u, 0.0), axis=0)
         final_rng = tl.sum(tl.where(pj == 2 * NUM_SLOTS - 2, pool_u, 0.0), axis=0)
-    temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
-    top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
+    if HOIST:
+        temperature = h_temp.to(tl.float32)
+        top_k = h_topk.to(tl.int32)
+    else:
+        temperature = tl.load(temps_ptr + pid * temps_stride).to(tl.float32)
+        top_k = tl.load(top_ks_ptr + pid).to(tl.int32)
     top_k = tl.minimum(tl.maximum(top_k, 1), vocab_size)
     top_k = tl.minimum(top_k, max_top_k)
     kept = offs < top_k
@@ -209,21 +234,30 @@ def _sparse_commit_kernel(
     accept = tl.full((), 0, tl.int32)
     if s < NUM_SLOTS - 1:
         # the walk's step s + 1 (cur_row = s): accept iff q is a probability and coin * q < p
-        draft_token = tl.load(candidates_ptr + pid * cand_stride + (s + 1)).to(tl.int32)
+        if HOIST:
+            draft_token = h_draft.to(tl.int32)
+        else:
+            draft_token = tl.load(candidates_ptr + pid * cand_stride + (s + 1)).to(tl.int32)
         p = tl.sum(tl.where(kept & (ids == draft_token), p_val, 0.0), axis=0)
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + s * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + s * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
+        if HOIST:
+            qi = h_qi.to(tl.int32)
+            qv = h_qv.to(tl.float32)
+        else:
+            qi = tl.load(
+                q_ids_ptr + pid * q_ids_stride_b + s * q_ids_stride_s + ks,
+                mask=ks_mask,
+                other=-1,
+            ).to(tl.int32)
+            qv = tl.load(
+                q_vals_ptr + pid * q_vals_stride_b + s * q_vals_stride_s + ks,
+                mask=ks_mask,
+                other=0.0,
+            ).to(tl.float32)
         q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
         if RNG_IN:
             coin = coin_rng
+        elif HOIST:
+            coin = h_coin
         else:
             coin = tl.load(uni_ptr + pid * uni_stride + s)
         q_is_prob = (q > 0.0) & (q <= 1.0)
@@ -249,6 +283,8 @@ def _sparse_commit_kernel(
     cdf = tl.cumsum(sorted_val, axis=0)
     if RNG_IN:
         target_u = final_rng * norm_sum
+    elif HOIST:
+        target_u = h_ufin * norm_sum
     else:
         target_u = tl.load(uni_final_ptr + pid) * norm_sum
     final_token = tl.min(tl.where(cdf > target_u, sorted_ids, 2147483647), axis=0)
@@ -280,15 +316,21 @@ def _sparse_commit_kernel(
 
         # ---- _dflash_commit_block_kernel for request pid
         num_accept = num_correct.to(tl.int32) + 1
-        prefix_len = tl.load(prefix_lens_ptr + pid * prefix_lens_stride)
+        if HOIST:
+            prefix_len = h_prefix
+        else:
+            prefix_len = tl.load(prefix_lens_ptr + pid * prefix_lens_stride)
         new_seq_len = prefix_len + num_accept
         tl.store(accept_lens_ptr + pid * accept_lens_stride, num_accept)
         tl.store(new_seq_lens_ptr + pid * new_seq_lens_stride, new_seq_len)
-        drafts = tl.load(
-            candidates_ptr + pid * cand_stride + (cols + 1),
-            mask=cols < NUM_SLOTS - 1,
-            other=0,
-        ).to(tl.int64)
+        if HOIST:
+            drafts = h_drafts.to(tl.int64)
+        else:
+            drafts = tl.load(
+                candidates_ptr + pid * cand_stride + (cols + 1),
+                mask=cols < NUM_SLOTS - 1,
+                other=0,
+            ).to(tl.int64)
         tl.store(
             out_tokens_ptr + pid * out_tokens_row_stride + cols,
             tl.where(cols == num_correct, bonus_token, drafts),
@@ -297,7 +339,10 @@ def _sparse_commit_kernel(
 
         if HAS_RELAY:
             # FutureMap.publish / stash into the adopted relay buffers (dflash_verify_commit's scatters).
-            req = tl.load(future_indices_ptr + pid).to(tl.int64)
+            if HOIST:
+                req = h_req.to(tl.int64)
+            else:
+                req = tl.load(future_indices_ptr + pid).to(tl.int64)
             tl.store(relay_seq_lens_ptr + req, new_seq_len.to(tl.int64))
             tl.store(relay_tokens_ptr + req, bonus_token)
 
@@ -375,6 +420,7 @@ def sparse_commit(
     relay_tokens: Optional[torch.Tensor] = None,
     rng_pool: Optional[torch.Tensor] = None,
     rng_draw: Optional[Tuple[int, int, int]] = None,
+    hoist: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``merge_shard_topk`` -> ``sparse_chain_speculative_sampling`` -> ``zeros_like`` -> ``dflash_commit_block``
     (-> the relay scatters ``relay_seq_lens[future_indices] = new_seq_lens``, ``relay_tokens[future_indices] =
@@ -452,5 +498,6 @@ def sparse_commit(
         HAS_RELAY=has_relay,
         RNG_IN=rng_in,
         num_warps=_NUM_WARPS,
+        **({"HOIST": True} if hoist else {}),
     )
     return sup_vals, sup_ids, correct_len, bonus, cap_trim
