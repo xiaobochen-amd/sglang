@@ -38,10 +38,19 @@ SparseSupport = Tuple[torch.Tensor, torch.Tensor]
 class DFlashSparseVerify:
     """Built once per worker by ``create``; None where the sparse path cannot run."""
 
-    def __init__(self, *, softcap: float, vocab_size: int, tp_size: int) -> None:
+    def __init__(
+        self,
+        *,
+        softcap: float,
+        vocab_size: int,
+        tp_size: int,
+        block_verification: bool = False,
+    ) -> None:
         self._softcap = softcap
         self._vocab_size = vocab_size
         self._tp_size = tp_size
+        # --speculative-use-block-verification: the accept on the support is block verification.
+        self.block_verification = block_verification
         # Verify steps accepted on the support; reported in /server_info.
         self.verify_ct = 0
 
@@ -59,7 +68,6 @@ class DFlashSparseVerify:
             envs.SGLANG_OPT_DFLASH_SPARSE_VERIFY.get()
             and (is_cuda() or is_hip())
             and has_selector
-            and not block_verification
             and tp_size > 1
             # merge_shard_topk always softcaps; a plain deferred shard keeps the
             # dense gather.
@@ -75,13 +83,15 @@ class DFlashSparseVerify:
             return None
         if get_parallel().tp_rank == 0:
             logger.info(
-                "DFLASH sparse verify enabled for sampled batches with top_k <= %d.",
+                "DFLASH sparse verify enabled for sampled batches with top_k <= %d%s.",
                 _SPARSE_VERIFY_MAX_TOP_K,
+                " (block verification on the support)" if block_verification else "",
             )
         return cls(
             softcap=logits_processor.final_logit_softcapping,
             vocab_size=logits_processor.vocab_size,
             tp_size=tp_size,
+            block_verification=block_verification,
         )
 
     def eligible(
@@ -176,6 +186,7 @@ class DFlashSparseVerify:
                     (bs, block_size - 1), dtype=fp32, device=device
                 ),
                 uniform_samples_final=torch.zeros((bs,), dtype=fp32, device=device),
+                block_verification=self.block_verification,
             )
 
     def accept(
@@ -212,4 +223,5 @@ class DFlashSparseVerify:
             vocab_size=self._vocab_size,
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
+            block_verification=self.block_verification,
         )

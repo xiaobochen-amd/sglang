@@ -1739,6 +1739,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     relay_seq_lens=i64(bs) if relay else None,
                     relay_tokens=i64(bs) if relay else None,
                     hoist=VFOLD_COMMIT_HOIST,
+                    block_verification=self._sparse_verify.block_verification,
                 )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:
@@ -4149,6 +4150,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             rng_pool=None if in_launch is None else in_launch[0],
             rng_draw=None if in_launch is None else in_launch[1],
             hoist=VFOLD_COMMIT_HOIST,
+            block_verification=self._sparse_verify.block_verification,
         )
         self._r6k_accept = (num_correct, bonus, cap_trim, accept_lens, accept_tokens, new_seq_lens)
         if not self._r6k_pa1_logged and get_parallel().tp_rank == 0:
