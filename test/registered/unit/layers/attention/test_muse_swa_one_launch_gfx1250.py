@@ -75,6 +75,24 @@ class TestSwaOneLaunchDispatch(CustomTestCase):
             with self.subTest(name):
                 self.assertFalse(self._one_launch(4, 16, **other))
 
+    def test_says_once_which_batches_run_in_one_launch(self):
+        with (
+            patch.object(aiter_backend, "_muse_verify_v2_logged", set()),
+            self.assertLogs(aiter_backend.logger, "INFO") as logs,
+        ):
+            for requests in (5, 5, 16, 17):
+                _sliding_verify(requests, 16)
+        said = [
+            r.getMessage() for r in logs.records if "in one launch" in r.getMessage()
+        ]
+        self.assertEqual(
+            said,
+            [
+                f"Muse verify sliding layers in one launch: num_seqs={n}"
+                for n in (5, 16)
+            ],
+        )
+
     def test_merge_runs_the_deferred_call(self):
         state = _sliding_verify(4, 16)
         gate, result = object(), torch.zeros(32, 2048)

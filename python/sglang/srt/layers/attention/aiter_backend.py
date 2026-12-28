@@ -606,6 +606,9 @@ def _muse_verify_attention(
 
             call = SwaOneLaunch(q, k, v, seqused_k, block_table, softmax_scale, k_descale, v_descale)
             if muse_swa_one_launch_applies(call):
+                if ("one", num_seqs) not in _muse_verify_v2_logged:
+                    _muse_verify_v2_logged.add(("one", num_seqs))
+                    logger.info("Muse verify sliding layers in one launch: num_seqs=%d", num_seqs)
                 # It ends with the layer's norm and gate, so it runs when the model merges the partials
                 _VERIFY_REDUCE_DEFERRAL.state = call
                 return True
