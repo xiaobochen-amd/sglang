@@ -468,7 +468,7 @@ _MUSE_VERIFY_FULL_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_FULL_SPLITS", 
 _MUSE_VERIFY_SWA_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_SWA_SPLITS", "0"))
 _MUSE_VERIFY_SPLITS_MAX_SEQS = int(os.environ.get("SGLANG_MUSE_VERIFY_SPLITS_MAX_SEQS", "1"))
 # Sliding layers in one launch (attention, per-head norm, gate) up to this many requests, at most 16; 0 = off. gfx1250 TP4.
-_MUSE_SWA_ONE_LAUNCH = int(os.environ.get("SGLANG_MUSE_SWA_ONE_LAUNCH", "0"))
+_MUSE_SWA_ONE_LAUNCH = int(os.environ.get("SGLANG_MUSE_SWA_ONE_LAUNCH", "16"))
 # "0": full layers at <= MAX_SEQS requests use the exact BF16 QK/PV form of the pair kernel instead of FP8 Q/P
 # (as fast at 128 splits, and closer to the FP32 reference); unset = stock (SGLANG_ROCM_MUSE_VERIFY_FP8).
 _MUSE_VERIFY_FULL_FP8_SMALL = os.environ.get("SGLANG_MUSE_VERIFY_FULL_FP8_SMALL", "")
@@ -486,6 +486,24 @@ def _is_gfx1250_device() -> bool:
         )
     except Exception:
         return False
+
+
+@functools.lru_cache(maxsize=1)
+def _muse_swa_one_launch_supported() -> bool:
+    try:
+        from triton.experimental.gluon import language as gl
+        from triton.experimental.gluon.language.amd import gfx1250
+
+        ops = (
+            gfx1250.wmma,
+            gfx1250.async_copy.global_to_shared,
+            gfx1250.async_copy.commit_group,
+            gfx1250.async_copy.wait_group,
+            gl.amd.hint.sched_barrier,
+        )
+    except (ImportError, AttributeError):
+        return False
+    return all(map(callable, ops))
 
 
 def _defer_or_merged(result, v_descale) -> None:
@@ -599,7 +617,12 @@ def _muse_verify_attention(
             )  # fmt: skip
             return True
     if sliding_window == 2047 and window_size[1] == 0:
-        if num_seqs <= _MUSE_SWA_ONE_LAUNCH and _VERIFY_REDUCE_DEFERRAL.requested and _is_gfx1250_device():
+        if (
+            num_seqs <= _MUSE_SWA_ONE_LAUNCH
+            and _VERIFY_REDUCE_DEFERRAL.requested
+            and _is_gfx1250_device()
+            and _muse_swa_one_launch_supported()
+        ):
             from sglang.kernels.ops.attention.muse_swa_one_launch_gfx1250 import (
                 muse_swa_one_launch_applies,
             )

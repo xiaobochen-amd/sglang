@@ -18,7 +18,9 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 _KERNELS = frozenset(("swa_splitkv", "swa_gqa", "full_v2"))
 
 
-def _sliding_verify(requests, limit, *, requested=True, gfx1250=True, pages=4, **kv):
+def _sliding_verify(
+    requests, limit, *, requested=True, gfx1250=True, gluon=True, pages=4, **kv
+):
     """State a sliding-layer verify leaves for the model's merge at ``SGLANG_MUSE_SWA_ONE_LAUNCH=limit``: a
     ``SwaOneLaunch``, or the partials of a split-KV kernel (None once merged). ``kv``: heads or page size of the cache."""
     heads, page = kv.get("heads", 4), kv.get("page", 16)
@@ -39,6 +41,9 @@ def _sliding_verify(requests, limit, *, requested=True, gfx1250=True, pages=4, *
         stack.enter_context(
             patch.object(aiter_backend, "_is_gfx1250_device", return_value=gfx1250)
         )
+        stack.enter_context(
+            patch.object(aiter_backend, "_muse_swa_one_launch_supported", return_value=gluon)
+        )
         stack.enter_context(patch.object(merge.DEFERRAL, "requested", requested))
         handled = aiter_backend._muse_verify_attention(
             q, cache, cache, None, None, 8, torch.empty(requests, dtype=torch.int64, device="meta"), None,
@@ -53,9 +58,18 @@ class TestSwaOneLaunchDispatch(CustomTestCase):
     def _one_launch(self, *args, **kwargs):
         return isinstance(_sliding_verify(*args, **kwargs), merge.SwaOneLaunch)
 
-    def test_off_by_default(self):
-        self.assertEqual(aiter_backend._MUSE_SWA_ONE_LAUNCH, 0)
+    def test_default_and_opt_out(self):
+        limit = aiter_backend._MUSE_SWA_ONE_LAUNCH
+        self.assertEqual(limit, 16)
+        self.assertTrue(self._one_launch(16, limit))
+        self.assertFalse(self._one_launch(17, limit))
         self.assertFalse(any(self._one_launch(n, 0) for n in range(1, 25)))
+
+    def test_missing_async_copy_ops(self):
+        from triton.experimental.gluon.language import amd
+
+        with patch.object(amd, "gfx1250", None, create=True):
+            self.assertFalse(aiter_backend._muse_swa_one_launch_supported.__wrapped__())
 
     def test_takes_up_to_the_limit_and_at_most_16_requests(self):
         for limit, largest in ((1, 1), (8, 8), (16, 16), (64, 16)):
@@ -68,6 +82,7 @@ class TestSwaOneLaunchDispatch(CustomTestCase):
         for name, other in (
             ("merged in the kernel", dict(requested=False)),
             ("another device", dict(gfx1250=False)),
+            ("missing Gluon support", dict(gluon=False)),
             ("2 KV heads per rank", dict(heads=2)),
             ("32-token pages", dict(page=32)),
             ("cache of 2 GB", dict(pages=2**31 // (16 * 4 * 64))),
