@@ -314,7 +314,28 @@ try:
         _on_gfx1250 = True
 except Exception:
     pass
-if _on_gfx1250 and envs.SGLANG_ROCM_MUSE_DENSE_TDM.get():
+
+
+def _tdm_supported() -> bool:
+    # This module is also imported by models that do not need Gluon.
+    try:
+        from triton.experimental.gluon import language as gl
+        from triton.experimental.gluon.language.amd import gfx1250
+
+        ops = (
+            gfx1250.wmma,
+            gfx1250.tdm.make_tensor_descriptor,
+            gfx1250.tdm.async_load,
+            gfx1250.tdm.async_wait,
+            gl.amd.cdna4.async_copy.load_shared_relaxed,
+            gl.PaddedSharedLayout.with_identity_for,
+        )
+    except (ImportError, AttributeError):
+        return False
+    return all(map(callable, ops))
+
+
+if _on_gfx1250 and envs.SGLANG_ROCM_MUSE_DENSE_TDM.get() and _tdm_supported():
     from sglang.kernels.ops.gemm import tdm_partial_gemm_gfx1250 as _tdm
 
     TDM.update(_tdm.LAUNCH)

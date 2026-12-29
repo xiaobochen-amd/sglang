@@ -1,15 +1,17 @@
 """gfx1250 TDM split-K partial GEMM (SGLANG_ROCM_MUSE_DENSE_TDM) at 17..128 rows.
 
-CPU: every launch covers each K tile once, stays within one workgroup per CU and the 320 KB LDS, and the switch is
-off by default. gfx1250: the summed partials match the float64 product at full and ragged row counts, a launch repeats
+CPU: every launch covers each K tile once, stays within one workgroup per CU and the 320 KB LDS, and the default can
+be disabled. gfx1250: the summed partials match the float64 product at full and ragged row counts, a launch repeats
 its bits, and the joint router / pooler and the QKV epilogue return the same bits for the seven partials as for their
 sum.
 """
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm
 from sglang.kernels.ops.gemm.tdm_partial_gemm_gfx1250 import (
     _PAD,
     LAUNCH,
@@ -29,8 +31,19 @@ _ALL = {**QKV_LAUNCH, **LAUNCH}
 
 
 class TestTdmPartialLaunches(CustomTestCase):
+    def test_default_and_opt_out(self):
+        flag = envs.SGLANG_ROCM_MUSE_DENSE_TDM
+        self.assertIs(flag.default, True)
+        with flag.override(False):
+            self.assertFalse(flag.get())
+
+    def test_missing_tdm_ops(self):
+        from triton.experimental.gluon.language import amd
+
+        with patch.object(amd, "gfx1250", None, create=True):
+            self.assertFalse(bf16_tiled_small_m_gemm._tdm_supported())
+
     def test_launch_table(self):
-        self.assertFalse(envs.SGLANG_ROCM_MUSE_DENSE_TDM.get())
         for key in LAUNCH.keys() & QKV_LAUNCH.keys():
             self.assertEqual(LAUNCH[key], QKV_LAUNCH[key])
         for (n, k, bm), (bn, bk, sk, buffers) in _ALL.items():
