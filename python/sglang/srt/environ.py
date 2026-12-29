@@ -2781,6 +2781,11 @@ class Envs:
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
+    # gfx1250, TP4 shapes: the QKV + gate (17..128 rows), joint router / pooler (17..32 and 65..128 rows) and O
+    # (33..64 rows) GEMMs on a TDM-fed split-K kernel with one workgroup per CU
+    # (kernels/ops/gemm/tdm_partial_gemm_gfx1250); the kernels that consume the products sum its FP32 partials. Same
+    # products, another K summation order. No served run yet.
+    SGLANG_ROCM_MUSE_DENSE_TDM = EnvBool(False)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)

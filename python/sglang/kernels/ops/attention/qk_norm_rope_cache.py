@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm import bf16_tiled_small_m_gemm as _small_m
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
 
 try:
@@ -145,10 +146,16 @@ def _muse_qk_rope_cache(
 def _project_slice(
     P, TOKEN, FIRST, M: tl.constexpr, N: tl.constexpr, SK: tl.constexpr, D: tl.constexpr
 ):
-    split = tl.arange(0, SK)
     col = FIRST + tl.arange(0, D)
-    partial = tl.load(P + split[:, None] * M * N + TOKEN * N + col[None, :])
-    return tl.sum(partial, axis=0).to(tl.bfloat16)
+    if SK & (SK - 1) == 0:
+        split = tl.arange(0, SK)
+        partial = tl.load(P + split[:, None] * M * N + TOKEN * N + col[None, :])
+        return tl.sum(partial, axis=0).to(tl.bfloat16)
+    else:
+        total = tl.load(P + TOKEN * N + col)
+        for i in tl.static_range(1, SK):
+            total += tl.load(P + i * M * N + TOKEN * N + col)
+        return total.to(tl.bfloat16)
 
 
 @triton.jit
@@ -364,9 +371,11 @@ def qk_norm_rope_cache(
     return qo, ko
 
 
-def qkv_proj_max_rows(x) -> int:
-    """Rows ``qkv_proj_qk_norm_rope_cache`` takes for ``x``: 64 with the gfx1250 one-launch kernel
-    (``SGLANG_MUSE_QKV_FUSED=2``), else 32."""
+def qkv_proj_max_rows(x, weight) -> int:
+    """Rows ``qkv_proj_qk_norm_rope_cache`` takes for ``x``: 128 where the TDM partials cover the wider buckets
+    (``SGLANG_ROCM_MUSE_DENSE_TDM``), 64 with the gfx1250 one-launch kernel (``SGLANG_MUSE_QKV_FUSED=2``), else 32."""
+    if all((*weight.shape, bm) in _small_m.QKV_TDM for bm in (64, 128)):
+        return 128
     return _fused.MAX_ROWS if _fused is not None and _fused.enabled(x) else 32
 
 
@@ -387,7 +396,7 @@ def qkv_proj_qk_norm_rope_cache(
     num_heads,
     num_kv_heads,
 ):
-    """Fused QKV + gate projection of ``x`` [M <= 32, 8192] with the QK-norm / RoPE / FP8-cache epilogue.
+    """Fused QKV + gate projection of ``x`` [M <= qkv_proj_max_rows, 8192] with the QK-norm / RoPE / FP8-cache epilogue.
 
     The weight rows are [Q, K, V, gate] for this rank's heads (head_dim 64), e.g. N 2304 at TP8, 4608 at TP4.
     Returns (Q [M, HQ*64], K [M, HK*64], V [M, HK*64], gate [M, HQ*64]), BF16. With ``SGLANG_MUSE_QKV_FUSED=2``
@@ -414,32 +423,38 @@ def qkv_proj_qk_norm_rope_cache(
     m, k = x.shape
     hq, hk, d = num_heads, num_kv_heads, 64
     n = (2 * hq + 2 * hk) * d
-    assert 0 < m <= 32 and k == 8192 and weight.shape == (n, 8192)
+    assert 0 < m <= qkv_proj_max_rows(x, weight) and k == 8192 and weight.shape == (n, 8192)
     assert x.dtype == weight.dtype == torch.bfloat16
     assert x.is_contiguous() and weight.is_contiguous()
     assert cache_k.dtype == cache_v.dtype == torch.float8_e4m3fn
     assert cache_k.is_contiguous() and cache_v.is_contiguous()
-    # Tuned at N 2304 (TP8); not re-tuned for N 4608.
-    block_n, block_k, split_k, warps, stages = next(
-        cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
-    )
-    partials = torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
-    tdm = QKV_TDM and hq == 32 and m <= 16 and split_k == 8 and block_k == 128  # TP4, as measured
-    if _fused is not None and _fused.partials_apply(x, weight):
-        # gfx1250 TP4, 17-32 rows (c32 port): the same FP32 partials (8 x 1024 K slices, bit-identical) in one
-        # weight pass
-        _fused.qkv_partials(x, weight, partials)
-    elif not (tdm and _tdm_partials(x, weight, partials, m, n, k, split_k)):
-        bf16_splitk_gemm_partials(
-            x,
-            weight,
-            partials,
-            block_n=block_n,
-            block_k=block_k,
-            split_k=split_k,
-            num_warps=warps,
-            num_stages=stages,
+    launch = _small_m.QKV_TDM.get((n, k, _small_m._bm(m)))
+    if launch:
+        from sglang.kernels.ops.gemm.tdm_partial_gemm_gfx1250 import tdm_partials
+
+        partials = tdm_partials(x, weight, _small_m._bm(m), launch)
+    else:
+        # Tuned at N 2304 (TP8); not re-tuned for N 4608.
+        block_n, block_k, split_k, warps, stages = next(
+            cfg for rows, cfg in QKV_BF16_LAUNCH if m <= rows
         )
+        partials = torch.empty((split_k, m, n), device=x.device, dtype=torch.float32)
+        tdm = QKV_TDM and hq == 32 and m <= 16 and split_k == 8 and block_k == 128  # TP4, as measured
+        if _fused is not None and _fused.partials_apply(x, weight):
+            # gfx1250 TP4, 17-32 rows (c32 port): the same FP32 partials (8 x 1024 K slices, bit-identical) in one
+            # weight pass
+            _fused.qkv_partials(x, weight, partials)
+        elif not (tdm and _tdm_partials(x, weight, partials, m, n, k, split_k)):
+            bf16_splitk_gemm_partials(
+                x,
+                weight,
+                partials,
+                block_n=block_n,
+                block_k=block_k,
+                split_k=split_k,
+                num_warps=warps,
+                num_stages=stages,
+            )
     qo = torch.empty((m, hq * d), device=x.device, dtype=torch.bfloat16)
     ko = torch.empty((m, hk * d), device=x.device, dtype=torch.bfloat16)
     vo = torch.empty_like(ko)
@@ -465,7 +480,7 @@ def qkv_proj_qk_norm_rope_cache(
         v_scale,
         m,
         n,
-        8,
+        partials.shape[0],
         hq,
         hk,
         d,

@@ -135,7 +135,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
-from sglang.srt.utils.muse_glue import DRAFT_SLOTS, GLUE_VERIFY, expect_equal, say_once
+from sglang.srt.utils.muse_glue import DRAFT_SLOTS, GLUE_VERIFY, expect_equal, say_once, say_switch
 from sglang.srt.utils import empty_context, get_available_gpu_memory
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
@@ -2186,6 +2186,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if self._restage_skip:
             staged, self._staged_inputs = self._staged_inputs, None
         if self._restage_is_redundant(staged, forward_batch):
+            say_switch("SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS", "a replay keeps the inputs its plan loaded")
             return
         # The plan-time load filled these from the very same tensors.
         input_ids_dst = self.buffers.input_ids[: self.raw_num_token]

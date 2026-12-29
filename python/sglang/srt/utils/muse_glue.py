@@ -46,6 +46,13 @@ def say_once(key: str, msg: str, *args) -> None:
         logger.info("SGLANG_MUSE_GLUE_FOLD: " + msg, *args)
 
 
+def say_switch(name: str, what: str) -> None:
+    """One line per process when the opt-in switch ``name`` first takes effect, so that a run's log can prove it did."""
+    if name not in _said:
+        _said.add(name)
+        logger.info("%s takes effect: %s", name, what)
+
+
 def const_scalar(value: int, dtype: torch.dtype, device) -> torch.Tensor:
     """A 0-dim device constant, made once per value; never written in place."""
     key = (value, dtype, str(device))

@@ -26,6 +26,7 @@ from sglang.srt.rocm_muse_spark.layers import (
     MuseSpark1xNormPreservingResidualConnection,
     MuseSpark1xRMSNormWithInputScale,
 )
+from sglang.srt.utils.muse_glue import say_switch
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +509,7 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
         if _NORM_RESIDUAL_HOIST and m_bucket == 0:
             kernel = _fused_norm_residual_hoist_kernel
             num_warps = _NORM_RESIDUAL_HOIST_WARPS or num_warps
+            say_switch("SGLANG_MUSE_NORM_RESIDUAL_HOIST", "boundary norms load before they reduce")
         kernel[(M,)](
             branch,
             stream,

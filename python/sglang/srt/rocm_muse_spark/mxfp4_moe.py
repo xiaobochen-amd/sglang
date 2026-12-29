@@ -25,6 +25,7 @@ from sglang.kernels.ops.quantization.mxfp4_quant_rows import mxfp4_quant_rows
 from sglang.srt.environ import envs
 from sglang.srt.rocm_muse_spark import muse_moe_flydsl
 from sglang.srt.utils.device import is_gfx95_supported
+from sglang.srt.utils.muse_glue import say_switch
 
 logger = logging.getLogger(__name__)
 
@@ -813,6 +814,8 @@ def run_gfx1250_a8w4(
         )
         if glue and not _GFX1250_GLUE.ctx.get("used"):
             raise RuntimeError("Muse MoE glue: aiter did not take its small-batch route + input quant")
+        if glue:
+            say_switch("SGLANG_ROCM_MUSE_GFX1250_MOE_GLUE", "routing and expert input in one launch")
     finally:
         _GFX1250_FINALIZE.ctx = None
         _GFX1250_DISPATCH.ctx = None

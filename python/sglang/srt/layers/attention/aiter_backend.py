@@ -47,7 +47,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
 )
-from sglang.srt.utils.muse_glue import checking, expect_equal
+from sglang.srt.utils.muse_glue import checking, expect_equal, say_switch
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
@@ -198,6 +198,7 @@ from sglang.kernels.ops.attention.swa_verify_splitkv import (
 )
 from sglang.kernels.ops.attention.verify_reduce_norm_gate import (
     DEFERRAL as _VERIFY_REDUCE_DEFERRAL,
+    SwaOneLaunch,
 )
 
 try:
@@ -466,6 +467,8 @@ _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
 _MUSE_VERIFY_FULL_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_FULL_SPLITS", "0"))
 _MUSE_VERIFY_SWA_SPLITS = int(os.environ.get("SGLANG_MUSE_VERIFY_SWA_SPLITS", "0"))
 _MUSE_VERIFY_SPLITS_MAX_SEQS = int(os.environ.get("SGLANG_MUSE_VERIFY_SPLITS_MAX_SEQS", "1"))
+# Sliding layers in one launch (attention, per-head norm, gate) up to this many requests, at most 16; 0 = off. gfx1250 TP4.
+_MUSE_SWA_ONE_LAUNCH = int(os.environ.get("SGLANG_MUSE_SWA_ONE_LAUNCH", "0"))
 # "0": full layers at <= MAX_SEQS requests use the exact BF16 QK/PV form of the pair kernel instead of FP8 Q/P
 # (as fast at 128 splits, and closer to the FP32 reference); unset = stock (SGLANG_ROCM_MUSE_VERIFY_FP8).
 _MUSE_VERIFY_FULL_FP8_SMALL = os.environ.get("SGLANG_MUSE_VERIFY_FULL_FP8_SMALL", "")
@@ -596,6 +599,19 @@ def _muse_verify_attention(
             )  # fmt: skip
             return True
     if sliding_window == 2047 and window_size[1] == 0:
+        if num_seqs <= _MUSE_SWA_ONE_LAUNCH and _VERIFY_REDUCE_DEFERRAL.requested and _is_gfx1250_device():
+            from sglang.kernels.ops.attention.muse_swa_one_launch_gfx1250 import (
+                muse_swa_one_launch_applies,
+            )
+
+            call = SwaOneLaunch(q, k, v, seqused_k, block_table, softmax_scale, k_descale, v_descale)
+            if muse_swa_one_launch_applies(call):
+                if ("one", num_seqs) not in _muse_verify_v2_logged:
+                    _muse_verify_v2_logged.add(("one", num_seqs))
+                    logger.info("Muse verify sliding layers in one launch: num_seqs=%d", num_seqs)
+                # It ends with the layer's norm and gate, so it runs when the model merges the partials
+                _VERIFY_REDUCE_DEFERRAL.state = call
+                return True
         if (
             num_kv_heads == 4
             and num_seqs >= _GFX1250_SWA_2KV_TP4_MIN_SEQS
@@ -5119,6 +5135,7 @@ class AiterAttnBackend(AttentionBackend):
                     verify_seqlen_k = verify_seqlen_k_i32 = verify_kv_order = None
                     if _MUSE_VERIFY_META_FOLD:
                         # qo_indptr, page tables and the verify KV lengths in one launch (bitwise; integer only).
+                        say_switch("SGLANG_MUSE_VERIFY_META_FOLD", "verify metadata in one launch")
                         if self.muse_reuse_verify_lengths:
                             verify_seqlen_k = self.cuda_graph_verify_seqlen_k[:bs]
                             verify_seqlen_k_i32 = self.cuda_graph_verify_seqlen_k_i32[

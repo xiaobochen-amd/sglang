@@ -28,6 +28,7 @@ from aiter.ops.triton._triton_kernels.quant.quant import _mxfp4_quant_op
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
 from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+    TDM,
     _bm,
     flydsl_gemm,
     flydsl_gemm_applies,
@@ -136,6 +137,14 @@ def _route_preproject_epilogue(
 
 
 @triton.jit
+def _sum_splits(P, OFFS, STRIDE: tl.constexpr, SK: tl.constexpr):
+    total = tl.load(P + OFFS)
+    for i in tl.static_range(1, SK):
+        total += tl.load(P + i * STRIDE + OFFS)
+    return total
+
+
+@triton.jit
 def _joint_epilogue(
     P,
     BIAS,
@@ -156,12 +165,19 @@ def _joint_epilogue(
     FP8: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    s = tl.arange(0, SK)
+    # The TDM partials' SK need not be a power of two (no tl.arange over the splits then).
+    POW2: tl.constexpr = SK & (SK - 1) == 0
+    if POW2:
+        s = tl.arange(0, SK)
     if pid < M:
         n = tl.arange(0, 256)
-        high = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4096 + n[None, :])
-        low = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4352 + n[None, :])
-        logits = tl.sum(high, axis=0) + tl.sum(low, axis=0)
+        if POW2:
+            high = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4096 + n[None, :])
+            low = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4352 + n[None, :])
+            logits = tl.sum(high, axis=0) + tl.sum(low, axis=0)
+        else:
+            logits = _sum_splits(P, pid * 4608 + 4096 + n, M * 4608, SK)
+            logits += _sum_splits(P, pid * 4608 + 4352 + n, M * 4608, SK)
         scores = tl.sigmoid(logits * MULT)
         biased = scores + tl.load(BIAS + n)
         slots = tl.arange(0, 8)
@@ -180,8 +196,15 @@ def _joint_epilogue(
     else:
         row = pid - M
         dn = tl.arange(0, 4096)
-        partial = tl.load(P + s[:, None] * M * 4608 + row * 4608 + dn[None, :])
-        value = tl.sum(partial, axis=0)
+        if POW2:
+            partial = tl.load(P + s[:, None] * M * 4608 + row * 4608 + dn[None, :])
+            value = tl.sum(partial, axis=0)
+        else:
+            # Loaded as [1, 4096] and reduced: the lane layout of the form above, so the norm below adds in the same
+            # order at every SK. Another order moves the last FP32 bit of rstd in one row of ten or so, and that
+            # flips a BF16 result now and then.
+            partial = _sum_splits(P, (row * 4608 + dn)[None, :], M * 4608, SK)
+            value = tl.sum(partial, axis=0)
         if FP8:
             # FP8 pooler tiles: the row's activation scale and the per-output-channel weight scale.
             value = value * tl.load(XS + row) * tl.load(WS + dn)
@@ -377,7 +400,7 @@ def joint_router_pooler_topk(
     if flydsl_gemm_applies(x, packed, torch.float32):
         partial = flydsl_gemm(x, packed)[None]
         sk = 1
-    elif m not in (8, 16, 24):
+    elif m not in (8, 16, 24) or (*packed.shape, _bm(m)) in TDM:
         partial = rowmajor_gemm_partials(x, packed)
         sk = partial.shape[0]
     elif m == 24:
@@ -403,7 +426,7 @@ def _joint_finish(
 ):
     """The shared epilogue over the joint partials ``[SK, M, 4608]``; ``fp8_scales`` = (row activation scales,
     pooler channel scales) when the pooler tiles came from the FP8 GEMM."""
-    assert partial.dtype == torch.float32 and sk & (sk - 1) == 0
+    assert partial.dtype == torch.float32
     scores = torch.empty((m, 8), device=partial.device, dtype=torch.float32)
     ids = torch.empty((m, 8), device=partial.device, dtype=torch.int32)
     expert_input = torch.empty((m, 4096), device=partial.device, dtype=torch.bfloat16)
