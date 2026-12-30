@@ -1142,6 +1142,19 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    if cfg.prefill_decode_interval_batches < 1:
+        raise ValueError("--prefill-decode-interval-batches must be positive.")
+    if cfg.prefill_decode_interval_full_bs:
+        if cfg.prefill_decode_interval_full_bs <= cfg.prefill_decode_interval_min_bs:
+            raise ValueError(
+                "--prefill-decode-interval-full-bs must exceed --prefill-decode-interval-min-bs."
+            )
+        if not (
+            0 <= cfg.prefill_decode_interval_min <= (cfg.prefill_decode_interval or 0)
+        ):
+            raise ValueError(
+                "--prefill-decode-interval-min must lie between 0 and --prefill-decode-interval."
+            )
     if (
         cfg.prefill_decode_interval_between_chunks is not None
         and cfg.prefill_decode_interval_between_chunks < 0

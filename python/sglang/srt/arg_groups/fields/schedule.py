@@ -93,6 +93,18 @@ class Schedule(msgspec.Struct):
         int,
         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
     ] = 0
+    prefill_decode_interval_full_bs: A[
+        int,
+        "Let --prefill-decode-interval grow with the running batch: linearly from --prefill-decode-interval-min at --prefill-decode-interval-min-bs requests to the whole interval at this many. A small batch then admits prefill soon, which keeps it small, and a large one is interrupted less often. Without data-parallel attention only. Set to 0 to use one interval for all batch sizes.",
+    ] = 0
+    prefill_decode_interval_min: A[
+        int,
+        "The interval of the smallest batches with --prefill-decode-interval-full-bs.",
+    ] = 0
+    prefill_decode_interval_batches: A[
+        int,
+        "Prefill batches that may run in a row, while requests wait, before --prefill-decode-interval starts. With 2 and twice the interval, as much prefill runs as with 1, in fewer and longer pauses of the decoding requests. Without data-parallel attention only.",
+    ] = 1
     prefill_decode_interval_between_chunks: A[
         Optional[int],
         "Allow an unfinished prompt to resume after this many decode rounds. When this is lower than --prefill-decode-interval, an early continuation cannot admit new requests. Set to 0 for back-to-back chunks, which can delay decoding for the length of a prompt. By default every prefill uses the full interval. Ignored when MLP synchronization or prefill coalescing controls the interval.",

@@ -620,5 +620,8 @@ POSITIONAL_FIELD_ORDER = (
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
     "prefill_decode_interval_between_chunks",
+    "prefill_decode_interval_full_bs",
+    "prefill_decode_interval_min",
+    "prefill_decode_interval_batches",
 )
 # fmt: on

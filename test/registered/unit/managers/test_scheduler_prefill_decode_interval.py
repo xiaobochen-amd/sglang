@@ -39,12 +39,19 @@ def _make_scheduler(
     min_bs: int,
     require_mlp_sync: bool = False,
     between_chunks: Optional[int] = None,
+    full_bs: int = 0,
+    least: int = 0,
+    batches: int = 1,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.prefill_decode_interval_between_chunks = between_chunks
+    scheduler.prefill_decode_interval_full_bs = full_bs
+    scheduler.prefill_decode_interval_min = least
+    scheduler.prefill_decode_interval_batches = batches
+    scheduler._prefill_batches_in_a_row = 0
     scheduler.require_mlp_sync = require_mlp_sync
     scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
     return scheduler
@@ -65,6 +72,64 @@ def _make_running_batch(batch_size: int, *, prefill_only: bool = False):
         is_empty=lambda: batch_size == 0,
         is_prefill_only=prefill_only,
     )
+
+
+def _decode(scheduler: Scheduler) -> None:
+    scheduler._arm_prefill_decode_interval(
+        SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: False),
+            is_extend_in_batch=False,
+        )
+    )
+
+
+def _rounds(scheduler: Scheduler, batch_size: int) -> int:
+    """Decode rounds between two prefills while ``batch_size`` requests run."""
+    _arm(scheduler)
+    rounds = 0
+    while scheduler._should_defer_prefill(_make_running_batch(batch_size)):
+        rounds += 1
+    return rounds
+
+
+class TestPrefillDecodeIntervalByBatchSize(unittest.TestCase):
+    def test_interval_grows_with_the_running_batch(self):
+        scheduler = _make_scheduler(interval=24, min_bs=4, full_bs=20, least=4)
+        found = [_rounds(scheduler, n) for n in (3, 4, 12, 20, 64)]
+        self.assertEqual(found, [0, 4, 14, 24, 24])
+
+    def test_one_interval_without_it(self):
+        scheduler = _make_scheduler(interval=12, min_bs=0)
+        self.assertEqual([_rounds(scheduler, n) for n in (1, 20, 64)], [12, 12, 12])
+
+    def test_shrinking_batch_admits_prefill_early(self):
+        scheduler = _make_scheduler(interval=24, min_bs=0, full_bs=24)
+        _arm(scheduler)
+        for _ in range(10):
+            self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(24)))
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(11)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(11)))
+        # the next prefill arms the interval anew
+        self.assertEqual(_rounds(scheduler, 24), 24)
+
+
+class TestPrefillDecodeIntervalBatches(unittest.TestCase):
+    def test_interval_starts_behind_the_last_batch_in_a_row(self):
+        scheduler = _make_scheduler(interval=3, min_bs=0, batches=2)
+        _arm(scheduler)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+        self.assertEqual(_rounds(scheduler, 8), 3)
+        _arm(scheduler)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+
+    def test_decode_between_two_prefills_starts_the_interval(self):
+        scheduler = _make_scheduler(interval=3, min_bs=0, batches=2)
+        _arm(scheduler)
+        _decode(scheduler)
+        for _ in range(3):
+            self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(8)))
+            _decode(scheduler)
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
 
 
 class TestPrefillDecodeIntervalMinBs(unittest.TestCase):

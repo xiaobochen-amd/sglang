@@ -1700,6 +1700,24 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.prefill_decode_interval_full_bs = (
+            get_schedule().prefill_decode_interval_full_bs
+        )
+        self.prefill_decode_interval_min = get_schedule().prefill_decode_interval_min
+        self.prefill_decode_interval_batches = (
+            get_schedule().prefill_decode_interval_batches
+        )
+        self._prefill_batches_in_a_row = 0
+        if self.require_mlp_sync and (
+            self.prefill_decode_interval_full_bs
+            or self.prefill_decode_interval_batches > 1
+        ):
+            logger.warning(
+                "--prefill-decode-interval-full-bs and -batches are ignored: the "
+                "prefill/decode interval is synchronized across ranks here."
+            )
+            self.prefill_decode_interval_full_bs = 0
+            self.prefill_decode_interval_batches = 1
         self.prefill_decode_interval_between_chunks = (
             get_schedule().prefill_decode_interval_between_chunks
         )
@@ -1756,6 +1774,21 @@ class Scheduler(
         if sizer.profile_and_fit():
             self.dynamic_chunk_sizer = sizer
 
+    def _prefill_decode_interval_for(self, batch_size: int) -> int:
+        """Decode rounds behind a prefill while ``batch_size`` requests run."""
+        most, full_bs = (
+            self.prefill_decode_interval,
+            self.prefill_decode_interval_full_bs,
+        )
+        if not full_bs or batch_size >= full_bs:
+            return most
+        least, min_bs = (
+            self.prefill_decode_interval_min,
+            self.prefill_decode_interval_min_bs,
+        )
+        part = max(0, batch_size - min_bs) / (full_bs - min_bs)
+        return least + round((most - least) * part)
+
     # Direct prefill-only callers bypass the decode gate.
     _prefill_resume_only = False
 
@@ -1779,6 +1812,12 @@ class Scheduler(
         # Count the full interval even when the chunk aborts or cannot fit.
         # Only an unfinished request may spend a pass early, never its neighbors.
         remaining = self._prefill_decode_interval_remaining
+        if (
+            self.prefill_decode_interval - remaining
+            >= self._prefill_decode_interval_for(running_batch.batch_size())
+        ):
+            self._prefill_decode_interval_remaining = 0
+            return False
         self._prefill_decode_interval_remaining -= 1
         between_chunks = self.prefill_decode_interval_between_chunks
         if (
@@ -1828,7 +1867,15 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            self._prefill_batches_in_a_row += 1
+            if self._prefill_batches_in_a_row < self.prefill_decode_interval_batches:
+                return
+        elif not self._prefill_batches_in_a_row:
+            return
+        # The interval starts behind the last batch allowed in a row, or with the
+        # first decode batch when nothing more could be prefilled.
+        self._prefill_batches_in_a_row = 0
+        self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
