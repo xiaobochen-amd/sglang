@@ -2786,6 +2786,17 @@ class Envs:
     # (kernels/ops/gemm/tdm_partial_gemm_gfx1250); the kernels that consume the products sum its FP32 partials. Same
     # products, another K summation order. Set to 0 to keep the previous launches.
     SGLANG_ROCM_MUSE_DENSE_TDM = EnvBool(True)
+    # gfx1250, TP4 / EP4 with DFLASH: the layers between the first and the last one on kernels that overlap each other
+    # (rocm_muse_spark/overlap_gfx1250, which says what it needs and what it changes).
+    SGLANG_ROCM_MUSE_OVERLAP = EnvBool(False)
+    # K and V of a token side by side in these layers' pools: faster whole-context attention, but the pools no longer
+    # hold what the stock kernels, a storage backend or a PD peer expect.
+    SGLANG_ROCM_MUSE_OVERLAP_PAIRED_KV = EnvBool(False)
+    # For development: run the stock layers too, go on with their results and log each layer's difference.
+    SGLANG_ROCM_MUSE_OVERLAP_CHECK = EnvBool(False)
+    # The hipcc (HIP 7.18 or later) that builds these kernels, and a directory of prebuilt ones that is looked up first.
+    SGLANG_ROCM_MUSE_OVERLAP_HIPCC = EnvStr("hipcc")
+    SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR = EnvStr("")
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)

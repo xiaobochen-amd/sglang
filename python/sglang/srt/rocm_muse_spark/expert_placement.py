@@ -377,6 +377,16 @@ class ExpertPlacement:
         loads = torch.stack(
             [torch.stack([p, v]) for p, v in zip(self._prefill, verify)]
         ).to(torch.int64)
+        # A layer on the prefill kernels of overlap_gfx1250 counts the rows of the rank's own experts only.
+        own = [
+            k
+            for k, m in enumerate(self.moes)
+            if getattr(m, "counts_own_experts", False)
+        ]
+        if own:
+            parts = loads[own, 0]
+            dist.all_reduce(parts, group=group.device_group)
+            loads[own, 0] = parts
         # Rank 0 decides: every rank applies the swaps planned from its counts.
         dist.broadcast(loads, src=group.ranks[0], group=group.device_group)
         loads = loads.cpu().numpy()

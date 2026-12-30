@@ -103,6 +103,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
     mxfp4_moe,
+    overlap_gfx1250,
     router_pooler,
     sharded_proj,
 )
@@ -2091,6 +2092,8 @@ class MuseSpark1xModel(nn.Module):
         # Layer indices whose output residual stream feeds the DFLASH draft
         # context (set through MuseSparkTextForCausalLM.set_dflash_layers_to_capture).
         self.layers_to_capture: list[int] = []
+        # overlap_gfx1250.OverlapLayers, set behind the loading of the weights when it is on.
+        self.overlap = None
         # The DFlash draft's context projection of this rank's packed SP captures (set_dflash_context_projector).
         self.dflash_context_projector: (
             Callable[[torch.Tensor], torch.Tensor | None] | None
@@ -2156,6 +2159,9 @@ class MuseSpark1xModel(nn.Module):
             # Long plain prefills and wide verify batches: every rank keeps a 1/TP token shard of the stream.
             num_tokens = (input_ids if input_embeds is None else input_embeds).shape[0]
             sp = sp_shape(forward_batch, num_tokens, self.config.hidden_size * 2)
+        overlap = None
+        if self.overlap is not None:
+            overlap, sp = self.overlap.for_step(forward_batch, num_tokens, sp)
         if input_embeds is not None:
             hidden_states = input_embeds
         elif sp is not None and self.embed_tokens.tp_size > 1:
@@ -2211,6 +2217,20 @@ class MuseSpark1xModel(nn.Module):
             )
             with tuned:
                 for i, layer in enumerate(self.layers):
+                    if overlap is not None and i in self.overlap.span:
+                        if i == self.overlap.span.start:
+                            stream, attn_input, captures = overlap(
+                                positions,
+                                stream,
+                                attn_input,
+                                forward_batch,
+                                sp,
+                                self.layers_to_capture,
+                                sp_pack,
+                            )
+                            attn_input_fp8 = None
+                            aux_hidden_states += captures
+                        continue
                     stream, attn_input, attn_input_fp8 = layer(
                         positions,
                         stream,
@@ -2951,6 +2971,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             ensure = getattr(op, "_ensure_cached_weights", None)
             if ensure is not None:
                 ensure(torch.bfloat16)
+        self.model.language_model.overlap = overlap_gfx1250.build(
+            self.model.language_model
+        )
 
 
 __all__ = [
