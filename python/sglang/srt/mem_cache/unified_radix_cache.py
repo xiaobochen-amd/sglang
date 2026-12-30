@@ -446,6 +446,20 @@ class UnifiedRadixCache(BasePrefixCache):
                 "has none."
             )
 
+        grace = envs.SGLANG_SWA_CONTINUED_WINDOW_GRACE.get()
+        self._notes_continued_windows = (
+            grace > 0
+            and self.slot_id(TREE_WINDOW) is not None
+            and self.tree_core.supports_continued_windows
+        )
+        if self._notes_continued_windows:
+            self.tree_core.set_continued_window_grace(grace)
+        elif grace > 0:
+            logger.warning(
+                "SGLANG_SWA_CONTINUED_WINDOW_GRACE has no effect: no window slot, or a "
+                "tree core without it"
+            )
+
         # Session ref tracking (--enable-session-radix-cache).
         self.session_refs = UnifiedSessionRefTracker(
             components=self._components_tuple,
@@ -2073,6 +2087,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             ),
         )
+
+        if (
+            self._notes_continued_windows
+            and not is_finished
+            and req.last_node is not None
+            and req.last_node != new_last_node
+            and not is_virtual_node(req.last_node)
+        ):
+            self.tree_core.note_window_continued(new_last_node, req.last_node)
 
         # Update req fields
         req.kv.protect_prefix(len(new_indices))

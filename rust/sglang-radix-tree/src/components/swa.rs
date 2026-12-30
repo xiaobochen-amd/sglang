@@ -333,6 +333,44 @@ impl SwaComponent {
     }
 }
 
+/// The next window to evict from `from` on (the least recent one: None). While
+/// `continued_window_grace` is set, the walk passes twice: first over the windows a later request
+/// went on from and nobody has used for that many inserts, then over all.
+fn window_victim_<K: ChildKeyType>(
+    tree_core: &UnifiedTreeCore<K>,
+    from: Option<NodeIdx_>,
+) -> Option<NodeIdx_> {
+    let (lru, arena) = (tree_core.device_lru_list(SWA), &tree_core.arena);
+    let next = |at: Option<NodeIdx_>| match at {
+        Some(at) => lru.get_prev_no_lock(at, arena),
+        None => lru.get_lru_no_lock(arena),
+    };
+    let grace = match tree_core.continued_window_grace {
+        Some(grace) if tree_core.joint_lru.is_none() => grace,
+        _ => return next(from),
+    };
+    let latest = tree_core.window_clock - grace;
+    let stale = |at: NodeIdx_| {
+        let node = arena.node(at);
+        node.window_continued && node.window_seen_at <= latest
+    };
+    if from.is_none_or(stale) {
+        // The list runs from the least to the most recently used.
+        let mut at = next(from);
+        while let Some(idx) = at.filter(|&idx| arena.node(idx).window_seen_at <= latest) {
+            if stale(idx) {
+                return Some(idx);
+            }
+            at = next(at);
+        }
+        let first = next(None);
+        if first != from {
+            return first;
+        }
+    }
+    next(from)
+}
+
 impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
     fn needs_incremental_backup(&self, tree_core: &UnifiedTreeCore<K>, node_id: NodeIdx_) -> bool {
         !self
@@ -361,17 +399,29 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
             LRURefreshPhase::Walkdown => {}
             LRURefreshPhase::MatchEnd | LRURefreshPhase::InsertEnd => {
                 let window = self.sliding_window_size + tree_core.page_size;
+                if phase == LRURefreshPhase::InsertEnd {
+                    tree_core.window_clock += 1;
+                }
                 let stamps_joint_lru = tree_core.joint_lru.is_some();
+                let stamps_windows = tree_core.continued_window_grace.is_some();
                 let mut refreshed = Vec::new();
                 let (lru, arena) = tree_core.device_lru_list_mut_with_arena(SWA);
                 lru.reset_node_and_window_ancestors_mru(node_id, window, arena, |node| {
                     let included = node.has_device_value(SWA);
-                    if included && stamps_joint_lru {
+                    if included && (stamps_joint_lru || stamps_windows) {
                         refreshed.push(node.idx);
                     }
                     included
                 });
-                if !refreshed.is_empty() {
+                if stamps_windows {
+                    for &idx in &refreshed {
+                        let node = tree_core.arena.node_mut(idx);
+                        node.window_seen_at = tree_core.window_clock;
+                        // Part of the inserted tail's own window (again).
+                        node.window_continued &= phase == LRURefreshPhase::MatchEnd;
+                    }
+                }
+                if stamps_joint_lru && !refreshed.is_empty() {
                     // The first refreshed (deepest) node is the newest, as in the
                     // refreshed SWA LRU order.
                     let newest_tick = tree_core
@@ -749,9 +799,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
 
     fn evict_device_start(&self, tree_core: &mut UnifiedTreeCore<K>, request_cnt: usize) {
         tree_core.set_evict_device_start(SWA, request_cnt);
-        let cursor = tree_core
-            .device_lru_list(SWA)
-            .get_lru_no_lock(&tree_core.arena);
+        let cursor = window_victim_(tree_core, None);
         tree_core.component_state_mut(SWA).evict_device_cursor = cursor;
     }
 
@@ -783,9 +831,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         // The cursor is re-validated (reset to LRU head) if the previous
         // node's eviction removed it.
         if cursor.is_some_and(|c| !tree_core.device_lru_list(SWA).in_list(Some(c))) {
-            cursor = tree_core
-                .device_lru_list(SWA)
-                .get_lru_no_lock(&tree_core.arena);
+            cursor = window_victim_(tree_core, None);
         }
         let next = 'step: {
             if tracker[&ct] >= tree_core.component_state(SWA).evict_device_request_cnt {
@@ -801,9 +847,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
                 tree_core.arena.has_device_value(x, SWA),
                 "Swa eviction cursor on a valueless node {x}"
             );
-            cursor = tree_core
-                .device_lru_list(SWA)
-                .get_prev_no_lock(x, &tree_core.arena);
+            cursor = window_victim_(tree_core, Some(x));
             // The SWA LRU filters its own transfer/request locks. A Full load
             // pin can also cover an ancestor outside the loaded SWA window,
             // whose separately restored SWA rows remain independently evictable.

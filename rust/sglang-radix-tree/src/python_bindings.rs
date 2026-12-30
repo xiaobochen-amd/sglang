@@ -2281,6 +2281,20 @@ macro_rules! __tree_core_methods {
                 py.detach(|| self.core().set_mamba_path_cap_counts_host(enabled));
             }
 
+            fn set_continued_window_grace(&self, py: Python<'_>, inserts: Option<i64>) {
+                py.detach(|| self.core().set_continued_window_grace(inserts));
+            }
+
+            fn note_window_continued(
+                &self,
+                py: Python<'_>,
+                tail_node_id: NodeId,
+                from_node_id: NodeId,
+            ) -> PyResult<()> {
+                py.detach(|| self.core().note_window_continued(tail_node_id, from_node_id))
+                    .map_err(node_access_error)
+            }
+
             /// The current write-back (vs write-through) policy.
             fn is_write_back(&self, py: Python<'_>) -> bool {
                 self.core_attached(py).is_write_back()
@@ -3670,6 +3684,26 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| {
                     self.inner.set_mamba_path_cap_counts_host(py, enabled);
                     Ok(())
+                })
+            }
+
+            /// Evict windows a later request went on from first, that many inserts after their last use.
+            fn set_continued_window_grace(&self, py: Python<'_>, inserts: Option<i64>) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_continued_window_grace(py, inserts);
+                    Ok(())
+                })
+            }
+
+            /// Mark the windows at from_node_id that lie behind the window of tail_node_id.
+            fn note_window_continued(
+                &self,
+                py: Python<'_>,
+                tail_node_id: NodeId,
+                from_node_id: NodeId,
+            ) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.note_window_continued(py, tail_node_id, from_node_id)
                 })
             }
 

@@ -711,6 +711,177 @@ fn refresh_lru_window_walk_skips_tombstones_but_counts_their_span() {
     assert_eq!(swa_lru_order(&tc), vec![c, s, a]);
 }
 
+// Marks what a request that ends at `tail` went on from at `from`; returns the marked nodes.
+fn continued_windows<const N: usize>(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    nodes: [NodeIdx_; N],
+    tail: NodeIdx_,
+    from: NodeIdx_,
+) -> Vec<NodeIdx_> {
+    let (tail, from) = (tc.arena.node(tail).id, tc.arena.node(from).id);
+    tc.note_window_continued(tail, from).unwrap();
+    nodes
+        .into_iter()
+        .filter(|&node| tc.arena.node(node).window_continued)
+        .collect()
+}
+
+#[test]
+fn note_window_continued_marks_the_window_behind_the_tails_own() {
+    // Windows span sliding_window_size + page_size = 2, as in refresh_lru.
+    let mut tc = swa_core(/* window = */ 1, /* page_size = */ 1);
+    let nodes @ [a, b, c, d, e, f] = chain(&mut tc);
+    for node in nodes {
+        set_swa_device(&mut tc, node);
+    }
+    // Off by default.
+    assert_eq!(continued_windows(&mut tc, nodes, f, c), vec![]);
+    tc.set_continued_window_grace(Some(1));
+    // d and e lie between the two ends; a is beyond the window at c.
+    assert_eq!(continued_windows(&mut tc, nodes, f, c), vec![b, c]);
+    // The window of f holds e itself, so only d is behind it.
+    assert_eq!(continued_windows(&mut tc, nodes, f, e), vec![b, c, d]);
+    // A window that is gone has nothing to mark.
+    tc.arena.node_mut(b).window_continued = false;
+    let _ = tc.arena.take_device_value(b, SWA);
+    assert_eq!(continued_windows(&mut tc, nodes, f, b), vec![a, c, d]);
+}
+
+#[test]
+fn note_window_continued_keeps_a_fork_with_several_branches() {
+    let mut tc = swa_core(/* window = */ 1, /* page_size = */ 1);
+    tc.set_continued_window_grace(Some(1));
+    let nodes @ [a, b, _, _, e] = chain(&mut tc);
+    for node in nodes {
+        set_swa_device(&mut tc, node);
+    }
+    let mut child = |parent, key: i64| {
+        tc.arena
+            .alloc_child(
+                parent,
+                /* key = */ vec![key],
+                /* priority = */ 0,
+                /* extra_key = */ None,
+            )
+            .unwrap()
+    };
+    // A sibling nothing has grown from is a past reply, not a branch.
+    let sibling = child(b, 90);
+    let other = child(a, 91);
+    let _ = child(other, 92);
+    assert_eq!(continued_windows(&mut tc, nodes, e, b), vec![b]);
+    tc.arena
+        .alloc_child(
+            sibling,
+            /* key = */ vec![93],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    assert_eq!(continued_windows(&mut tc, nodes, e, b), vec![]);
+}
+
+#[test]
+fn window_marks_follow_use_and_splits() {
+    let mut tc = swa_core(/* window = */ 1, /* page_size = */ 1);
+    tc.set_continued_window_grace(Some(1));
+    let [a, b, c] = chain(&mut tc);
+    for node in [c, b, a] {
+        set_swa_device(&mut tc, node);
+        tc.device_lru_list_mut(SWA).insert_mru(node);
+        tc.arena.node_mut(node).window_continued = true;
+    }
+    let state = |tc: &UnifiedTreeCore<Vec<i64>>| {
+        [a, b, c].map(|idx| {
+            let node = tc.arena.node(idx);
+            (node.window_seen_at, node.window_continued)
+        })
+    };
+    tc.window_clock = 5;
+    // A match is a use and leaves the mark.
+    swa_component(1).refresh_lru(&mut tc, LRURefreshPhase::MatchEnd, b);
+    assert_eq!(state(&tc), [(5, true), (5, true), (0, true)]);
+    // An insert advances the clock and takes the mark off its own window.
+    swa_component(1).refresh_lru(&mut tc, LRURefreshPhase::InsertEnd, c);
+    assert_eq!(state(&tc), [(5, true), (6, false), (6, false)]);
+
+    let whole = tc
+        .arena
+        .alloc_child(
+            tc.arena.root(),
+            /* key = */ vec![7, 8, 9],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    let node = tc.arena.node_mut(whole);
+    (node.window_seen_at, node.window_continued) = (4, true);
+    let (prefix, _) = tc.split_node_(whole, /* split_len = */ 2);
+    for idx in [prefix, whole] {
+        let node = tc.arena.node(idx);
+        assert_eq!((node.window_seen_at, node.window_continued), (4, true));
+    }
+}
+
+#[test]
+fn continued_windows_are_evicted_first_after_their_grace() {
+    // The order in which the inner windows of a six-node chain are evicted, one eviction pass
+    // each or all in one pass. The leaf, last by use, stays.
+    let order = |grace: Option<i64>, one_pass: bool| {
+        let mut tc = swa_core(/* window = */ 1, /* page_size = */ 1);
+        tc.set_continued_window_grace(grace);
+        let nodes: [NodeIdx_; 6] = std::array::from_fn(|i| {
+            let key: Vec<_> = (1..=i as i64 + 1).collect();
+            let values: Vec<_> = (10..10 + key.len() as i64).collect();
+            let result = tc.insert(&insert_params_swa(&key, &values, 0, 0));
+            let node = tc
+                .arena
+                .resolve(result.last_device_node_id.unwrap())
+                .unwrap();
+            store_swa_device(&mut tc, node);
+            node
+        });
+        tc.window_clock = 10;
+        for (i, seen_at, continued) in [(1, 7, true), (2, 7, false), (3, 8, true), (4, 9, true)] {
+            let node = tc.arena.node_mut(nodes[i]);
+            (node.window_seen_at, node.window_continued) = (seen_at, continued);
+        }
+        let mut order = Vec::new();
+        let mut valued = nodes.to_vec();
+        for _ in 0..5 {
+            let request = if one_pass { 5 } else { 1 };
+            if !one_pass || order.is_empty() {
+                tc.evict_device_start(SWA, request);
+            }
+            let tracker = HashMap::from([(SWA, if one_pass { order.len() } else { 0 })]);
+            // One more than the budget left would be a second node in this step.
+            let left = tc.component_state(SWA).evict_device_request_cnt;
+            tc.component_state_mut(SWA).evict_device_request_cnt = tracker[&SWA] + 1;
+            let (leaf, step) = tc.evict_device_next_node(SWA, &tracker);
+            tc.component_state_mut(SWA).evict_device_request_cnt = left;
+            assert_eq!(leaf, None);
+            assert_eq!(step.tracker[&SWA], 1);
+            let gone = valued
+                .iter()
+                .position(|&node| !tc.arena.has_device_value(node, SWA))
+                .unwrap();
+            let node = valued.remove(gone);
+            order.push(nodes.iter().position(|&other| other == node).unwrap());
+            if !one_pass || order.len() == 5 {
+                tc.evict_device_end(SWA);
+            }
+        }
+        tc.sanity_check(&[], &[]);
+        order
+    };
+    for one_pass in [false, true] {
+        assert_eq!(order(None, one_pass), vec![0, 1, 2, 3, 4]);
+        // Continued, and last used at least two inserts ago: 1 and 3.
+        assert_eq!(order(Some(2), one_pass), vec![1, 3, 0, 2, 4]);
+        assert_eq!(order(Some(20), one_pass), vec![0, 1, 2, 3, 4]);
+    }
+}
+
 // Finalize `best` against an otherwise-empty match result carrying a prior
 // SWA host hit.
 fn finalize(

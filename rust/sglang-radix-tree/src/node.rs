@@ -275,6 +275,10 @@ pub struct Node<K: ChildKeyType> {
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
+    /// Window clock at the last use of this node's window (`UnifiedTreeCore::window_clock`).
+    pub window_seen_at: i64,
+    /// A later request has gone on from this window, and it lies behind that request's own.
+    pub window_continued: bool,
     /// state_cost eviction watermark at this state's last use; NaN before its first.
     pub cost_stamp: f64,
     /// Last computed prefill to rebuild this state from a shallower one.
@@ -537,6 +541,8 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            window_seen_at: 0,
+            window_continued: false,
             cost_stamp: f64::NAN,
             cost_gain: 0.0,
             creation_counter: 0,
@@ -567,6 +573,8 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            window_seen_at: 0,
+            window_continued: false,
             cost_stamp: f64::NAN,
             cost_gain: 0.0,
             creation_counter: 0,

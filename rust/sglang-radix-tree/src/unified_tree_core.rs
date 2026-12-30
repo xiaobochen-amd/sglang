@@ -704,6 +704,13 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) joint_lru: Option<JointLRU>,
     /// The running joint eviction walk, if any.
     pub(crate) joint_walk: Option<JointEvictionWalk>,
+    /// SWA sliding window size in tokens; None when SWA is disabled.
+    pub(crate) window_size: Option<usize>,
+    /// Windows a later request went on from are evicted before all others once this many
+    /// inserts have passed since their last use; None: every window goes by its last use.
+    pub(crate) continued_window_grace: Option<i64>,
+    /// Inserts so far: the clock of `Node::window_seen_at`, the same on every rank.
+    pub(crate) window_clock: i64,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1085,6 +1092,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             joint_lru: params.joint_lru.then(JointLRU::default),
             joint_walk: None,
+            window_size: params.swa_sliding_window_size,
+            continued_window_grace: None,
+            window_clock: 0,
         };
         for component in components {
             tree_core.register_component_(component);
@@ -1420,6 +1430,54 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             &mut result.cache_actions,
         );
         Ok(result)
+    }
+
+    /// Set `continued_window_grace`.
+    pub fn set_continued_window_grace(&mut self, inserts: Option<i64>) {
+        self.continued_window_grace = inserts;
+    }
+
+    /// A request that had gone on from `from` now ends at `tail`: mark the windows at `from` that
+    /// lie behind the window of `tail`. A fork that several branches grow from stays unmarked.
+    pub fn note_window_continued(
+        &mut self,
+        tail: NodeId,
+        from: NodeId,
+    ) -> Result<(), NodeAccessError> {
+        let (Some(window), Some(_)) = (self.window_size, self.continued_window_grace) else {
+            return Ok(());
+        };
+        let window = window + self.page_size;
+        let slot = self.family_slot_(Family::Window);
+        let (tail, from) = (self.arena.resolve(tail)?, self.arena.resolve(from)?);
+        let (mut cursor, mut below) = (Some(tail), None);
+        // Tokens from the node's end to the tail's end, and from the node's end to `from`'s end.
+        let (mut behind, mut past) = (0, None);
+        while let Some(idx) = cursor {
+            let node = self.arena.node(idx);
+            if node.is_root() || past.is_some_and(|past| past >= window) {
+                break;
+            }
+            if idx == from {
+                past = Some(0);
+            }
+            let len = node.key.atom_len();
+            if past.is_some() && behind >= window && node.has_device_value(slot) {
+                let branches = node
+                    .children
+                    .values()
+                    .filter(|&&child| {
+                        Some(child) == below || !self.arena.node(child).children.is_empty()
+                    })
+                    .count();
+                self.arena.node_mut(idx).window_continued = branches < 2;
+            }
+            behind += len;
+            past = past.map(|past| past + len);
+            below = Some(idx);
+            cursor = self.arena.node(idx).parent;
+        }
+        Ok(())
     }
 
     /// Bump the reference count on a node's host-side component locks.
@@ -2540,6 +2598,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         self.arena.node_mut(new_node_id).external_cache_stored = child_external_cache_stored;
         self.arena.node_mut(new_node_id).rotation_base = child_rotation_base;
+        let child = self.arena.node(child_id);
+        let (seen_at, continued) = (child.window_seen_at, child.window_continued);
+        let prefix = self.arena.node_mut(new_node_id);
+        (prefix.window_seen_at, prefix.window_continued) = (seen_at, continued);
         if self.tlru_bookkeeping {
             // Splitting preserves the suffix's depth and branch history.
             let prefix_len = self

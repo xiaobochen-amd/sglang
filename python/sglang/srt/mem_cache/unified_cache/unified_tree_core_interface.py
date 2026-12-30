@@ -670,6 +670,19 @@ class UnifiedTreeCoreInterface(ABC):
         """Make the per-path Mamba cap count and free host copies (HiCache init)."""
         ...
 
+    # Whether the core has set_continued_window_grace and note_window_continued.
+    supports_continued_windows: bool = False
+
+    def set_continued_window_grace(self, inserts: Optional[int]) -> None:
+        """Evict the windows a later request went on from before all others, once
+        ``inserts`` inserts have passed since their last use; None: by last use only."""
+        raise NotImplementedError
+
+    def note_window_continued(self, tail: NodeId, from_: NodeId) -> None:
+        """A request that had gone on from ``from_`` now ends at ``tail``: mark the
+        windows at ``from_`` that lie behind the window of ``tail``."""
+        raise NotImplementedError
+
     @abstractmethod
     def insert_host(
         self,

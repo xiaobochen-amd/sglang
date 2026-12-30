@@ -726,6 +726,58 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         cache.unlock(req.lock)
         cache.sanity_check()
 
+    @requires_swa_only
+    @requires_ps1_window4
+    def test_continued_window_goes_first_once_its_grace_is_over(self):
+        """The window a later turn went on from outlives an older one that nobody has
+        gone on from without the policy and within its grace, and goes first afterwards."""
+        if self.cfg.is_eagle:
+            self.skipTest("the turns below are plain token prefixes")
+
+        waiting, conversation = self._make_seq(100, 12), self._make_seq(1, 28)
+
+        def hits(grace):
+            with envs.SGLANG_SWA_CONTINUED_WINDOW_GRACE.override(grace):
+                cache, allocator, req_to_token_pool = build_fixture(
+                    self.cfg, tree_core_backend="rust"
+                )
+
+            def run_turn(tokens):
+                matched = match_prefix(cache, tokens)
+                hit = matched.device_prefix_len
+                req, indices = self._make_inflight_req(
+                    cache, allocator, req_to_token_pool, tokens
+                )
+                if hit:
+                    allocator.free(indices[:hit])
+                    req_to_token_pool.write(
+                        (req.kv.req_pool_idx, slice(0, hit)),
+                        cache.path_device_indices(matched.last_device_node),
+                    )
+                    req.last_node = matched.last_device_node
+                    req.kv.cache_protected_len = hit
+                req.lock = cache.lock(req.last_node)
+                cache.checkpoint(req, up_to=len(tokens))
+                cache.unlock(req.lock)
+
+            for tokens in (waiting, conversation[:12], conversation):
+                run_turn(tokens)
+            for start in (200, 220):
+                run_turn(self._make_seq(start, 8))
+
+            # One whole window: the tree keeps one token more than the model reads.
+            ((window, length),) = cache.window_sub_pools()
+            cache.evict(EvictParams(window_num_tokens={window: length + 1}))
+            cache.sanity_check()
+            return [
+                match_prefix(cache, [*tokens, 255]).device_prefix_len
+                for tokens in (waiting, conversation[:12], conversation)
+            ]
+
+        self.assertEqual(hits(grace=0), [0, 12, 28])
+        self.assertEqual(hits(grace=3), [12, 0, 28])
+        self.assertEqual(hits(grace=9), [0, 12, 28])
+
     def test_diagnostics(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         self._insert(cache, allocator, req_to_token_pool, self._make_seq(1, 2))

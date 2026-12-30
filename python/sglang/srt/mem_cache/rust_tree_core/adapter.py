@@ -1102,6 +1102,14 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
         self._binding.set_mamba_path_cap_counts_host(enabled)
 
+    supports_continued_windows = True
+
+    def set_continued_window_grace(self, inserts: Optional[int]) -> None:
+        self._binding.set_continued_window_grace(inserts)
+
+    def note_window_continued(self, tail: NodeId, from_: NodeId) -> None:
+        self._binding.note_window_continued(tail, from_)
+
     @property
     def is_host_memory_buffer_only(self) -> bool:
         return self._binding.is_host_memory_buffer_only()
