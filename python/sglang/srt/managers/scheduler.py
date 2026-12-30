@@ -495,6 +495,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
+from sglang.srt.utils.muse_glue import joined
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
@@ -578,13 +579,11 @@ _is_hip = is_hip()
 # Muse Spark on HIP without the monokernel: keep the scheduler's GPU work and the result readback on the forward
 # stream too (the monokernel's layout): the per-step forward_stream.wait_stream(schedule_stream) then costs no
 # cross-queue barrier (~11 us of GPU idle per decode step before the FutureMap gathers on MI455X).
-_MUSE_SCHED_ON_FORWARD_STREAM = (
-    os.environ.get("SGLANG_MUSE_SCHED_ON_FORWARD_STREAM", "0") == "1"
-)
+_MUSE_SCHED_ON_FORWARD_STREAM = joined("SCHED_ON_FORWARD_STREAM")
 # Drop GPU event records nothing waits on (HIP, schedule stream == forward stream): a hipEventRecord between two
 # kernels on gfx1250 turns a ~0.75 us launch gap into ~3.7-5.4 us. The same-stream wait_stream / WAR-barrier wait
 # are skipped (stream order already fences them); the FutureMap's publish event is dropped when no reader needs it.
-_MUSE_NO_DEAD_EVENTS = os.environ.get("SGLANG_MUSE_NO_DEAD_EVENTS", "0") == "1"
+_MUSE_NO_DEAD_EVENTS = joined("NO_DEAD_EVENTS")
 
 
 class Scheduler(

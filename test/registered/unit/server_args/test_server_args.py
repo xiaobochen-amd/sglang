@@ -249,6 +249,27 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 env_out.update(os.environ)
         return resolving_view(args)
 
+    def test_overlapping_kernels_set_their_environment(self):
+        names = (
+            "SGLANG_USE_AITER",
+            "SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS",
+            "SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM",
+        )
+        given = {"SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM": "0"}
+        for overlap, extra, expected in (
+            ("0", {}, [None, "False", None]),
+            ("1", {}, ["True", "True", "True"]),
+            ("1", given, ["True", "True", "0"]),
+        ):
+            with self.subTest(overlap=overlap, extra=extra):
+                env = {}
+                with patch.dict(os.environ):
+                    for name in names:
+                        os.environ.pop(name, None)
+                    os.environ.update(SGLANG_ROCM_MUSE_OVERLAP=overlap, **extra)
+                    self.resolve(platform="amd", checkpoint="quark", env_out=env)
+                self.assertEqual([env.get(name) for name in names], expected)
+
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
         for platform, runner, fraction in (
             ("blackwell", "flashinfer_trtllm", 0.8),

@@ -36,7 +36,6 @@ import triton.language as tl
 from sglang.kernels.ops.gemm.fp8_prefill_gemm import (
     fp8_prefill_gemm,
     fp8_prefill_gemm_into,
-    is_gfx1250,
     is_wmma_weight,
     preshuffle_weight,
     quantize_head_rows_fp8,
@@ -196,8 +195,11 @@ def push_all_gather(group, local: torch.Tensor) -> torch.Tensor | None:
 
     The payload is moved as 32-bit words and a word of zero bits arrives as 0x00008000 (the slot's empty marker is
     zero): the same number for BF16 pairs (a 0.0 becomes -0.0) and for FP32 up to a denormal; integers must be stored
-    so that no word is zero. The launch has a thread per 16 bytes and at most one 256-thread block a CU, so the
-    whole grid is resident (its blocks poll for each other's rows)."""
+    so that no word is zero. The launch has a thread per 16 bytes and at most one 256-thread block a CU.
+
+    It ends only when all its blocks have found a compute unit on every GPU: a block sends and then polls for rows that
+    another block, often one of a higher number, sends on the other GPUs. HIP does not promise that all blocks run at once,
+    and another queue's launch can hold a unit. That is why this is off by default."""
     if not _PUSH_GATHER:
         return None
     push = _push_plane()
@@ -748,12 +750,7 @@ def _ulysses_fp8_weight(weight: torch.Tensor, wmma: bool = False):
     fp8_weight = quantize_weight(weight)
     if wmma:
         return wmma_weight(fp8_weight)
-    # gfx1250 has only the WMMA preshuffle a8w8 GEMM (no CK a8w8): always the preshuffle layout there
-    return (
-        preshuffle_weight(fp8_weight)
-        if _ULYSSES_FP8_PRESHUFFLE or is_gfx1250()
-        else fp8_weight
-    )
+    return preshuffle_weight(fp8_weight) if _ULYSSES_FP8_PRESHUFFLE else fp8_weight
 
 
 def ulysses_prepared(attention) -> bool:

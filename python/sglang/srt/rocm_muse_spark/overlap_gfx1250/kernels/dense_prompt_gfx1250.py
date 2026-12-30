@@ -108,7 +108,8 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
   const int first_col = cg * COLS, in_32 = first_col & 31;
   constexpr int SAME_ROWS = ACROSS == 1 ? 0 : ((1 << SHARE * ACROSS) - 1) / ((1 << SHARE) - 1);
   const int of_columns = SHARE > 1 ? ((1 << SHARE) - 1) << across * SHARE : 0, of_tile = SAME_ROWS << member % SHARE;
-  const int turn = RFL((RING ? cluster_col * 48 + 8 : cluster_col * 20) & (STEPS - 1));
+  // The step a cluster begins with, and so the order of its sums; four columns together, whatever ACROSS is.
+  const int turn = RFL((RING ? (ACROSS > 1 ? cg / 4 : cluster_col) * 48 + 8 : cluster_col * 20) & (STEPS - 1));
   const auto step_at = [=](int round) __attribute__((always_inline)) { return ((round + turn) & (ROUNDS - 1)) + kh * ROUNDS; };
   constexpr int PAIRS = KH > 1 ? ROWS / 2 : ROWS / 4, SOME = KH > 1 ? COLS / 16 : (COLS / 16 + 1) / 2;
   const bool of_rows = KH > 1 ? wv < 2 : !(wv & 1);
@@ -134,12 +135,17 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
     const int s = step_at(panel * 4) >> 2, at = PANELS_AT + (kh * PANELS + panel % PANELS) * PANEL;
     const int of = min((KH > 1 ? wm : wv) + i * ASKING, OF_32 - 1), block = min(first_col / 32 + of, columns / 32 - 1);
     const char *const line = ws + (size_t)block * INPUTS + s * 512;
-    __builtin_amdgcn_global_load_async_to_lds_b128((g4 *)(line + l * 16), (l4 *)(at + of * 512 + l * 16), 0, 0);
+    int lane = __builtin_amdgcn_mbcnt_lo(~0u, 0);
+    HIDE_V(lane)
+    lane *= 16;
+    __builtin_amdgcn_global_load_async_to_lds_b128((g4 *)(line + lane), (l4 *)(at + of * 512 + lane), 0, 0);
   };
   const auto send_row_scales = [=](int panel, int eight, bool two) __attribute__((always_inline)) {
-    const int row = eight * 8 + (l >> 2), part = l >> 1 & 1, slot = (panel + part) % 3, s = step_at((panel + part) * 8) >> 3;
-    const char *const from = xs + (size_t)(first_row + min(row, own - 1)) * ROW_SCALES + s * 32 + (l & 1) * 16;
-    const int to = ROW_SCALES_AT + row * SCALE_ROOM + slot * 32 + (l & 1) * 16;
+    int lane = __builtin_amdgcn_mbcnt_lo(~0u, 0);
+    HIDE_V(lane)
+    const int row = eight * 8 + (lane >> 2), part = lane >> 1 & 1, slot = (panel + part) % 3, s = step_at((panel + part) * 8) >> 3;
+    const char *const from = xs + (size_t)(first_row + min(row, own - 1)) * ROW_SCALES + s * 32 + (lane & 1) * 16;
+    const int to = ROW_SCALES_AT + row * SCALE_ROOM + slot * 32 + (lane & 1) * 16;
     if (two || !part) __builtin_amdgcn_global_load_async_to_lds_b128((g4 *)from, (l4 *)to, 0, 0);
   };
   constexpr int A_WAVE = RING ? ROWS / 32 : 0;
@@ -174,12 +180,7 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
     a_ = row_at + to_a, b_ = weight_at + to_b, kx_ = row_scale_at + to_x, kw_ = weight_scale_at + to_w;
     HIDE_V(a_) HIDE_V(b_) HIDE_V(kx_) HIDE_V(kw_)
   };
-#ifdef BEHIND_COLUMNS
-  static constexpr int ORDER[2][RB + CB] = {{BEHIND_COLUMNS}, {BEHIND_ROWS}};
-#define BLOCK_OF(k) ORDER[decltype(parity)::value][k]
-#else
 #define BLOCK_OF(k) (!decltype(odd)::value ? k : k < RB ? k + CB : k - RB)
-#endif
   const auto read = [&](auto odd, auto parity, int p, auto number) __attribute__((always_inline)) {
     constexpr int first = SCALES_X + SCALES_W, asked = decltype(number)::value;
     constexpr int block = (asked - first) / 4, n = asked < first || asked >= READS ? asked : first + 4 * BLOCK_OF(block) + (asked - first) % 4;
@@ -226,10 +227,6 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
   UNDER_WAY(1, PIECES + A_WAVE)
   SIGNAL WAIT DELAY MEMORY
   UNROLL for (int i = 2; i < HELD; i++) send(wanted(i, i, 1));
-  places(0, 0);
-  every<READS>([&](auto n) __attribute__((always_inline)) { read(constant<0>{}, constant<1>{}, 0, n); });
-  asm volatile("s_wait_dscnt 0x0\n\ts_wait_tensorcnt %0" : : "i"(HELD - 2) : "memory");
-  SIGNAL
   const auto nothing = [](auto) __attribute__((always_inline)) {};
   const auto step = [&](auto odd, int i, int p, int place, int next, auto quarter) __attribute__((always_inline)) {
     places(i + 1, next);
@@ -257,6 +254,10 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
     products(odd, parity, p, constant<PRODUCTS - LAST>{}, constant<LAST>{}, nothing);
   };
   const auto rounds = [&](auto odd) __attribute__((always_inline)) {
+    places(0, 0);
+    every<READS>([&](auto n) __attribute__((always_inline)) { read(constant<0>{}, constant<1>{}, 0, n); });
+    asm volatile("s_wait_dscnt 0x0\n\ts_wait_tensorcnt %0" : : "i"(HELD - 2) : "memory");
+    SIGNAL
     int place = 0;
     NOUNROLL for (int i = 0; i < ROUNDS; i += 4) {
       every<4>([&](auto e) __attribute__((always_inline)) {
@@ -272,8 +273,10 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
   UNDER_WAY(0, 0)
   DELAY SIGNAL WAIT DELAY MEMORY
   constexpr int LOWER = (CB + 1) / 2;
+  int lane = __builtin_amdgcn_mbcnt_lo(~0u, 0);
+  HIDE_V(lane)
   if constexpr (KH > 1) {
-    const int to = (wm * 2 + kh) * RB * LOWER * KB + l * 16, from = (wm * 2 + 1 - kh) * RB * LOWER * KB + l * 16;
+    const int to = (wm * 2 + kh) * RB * LOWER * KB + lane * 16, from = (wm * 2 + 1 - kh) * RB * LOWER * KB + lane * 16;
     UNROLL for (int b = 0; b < LOWER; b++) UNROLL for (int a = 0; a < RB; a++) {
       const int other = kh ? b : min(b + LOWER, CB - 1);
       const f8 v = kh ? acc[a][b] : acc[a][min(b + LOWER, CB - 1)];
@@ -291,7 +294,7 @@ void dense_prompt(const char *x, const char *xs, const char *w, const char *ws, 
   UNROLL for (int a = 0; a < RB; a++) UNROLL for (int b = 0; b < (KH > 1 ? LOWER : CB); b++) {
     v4i v;
     UNROLL for (int e = 0; e < 4; e++) v[e] = __builtin_bit_cast(int, b2{(__bf16)acc[a][b][2 * e], (__bf16)acc[a][b][2 * e + 1]});
-    *(l4 *)(RESULTS_AT + (wm * RB * 16 + a * 16 + q) * LINE + (wn * CB + (kh ? min(b + LOWER, CB - 1) : b)) * 32 + h * 16) = v;
+    *(l4 *)(RESULTS_AT + (wm * RB * 16 + a * 16 + (lane & 15)) * LINE + (wn * CB + (kh ? min(b + LOWER, CB - 1) : b)) * 32 + (lane >> 4) * 16) = v;
   }
   asm volatile("s_wait_dscnt 0x0" : : : "memory");
   __syncthreads();
@@ -315,45 +318,10 @@ CODE_END
 
 _FLAGS = ("-std=c++20", "-mllvm", "-amdgpu-expert-scheduling-mode")
 _LARGEST_FIRST = ("-mllvm", "-greedy-regclass-priority-trumps-globalness=1")
-_LAST_FIRST = ("-mllvm", "-greedy-reverse-local-assignment")
-
-
-def _room(
-    blocks: int, gap: int, behind_columns: str, behind_rows: str, *flags: str
-) -> tuple[str, ...]:
-    return (
-        f"-DBLOCKS={blocks}",
-        f"-DGAP={gap}",
-        f"-DBEHIND_COLUMNS={behind_columns}",
-        f"-DBEHIND_ROWS={behind_rows}",
-        *flags,
-    )
-
-
-_ROOM = {
-    (7, 9, 8192): _room(
-        19,
-        2,
-        "15,14,13,12,11,10,9,0,1,2,3,4,5,6,7,8",
-        "0,1,2,9,3,10,4,11,5,12,6,13,7,14,8,15",
-        *_LAST_FIRST,
-    ),
-    (8, 8, 8192): _room(
-        20,
-        3,
-        "15,14,13,12,11,10,9,8,0,1,2,3,4,5,6,7",
-        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15",
-        *_LARGEST_FIRST,
-    ),
-    (8, 9, 8192): _room(
-        19,
-        3,
-        "16,15,14,13,12,11,0,1,2,3,4,5,10,6,7,8,9",
-        "8,7,6,5,4,3,2,1,0,9,10,11,12,13,15,14,16",
-        *_LARGEST_FIRST,
-        *_LAST_FIRST,
-    ),
-}
+# Tiles whose sums leave little room: 18 blocks of 16 registers for the operands of two steps, so that clang of ROCm 10.1 and
+# that of HIP 7.18 stay within 1,024 registers.
+_TIGHT = ("-DBLOCKS=18", "-DGAP=2", *_LARGEST_FIRST)
+_TIGHT_TILES = {(7, 9, 8192), (8, 8, 4096), (8, 8, 8192), (8, 9, 8192)}
 
 
 _NAMES = ("WM", "WN", "KH", "RB", "CB", "INPUTS", "SHARE", "STEPS_HELD", "ACROSS")
@@ -390,7 +358,8 @@ def plan(rows: int, columns: int, inputs: int) -> tuple[int, int, tuple]:
     if best is None:
         raise ValueError(f"no tile for {rows} x {columns} x {inputs}")
     _, tiles, each, shape = best
-    across = 4 if tiles == 8 and shape[3:5] == (8, 9) else 1
+    # sglang: 2, not 4; clang of ROCm 10.1 refuses clusters of 16 workgroups
+    across = 2 if tiles == 8 and shape[3:5] == (8, 9) else 1
     return tiles, each, (*shape, min(tiles, 4), _held(*shape), across)
 
 
@@ -399,7 +368,7 @@ def _options(build: tuple) -> tuple[str, ...]:
     cluster = f"__attribute__((cluster_dims({share},1,1)))" if share > 1 else ""
     return (
         *_FLAGS,
-        *_ROOM.get(build[3:6], _LARGEST_FIRST),
+        *(_TIGHT if build[3:6] in _TIGHT_TILES else _LARGEST_FIRST),
         *(f"-D{n}={v}" for n, v in zip(_NAMES, build)),
         f"-DCLUSTER={cluster}",
     )
@@ -409,7 +378,8 @@ def _options(build: tuple) -> tuple[str, ...]:
 def _function(
     build: tuple, device: int, flags: tuple[str, ...] = ()
 ) -> ctypes.c_void_p:
-    code = compile_hip(_SOURCE, flags=(*_options(build), *flags))
+    # 2: QKV of 129 to 192 rows with clang of HIP 7.18, one register that is read once
+    code = compile_hip(_SOURCE, 2, (*_options(build), *flags))
     module, fn = ctypes.c_void_p(), ctypes.c_void_p()
     _check(_hip().hipModuleLoadData(ctypes.byref(module), code), "module load")
     _check(

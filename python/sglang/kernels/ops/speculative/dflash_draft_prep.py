@@ -1,4 +1,4 @@
-"""DFlash decode draft prep in one launch (SGLANG_MUSE_DRAFT_PREP_ONE).
+"""DFlash decode draft prep in one launch (_MUSE_DRAFT_PREP_ONE).
 
 The decode step's draft prep issues three launches ahead of the draft graph: the block prep
 (``_prepare_dflash_draft_block_contig_kernel``: block ids, positions, verify cache locs), the noise embedding

@@ -114,5 +114,41 @@ __device__ __forceinline__ void cut(const Order &o, int share, int shares, int &
 """
 
 
+# sglang: for a wave that computes a tile of another group (claims_gfx1250)
+TILE_OF = r"""
+struct Tile { int place, first, rows; };
+// Tile `want` of the launch: the place of its expert's weights, its first row among those of all experts, how many it has, and in `tokens`
+// which rows of the step they are. `base`: for each expert the first row and, above 16 bits, the first tile, or -1.
+template <int N, int WM_> __device__ __forceinline__ Tile tile_of(const unsigned (&mask)[N][WM_], const int (&base)[N], int want, int (&tokens)[HEIGHT]) {
+  const int l = threadIdx.x & 31;
+  Tile f = {};
+  _Pragma("nounroll") for (int from = 0; from < N; from += 32) {
+    int rows = 0;
+    UNROLL for (int i = 0; i < WM_; i++) rows += __builtin_popcount(mask[from + l][i]);
+    const int first = base[from + l], nth = want - (first >> 16);
+    const unsigned here = __builtin_amdgcn_ballot_w32(first >= 0 && nth >= 0 && nth * HEIGHT < rows);
+    if (!here) continue;
+    const int lane = __builtin_ctz(here), expert = from + lane, before = __builtin_amdgcn_readlane(nth, lane) * HEIGHT;
+#ifdef COPIES
+    f.place = expert / E == ME ? expert % E : E + expert % E;
+#else
+    f.place = expert;
+#endif
+    f.first = (__builtin_amdgcn_readlane(first, lane) & 0xffff) + before, f.rows = min(HEIGHT, (int)__builtin_amdgcn_readlane(rows, lane) - before);
+    int rank = -before;
+    UNROLL for (int q = 0; q < WM_; q++) {
+      const unsigned k = RFL(mask[expert][q]);
+      const int at = __builtin_amdgcn_mbcnt_lo(k, rank);
+      if ((k >> l & 1) && (unsigned)at < HEIGHT) tokens[at] = q * 32 + l;
+      rank += __builtin_popcount(k);
+    }
+    break;
+  }
+  ORDER;
+  return f;
+}
+"""
+
+
 def ring_defines(copies: int, rank: int) -> tuple[str, ...]:
     return (f"-DCOPIES={copies}", f"-DME={rank}") if copies else ()

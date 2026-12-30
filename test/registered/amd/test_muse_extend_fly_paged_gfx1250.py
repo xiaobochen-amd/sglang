@@ -127,7 +127,6 @@ class TestRouting(unittest.TestCase):
         sliding=False,
         new=(300, 40),
         reuse_metadata=True,
-        bf8_p=False,
         swa=False,
         host_lens=False,
     ):
@@ -146,7 +145,6 @@ class TestRouting(unittest.TestCase):
             muse_extend_gfx1250=True,
             muse_extend_gluon=False,
             muse_extend_fly_paged_gfx1250=on,
-            muse_extend_fly_bf8_p=bf8_p,
             muse_extend_fly_swa_gfx1250=swa,
             _muse_extend_order_cache=None,
             _muse_extend_fp8_logged=True,
@@ -196,9 +194,7 @@ class TestRouting(unittest.TestCase):
     def test_switches_are_off_by_default(self):
         self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED.default)
         self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY.default)
-        self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P.default)
         self.assertFalse(AiterAttnBackend.muse_extend_fly_paged_gfx1250)
-        self.assertFalse(AiterAttnBackend.muse_extend_fly_bf8_p)
         self.assertFalse(envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_SWA.default)
         self.assertFalse(AiterAttnBackend.muse_extend_fly_swa_gfx1250)
 
@@ -275,29 +271,15 @@ class TestRouting(unittest.TestCase):
                     self.assertEqual(rest, [300] if on else [])
                     self.assertEqual(
                         kwargs,
-                        {"p_codes": False, "window": 0, "order": None}
+                        {"window": 0, "order": None}
                         if on
                         else {"window": 0, "blocks": None},
                     )
 
-    def test_bf8_p_reaches_the_paged_kernel_only(self):
-        _, _, calls, _ = self._extend(True, bf8_p=True)
-        self.assertEqual(
-            [(c[0], c[2]) for c in calls],
-            [("fly", {"p_codes": True, "window": 0, "order": None})],
-        )
-        _, _, calls, _ = self._extend(True, sliding=True, bf8_p=True)
-        self.assertEqual(
-            [(c[0], c[2]) for c in calls],
-            [("triton", {"window": 2047, "blocks": None})],
-        )
-
     def test_sliding_layer_moves_with_its_own_switch(self):
         _, window_table, calls, _ = self._extend(True, sliding=True, swa=True)
         self.assertEqual([c[0] for c in calls], ["fly"])
-        self.assertEqual(
-            calls[0][2], {"p_codes": False, "window": 2047, "order": None}
-        )
+        self.assertEqual(calls[0][2], {"window": 2047, "order": None})
         self.assertIs(calls[0][1][6], window_table)
 
     @unittest.skipIf(fly is None, "needs FlyDSL")
@@ -329,7 +311,7 @@ class TestRouting(unittest.TestCase):
 
 @unittest.skipIf(fly is None, "needs FlyDSL and an aiter with the paged FMHA managers")
 class TestEntry(unittest.TestCase):
-    def _launch(self, batch, table=None, lens=None, tiles=2, max_q=None, p_codes=False):
+    def _launch(self, batch, table=None, lens=None, tiles=2, max_q=None):
         """The launch's operands by the parameter names of the function it calls."""
         launches = []
         out = torch.empty(batch.q.shape, dtype=torch.bfloat16)
@@ -341,7 +323,6 @@ class TestEntry(unittest.TestCase):
             fly.muse_extend_attention_fly_paged_gfx1250(
                 batch.q, batch.k, batch.v, out, batch.cu, batch.lens if lens is None else lens,
                 batch.table if table is None else table, batch.qd, batch.kd, batch.vd, _SCALE, max_q or max(batch.new),
-                p_codes=p_codes,
             )  # fmt: skip
         ((launcher, *operands),) = launches
         names = list(inspect.signature(launcher.func).parameters)
@@ -425,62 +406,27 @@ class TestEntry(unittest.TestCase):
         self.assertEqual(bound["stride_block_table"], 64)
         self.assertEqual(bound["num_page_entries"], 2 * 64)
 
-    def test_bf8_p_is_a_build_of_its_own(self):
+    def test_warmup_runs_every_build_a_prefill_can_take(self):
         batch = _Batch([20, 9], [100, 33])
         runs = []
-        with mock.patch.object(fly, "_run_compiled", lambda f, *a: runs.append(f)):
-            for p_codes in (False, True, False, True):
-                with (
-                    mock.patch.object(torch.cuda, "current_stream"),
-                    mock.patch.object(fly, "_pick_num_q_tiles", return_value=1),
+        with (
+            mock.patch.object(fly, "_run_compiled", lambda f, *a: runs.append(f)),
+            mock.patch.object(torch.cuda, "current_stream"),
+        ):
+            fly.warm_extend_fly_paged_gfx1250(
+                _HK, _HQ // _HK, _PAGE, _D, "cpu"
+            )
+            warmed = set(runs)
+            for tiles in fly.supported_num_q_tiles(_HQ // _HK, _D):
+                with mock.patch.object(
+                    fly, "_pick_num_q_tiles", return_value=tiles
                 ):
                     fly.muse_extend_attention_fly_paged_gfx1250(
                         batch.q, batch.k, batch.v, batch.q.to(torch.bfloat16), batch.cu, batch.lens, batch.table,
-                        batch.qd, batch.kd, batch.vd, _SCALE, 20, p_codes=p_codes,
+                        batch.qd, batch.kd, batch.vd, _SCALE, 20,
                     )  # fmt: skip
-        self.assertIsNot(runs[0], runs[1])
-        self.assertIs(runs[0], runs[2])
-        self.assertIs(runs[1], runs[3])
-
-    def test_warmup_runs_every_build_a_prefill_can_take(self):
-        batch = _Batch([20, 9], [100, 33])
-        for p_codes in (False, True):
-            runs = []
-            with (
-                mock.patch.object(fly, "_run_compiled", lambda f, *a: runs.append(f)),
-                mock.patch.object(torch.cuda, "current_stream"),
-            ):
-                fly.warm_extend_fly_paged_gfx1250(
-                    _HK, _HQ // _HK, _PAGE, _D, p_codes, "cpu"
-                )
-                warmed = set(runs)
-                for tiles in fly.supported_num_q_tiles(_HQ // _HK, _D):
-                    with mock.patch.object(
-                        fly, "_pick_num_q_tiles", return_value=tiles
-                    ):
-                        fly.muse_extend_attention_fly_paged_gfx1250(
-                            batch.q, batch.k, batch.v, batch.q.to(torch.bfloat16), batch.cu, batch.lens, batch.table,
-                            batch.qd, batch.kd, batch.vd, _SCALE, 20, p_codes=p_codes,
-                        )  # fmt: skip
-            self.assertGreater(len(warmed), 1)
-            self.assertEqual(set(runs), warmed)
-
-    def test_bf8_code_constants(self):
-        """The arithmetic ``_p_codes`` compiles, in torch: within half a 2-bit mantissa step of 2**x plus the 6 % of a
-        linear mantissa, 0 for a masked score, finite for a score above a running maximum that lags by its limit."""
-        x = torch.linspace(-27, fly.CODE_RESCALE_LOG2, 30_001, dtype=torch.float64)
-        x[0] = -math.inf
-        code = (1024.0 / 65535.0 * (x + fly.CODE_P_TOP)).clamp(0, 1).mul(65535).round()
-        code = (code.to(torch.int32) >> 8).to(torch.uint8)
-        p = code.view(torch.float8_e5m2).double()
-        self.assertEqual(float(p[0]), 0.0)
-        self.assertTrue(p.isfinite().all())
-        p, x = p[1:] / 1.25 / 2**fly.CODE_P_BIAS_LOG2, x[1:]
-        ratio = p / 2**x
-        self.assertGreater(float(ratio.min()), 0.85)
-        self.assertLess(float(ratio.max()), 1.17)
-        self.assertLess(abs(float(ratio.mean()) - 1), 0.01)
-        self.assertEqual(float(p[(x.abs()).argmin()]), 1.0)
+        self.assertGreater(len(warmed), 1)
+        self.assertEqual(set(runs), warmed)
 
     def test_operands_the_kernel_would_misread_are_refused(self):
         batch = _Batch([20, 9], [100, 33])
@@ -511,10 +457,7 @@ class TestKernel(unittest.TestCase):
         return out.double()
 
     def test_warmup_runs(self):
-        for p_codes in (False, True):
-            fly.warm_extend_fly_paged_gfx1250(
-                _HK, _HQ // _HK, _PAGE, _D, p_codes, "cuda"
-            )
+        fly.warm_extend_fly_paged_gfx1250(_HK, _HQ // _HK, _PAGE, _D, "cuda")
         torch.cuda.synchronize()
 
     def test_against_exact_attention(self):
@@ -529,20 +472,15 @@ class TestKernel(unittest.TestCase):
                 got = self._run(
                     fly.muse_extend_attention_fly_paged_gfx1250, batch, max(new)
                 )
-                bf8_p = self._run(
-                    fly.muse_extend_attention_fly_paged_gfx1250, batch, max(new), True
-                )
                 triton = self._run(muse_extend_attention_gfx1250, batch)
-                self.assertTrue(got.isfinite().all() and bf8_p.isfinite().all())
+                self.assertTrue(got.isfinite().all())
                 for r in range(len(new)):
                     rows = slice(int(batch.cu[r]), int(batch.cu[r + 1]))
-                    error, error_bf8_p, reference = (
+                    error, reference = (
                         float((x[rows] - exact[rows]).norm() / exact[rows].norm())
-                        for x in (got, bf8_p, triton)
+                        for x in (got, triton)
                     )
                     self.assertLess(error, 1.5 * reference + 2e-3)
-                    # one mantissa bit less: twice the rounding noise of the weights
-                    self.assertLess(error_bf8_p, 3 * reference + 2e-3)
 
     def test_window_against_exact_attention(self):
         """Contexts around the window's edge and far past it: a key too many or too few fails the exact comparison."""
@@ -555,37 +493,33 @@ class TestKernel(unittest.TestCase):
             with self.subTest(new=new, ctx=ctx):
                 batch = _Batch(new, ctx, "cuda")
                 exact = batch.exact(window=2047)
-                for p_codes, limit in ((False, 0.03), (True, 0.06)):
-                    got = self._run(
-                        fly.muse_extend_attention_fly_paged_gfx1250,
-                        batch,
-                        max(new),
-                        p_codes,
-                        window=2047,
-                    )
-                    self.assertTrue(got.isfinite().all())
-                    for r in range(len(new)):
-                        rows = slice(int(batch.cu[r]), int(batch.cu[r + 1]))
-                        error = (got[rows] - exact[rows]).norm() / exact[rows].norm()
-                        self.assertLess(float(error), limit)
+                got = self._run(
+                    fly.muse_extend_attention_fly_paged_gfx1250,
+                    batch,
+                    max(new),
+                    window=2047,
+                )
+                self.assertTrue(got.isfinite().all())
+                for r in range(len(new)):
+                    rows = slice(int(batch.cu[r]), int(batch.cu[r + 1]))
+                    error = (got[rows] - exact[rows]).norm() / exact[rows].norm()
+                    self.assertLess(float(error), 0.03)
 
     def test_dispatch_list_changes_no_bit(self):
         new, ctx = [2500, 1, 700, 4000], [30_000, 90_000, 150_000, 0]
         batch = _Batch(new, ctx, "cuda")
         order = fly.extend_fly_order(ctx, new, max(new), _HK, _HQ // _HK, _D)
         self.assertIsNotNone(order)
-        for p_codes in (False, True):
-            grid, listed = (
-                self._run(
-                    fly.muse_extend_attention_fly_paged_gfx1250,
-                    batch,
-                    max(new),
-                    p_codes,
-                    order=o,
-                )
-                for o in (None, torch.from_numpy(order).cuda())
+        grid, listed = (
+            self._run(
+                fly.muse_extend_attention_fly_paged_gfx1250,
+                batch,
+                max(new),
+                order=o,
             )
-            self.assertTrue(torch.equal(grid, listed))
+            for o in (None, torch.from_numpy(order).cuda())
+        )
+        self.assertTrue(torch.equal(grid, listed))
 
 
 if __name__ == "__main__":

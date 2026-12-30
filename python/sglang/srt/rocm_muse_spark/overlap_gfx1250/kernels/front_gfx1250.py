@@ -17,7 +17,8 @@ from .hip import _check, _hip, _IpcHandle, compile_hip
 from .near_weights_gfx1250 import NEAR_WEIGHTS
 from .rocm_code_fetch_gfx1250 import CODE_FETCH
 from .rocm_placement_gfx1250 import PLACEMENT
-from .runtime import fill, tag_set
+from .runtime import FEW_ROWS as _EARLY_ROWS
+from .runtime import PAUSED_ROWS, SETS, Turns, fill, starts_early, tag_set
 from .window_attention_gfx1250 import _launcher
 
 HIDDEN = 8192
@@ -25,6 +26,7 @@ SIZE = 4096
 EXPERTS, LOCAL_EXPERTS, TOP_K = 256, 64, 8
 MAX_ROWS = 512
 FEW_ROWS = 128
+_PAUSE = 10
 _GROUPS = 256
 
 _COMMON = (
@@ -36,11 +38,16 @@ _COMMON = (
 typedef int v2i __attribute__((vector_size(8)));
 typedef int v4i __attribute__((vector_size(16)));
 typedef int v16i __attribute__((vector_size(64)));
+typedef int v8i __attribute__((vector_size(32)));
+// The half of a product's operand that is read, held alone: as v16i the unread half would keep eight registers.
+__device__ __forceinline__ v8i joined(v4i a, v4i b) { return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7); }
+__device__ __forceinline__ v16i widened(v8i v) { return __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1); }
 typedef float v8f __attribute__((vector_size(32)));
 typedef float v4f __attribute__((vector_size(16)));
 typedef __bf16 b16 __attribute__((vector_size(32)));
 typedef __bf16 vb8 __attribute__((ext_vector_type(8)));
 typedef float vf8 __attribute__((ext_vector_type(8)));
+typedef float vf2 __attribute__((ext_vector_type(2)));
 #define LD __attribute__((address_space(3)))
 typedef __attribute__((address_space(1))) v4i g4;
 typedef LD v4i l4;
@@ -343,6 +350,7 @@ void rows(const char *pooled, char *part, const char *norm, const char *tab, int
   if (r >= T) return;
 #ifdef SHARED
   const int row = r * 4 + sh.me;
+  // Turned by the last group of the layer before (`front`); read without waiting, `sum_send`'s barrier lies in between.
   const int set = RFL(__hip_atomic_load(sh.state, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) & 1;
   typedef __attribute__((address_space(1))) char gc;
   gc *to[4];
@@ -394,7 +402,7 @@ void rows(const char *pooled, char *part, const char *norm, const char *tab, int
       a[i] = __uint_as_float(i & 1 ? u & 0xffff0000u : u << 16);
       sum = fmaf(a[i], a[i], sum);
     }
-    UNROLL for (int q = 16; q; q >>= 1) sum += __shfl_xor(sum, q, 32);
+    UNROLL for (int q = 16; q; q >>= 1) sum += OTHER_LANE(sum, q);
     if (l == 0) SQ[wq] = sum;
     lbar();
     sum = SQ[0] + SQ[1] + SQ[2] + SQ[3];
@@ -497,7 +505,7 @@ void rows(const char *pooled, char *part, const char *norm, const char *tab, int
         CE(0, 4) CE(1, 5) CE(2, 6) CE(3, 7) CE(2, 4) CE(3, 5) CE(1, 2) CE(3, 4) CE(5, 6)
             UNROLL for (int q = 1; q < 32; q <<= 1) {
       float o[8];
-      UNROLL for (int i = 0; i < 8; i++) o[i] = __shfl_xor(v[i], q, 32);
+      UNROLL for (int i = 0; i < 8; i++) o[i] = OTHER_LANE(v[i], q);
       UNROLL for (int i = 0; i < 8; i++) v[i] = fmaxf(v[i], o[7 - i]);
       CE(0, 4)
       CE(1, 5) CE(2, 6) CE(3, 7) CE(0, 2) CE(1, 3) CE(4, 6) CE(5, 7) CE(0, 1) CE(2, 3)
@@ -550,7 +558,7 @@ void rows(const char *pooled, char *part, const char *norm, const char *tab, int
         all[0] |= to & 4 ? 0 : byte, all[1] |= to & 4 ? byte : 0;
         to += mine;
       }
-      UNROLL for (int q = 16; q; q >>= 1) UNROLL for (int i = 0; i < 2; i++) all[i] |= __shfl_xor(all[i], q, 32);
+      UNROLL for (int q = 16; q; q >>= 1) UNROLL for (int i = 0; i < 2; i++) all[i] |= OTHER_LANE(all[i], q);
       DELAY
       if (l == 0) *(v4i *)(o.info + (size_t)r * INFO) = v4i{all[0], all[1], (int)number, 0};
     }
@@ -615,7 +623,7 @@ void rows(const char *pooled, char *part, const char *norm, const char *tab, int
 #endif
     word[place >> 2] = slot << 8 * (place & 3);
   }
-  UNROLL for (int q = 4; q; q >>= 1) UNROLL for (int i = 0; i < 2; i++) word[i] |= __shfl_xor(word[i], q, 32);
+  UNROLL for (int q = 4; q; q >>= 1) UNROLL for (int i = 0; i < 2; i++) word[i] |= OTHER_LANE(word[i], q);
   DELAY
   asm volatile("s_wait_storecnt 0x0" : : : "memory");
   __builtin_amdgcn_s_barrier_wait(-1);
@@ -969,6 +977,8 @@ extern "C" __global__ __launch_bounds__(NW * 32)
     }
     say(1);
 #ifdef SHARED
+    // The last group turns `state` for the next layer's `rows`, which reads it without waiting: right only because
+    // `sum_send` (owned_gfx1250) keeps its barrier, so that it starts behind this launch, and `rows` behind `sum_send`.
     if (!j && l == 0 && __hip_atomic_fetch_add(out.state + SIGNED, 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == NG - 1) {
       __hip_atomic_store(out.state + SIGNED, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
       __hip_atomic_store(out.state, count + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -1176,7 +1186,7 @@ extern "C" __global__ __launch_bounds__(NW * 32)
   if (wm >= (PAIRS ? FETCH : min(nb, abreast))) return;
   wait_for(2, FETCH);
   struct Operands {
-    v16i A[HR], W0, W1;
+    v8i A[HR], W0, W1;
     int ka[HR], kb;
   };
   int xl = hk * 16 - (m + 1) * XP, wl = m * 16 + hk * 256, al = m * XSP, bl = l * 4;
@@ -1195,20 +1205,12 @@ extern "C" __global__ __launch_bounds__(NW * 32)
     Operands p;
     const int k = i >> 1, c = i & 1;
     UNROLL for (int h = 0; h < HR; h++) {
-      UNROLL for (int q = 0; q < 2; q++) {
-        const v4i x = *(l4 *)(a.x - h * 16 * XP + k * 64 + q * 32);
-        UNROLL for (int o = 0; o < 4; o++) p.A[h][q * 4 + o] = x[o];
-      }
+      const int x = a.x - h * 16 * XP + k * 64;
+      p.A[h] = joined(*(l4 *)x, *(l4 *)(x + 32));
       p.ka[h] = *(LD int *)(a.ka + h * 16 * XSP + k * 4);
     }
-    UNROLL for (int q = 0; q < 2; q++) {
-      const v4i v = *(l4 *)(a.w + c * 4096 + k * 1024 + q * 512),
-                u = *(l4 *)(a.w + c * 4096 + 2048 + k * 1024 + q * 512);
-      UNROLL for (int o = 0; o < 4; o++) {
-        p.W0[q * 4 + o] = v[o];
-        p.W1[q * 4 + o] = u[o];
-      }
-    }
+    const int v = a.w + c * 4096 + k * 1024, u = v + 2048;
+    p.W0 = joined(*(l4 *)v, *(l4 *)(v + 512)), p.W1 = joined(*(l4 *)u, *(l4 *)(u + 512));
     p.kb = *(LD int *)(a.kb + c * 256 + k * 128);
     return p;
   };
@@ -1233,9 +1235,9 @@ extern "C" __global__ __launch_bounds__(NW * 32)
     const auto product = [&](const Operands &p, int c) __attribute__((always_inline)) {
       UNROLL for (int h = 0; h < HR; h++) {
         acc[h][c][0] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(
-            4, p.A[h], 4, p.W0, 0, acc[h][c][0], 0, 0, p.ka[h], 0, 0, p.kb, 0, 0);
+            4, widened(p.A[h]), 4, widened(p.W0), 0, acc[h][c][0], 0, 0, p.ka[h], 0, 0, p.kb, 0, 0);
         acc[h][c][1] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(
-            4, p.A[h], 4, p.W1, 0, acc[h][c][1], 0, 0, p.ka[h], 1, 0, p.kb, 0, 0);
+            4, widened(p.A[h]), 4, widened(p.W1), 0, acc[h][c][1], 0, 0, p.ka[h], 1, 0, p.kb, 0, 0);
       }
     };
     const int b = base + (wm >> tall), step = np % ring;
@@ -1250,38 +1252,33 @@ extern "C" __global__ __launch_bounds__(NW * 32)
       }
     };
     wait_here();
-#if HEIGHT <= 32
-#endif
     Addresses a = addresses(sl, 0, b, part);
     Operands p = fetch(a, 0), q = fetch(a, 1);
     NOUNROLL for (;;) {
       in = landed(c + np);
       product(p, 0);
+      __builtin_amdgcn_sched_barrier(0);
       p = fetch(a, 2);
       product(q, 1);
+      __builtin_amdgcn_sched_barrier(0);
       q = fetch(a, 3);
       ORDER;
       if (!part) ((vi *)USED[sl])[l] = c + 1;
       if (PAIRS && (part || !tall)) ((vi *)USED2[sl])[l] = c + 1;
       ORDER;
       product(p, 0);
-      if (++kc == 16) {
-        product(q, 1);
-        break;
-      }
-      c += np;
-      sl += step;
-      if (sl >= ring) sl -= ring;
-      a = addresses(sl, kc, b, part);
-      DELAY
-      if (here()) {
-        p = fetch(a, 0);
-        product(q, 1);
-      } else {
-        product(q, 1);
+      const bool more = ++kc < 16;
+      if (more) {
+        c += np;
+        sl += step;
+        if (sl >= ring) sl -= ring;
+        a = addresses(sl, kc, b, part);
+        DELAY
         wait_here();
         p = fetch(a, 0);
       }
+      product(q, 1);
+      if (!more) break;
       q = fetch(a, 1);
     }
     const int B = b0 + b, ti = B / PER, rows = TILE(ti - t0, ROWS) - part * 32,
@@ -1296,23 +1293,22 @@ extern "C" __global__ __launch_bounds__(NW * 32)
       if (h * 16 + r >= rows) break;
       float v[4], top = 0;
       UNROLL for (int c = 0; c < 4; c++) {
-        const float own = acc[h][c / 2][c % 2][r], other = __shfl_xor(own, 1, 32),
+        const float own = acc[h][c / 2][c % 2][r], other = OTHER_LANE(own, 1),
                     gate = lane & 1 ? other : own, up = lane & 1 ? own : other,
                     d = 1.0f + __builtin_amdgcn_exp2f(gate * -1.4426950408889634f);
         v[c] = (float)(__bf16)(gate * __builtin_amdgcn_rcpf(d) * up);
         top = fmaxf(top, fabsf(v[c]));
       }
-      UNROLL for (int q = 8; q > 1; q >>= 1) top = fmaxf(top, __shfl_xor(top, q, 32));
+      UNROLL for (int q = 8; q > 1; q >>= 1) top = fmaxf(top, OTHER_LANE(top, q));
       const int sc = scale_of(top);
       v4i o;
       UNROLL for (int c = 0; c < 4; c++) {
-        vf8 z = {};
-        z[0] = v[c];
-        z[1] = __shfl_xor(v[c], 2, 32);
+        // (only the first byte counts; zeros for the rest would hold six registers through the loop above)
+        const vf8 z = __builtin_shufflevector(vf2{v[c], OTHER_LANE(v[c], 2)}, vf2{}, 0, 1, -1, -1, -1, -1, -1, -1);
         unsigned b = (__builtin_amdgcn_cvt_scalef32_pk8_fp4_f32(z, two_to(sc)) & 255)
                      << (lane >> 2) * 8;
-        b |= __shfl_xor(b, 4, 32);
-        o[c] = b | __shfl_xor(b, 8, 32);
+        b |= OTHER_LANE(b, 4);
+        o[c] = b | OTHER_LANE(b, 8);
       }
 #ifdef MARKED
       UNROLL for (int c = 0; c < 4; c++) o[c] = o[c] == NO_CODES ? 0 : o[c];
@@ -1345,6 +1341,8 @@ _FLAGS = ("-mllvm", "-amdgpu-expert-scheduling-mode")
 _PARTS = 16
 _SPREAD_ROWS = range(33, 81)
 _WAVES = {16: 32, 32: 24, 64: 24}
+# Tiles of 64 rows with clang of ROCm 10.1, all outside the loop over a tile's products.
+_SPILLS = 4
 
 
 def _front_defines(height: int) -> tuple[str, ...]:
@@ -1397,7 +1395,8 @@ _NEAR_BUILDS = [
 @functools.cache
 def _function(device: int, name: str, defines: tuple[str, ...] = ()) -> ctypes.c_void_p:
     module, fn = ctypes.c_void_p(), ctypes.c_void_p()
-    code = compile_hip(_SOURCES[name], flags=(*_FLAGS, *defines))
+    spills = _SPILLS if name == "front" else 0
+    code = compile_hip(_SOURCES[name], spills, (*_FLAGS, *defines))
     _check(_hip().hipModuleLoadData(ctypes.byref(module), code), "module load")
     _check(_hip().hipModuleGetFunction(ctypes.byref(fn), module, name.encode()), name)
     return fn
@@ -1540,6 +1539,8 @@ class Front:
     def __init__(self, device: torch.device, shared: SharedRows | None = None) -> None:
         self.shared = shared
         self.info = tag_set(device, 2, MAX_ROWS, 16)
+        self.few_info = tag_set(device, SETS, _EARLY_ROWS, 16)
+        self.few_parts = Turns(device, EXPERTS * 8, value=0)
         self.number = 0
         self.parts = torch.zeros(MAX_ROWS, EXPERTS, dtype=torch.int64, device=device)
         self.now = self.parts
@@ -1552,6 +1553,19 @@ class Front:
         self.shared = shared
         for name, _, defines in self.builds:
             _function(shared.state.device.index, name, defines)
+
+    def numbers(self) -> None:
+        for marks in (False, True):
+            for plain in ((), _PLAIN):
+                defines = (*_rows_defines(_PARTS, marks), *plain, *_NUMBERS)
+                _function(self.info.device.index, "rows", defines)
+
+    def ring(self, copies: int) -> None:
+        assert self.shared is not None
+        for height in _WAVES:
+            kind = (*_front_defines(height), *_SHARED, "-DMARKED", *_NEAR)
+            kind += ring_defines(copies, self.shared.rank)
+            _function(self.shared.state.device.index, "front", kind)
 
     def scores(
         self,
@@ -1567,7 +1581,7 @@ class Front:
         assert 0 < T <= MAX_ROWS and x.shape == (T, HIDDEN) and x.is_contiguous()
         assert planes.shape == (3, EXPERTS, HIDDEN) and planes.is_contiguous()
         assert x.dtype == planes.dtype == torch.bfloat16
-        self.now = self.parts
+        self.now = self.few_parts.next()[0] if starts_early() else self.parts
         args = struct.pack(
             "<3Qi4x2QI4x",
             *(t.data_ptr() for t in (planes, x, self.now)),
@@ -1577,7 +1591,8 @@ class Front:
         )
         beside = beside or x_ready is not None
         if T <= FEW_ROWS:
-            args += struct.pack("<i4x", 0)
+            pause = x_ready is not None and starts_early() and T <= PAUSED_ROWS
+            args += struct.pack("<i4x", _PAUSE if pause else 0)
             if ahead is not None:
                 args, defines = args + struct.pack("<3Q", *ahead), (*_AHEAD, *defines)
             fn = _function(x.device.index, "scores_few", defines)
@@ -1619,14 +1634,20 @@ class Front:
         assert table.shape == (EXPERTS, 2) and table.dtype == torch.int32
         assert norm_factor.shape == (SIZE,) and norm_factor.dtype == torch.float32
         self.number = self.number % 0x7FFFFFFF + 1
-        info = self.info[self.number % len(self.info)]
+        info = self.few_info if starts_early() else self.info
+        info = info[self.number % len(info)]
         n = shared or T
         picks = torch.empty(n, TOP_K, dtype=torch.int32, device=dev)
         coef = torch.empty(n, TOP_K, dtype=torch.float32, device=dev)
         codes = scales = None
         share, tail = self.shared, struct.pack("<2Q2i", 0, 0, 0, 0)
         if shared:
-            assert share is not None and parts == _PARTS and logits is self.parts
+            assert (
+                share is not None
+                and parts == _PARTS
+                and logits is self.parts
+                and not starts_early()
+            )
             assert T == (shared - share.rank + _WORLD - 1) // _WORLD
             info = share.own
             pointers = share.addresses.data_ptr(), share.state.data_ptr()
@@ -1769,4 +1790,6 @@ class Front:
         )
 
     def new_step(self) -> None:
-        fill(self.parts, 0)
+        self.few_parts.new_step()
+        if not starts_early():
+            fill(self.parts, 0)

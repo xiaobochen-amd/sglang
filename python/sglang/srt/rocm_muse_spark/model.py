@@ -528,15 +528,6 @@ def _log_gfx1250_prefill_fp8() -> None:
     )
 
 
-# gfx1250: SGLANG_PF_ULYSSES_FP8=1 runs the gathered Ulysses QKV+gate / O prefill projections on FP8
-# copies (per-row activations x per-channel weights, aiter's WMMA preshuffle a8w8 GEMM), as MI355X's
-# SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 recipe does; the decode / verify FP8 paths (_DENSE_FP8) stay off. With FP8
-# projections the Ulysses all-to-alls also pipeline (SGLANG_ROCM_MUSE_ULYSSES_PIPELINE).
-_PF_ULYSSES_FP8 = (
-    not _PREFILL_DENSE_FP8
-    and mxfp4_moe._is_gfx1250()
-    and os.environ.get("SGLANG_PF_ULYSSES_FP8", "0") == "1"
-)
 # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths (Ulysses QKV+gate / O, pooler, unpooler) run the
 # hipBLASLt / rocBLAS solutions torch TunableOp picked for them on gfx1250; any GEMM without a row keeps the default
 # heuristic.
@@ -2213,6 +2204,11 @@ class MuseSpark1xModel(nn.Module):
         overlap = None
         if self.overlap is not None:
             overlap, sp = self.overlap.for_step(forward_batch, num_tokens, sp)
+            if overlap is not None and input_embeds is None and self.overlap.takes_tokens():
+                hidden_states, captures = self.overlap.from_tokens(
+                    input_ids, positions, forward_batch, self.layers_to_capture
+                )
+                return (hidden_states, captures) if self.layers_to_capture else hidden_states
         if input_embeds is not None:
             hidden_states = input_embeds
         elif sp is not None and self.embed_tokens.tp_size > 1:
@@ -2269,8 +2265,8 @@ class MuseSpark1xModel(nn.Module):
             )
             with tuned:
                 for i, layer in enumerate(self.layers):
-                    if overlap is not None and i in self.overlap.span:
-                        if i == self.overlap.span.start:
+                    if overlap is not None and i in self.overlap.serving:
+                        if i == self.overlap.serving.start:
                             stream, attn_input, captures = overlap(
                                 positions,
                                 stream,
@@ -2995,7 +2991,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             for layer in self.model.layers:
                 prepare_ulysses(
                     layer.self_attn,
-                    fp8=_PREFILL_DENSE_FP8 or _PF_ULYSSES_FP8,
+                    fp8=_PREFILL_DENSE_FP8,
                     wmma=_GFX1250_PREFILL_FP8,
                 )
         if _PREFILL_DENSE_FP8:

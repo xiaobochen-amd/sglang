@@ -1,4 +1,4 @@
-"""A step's few output words to the host without a copy or an event (SGLANG_MUSE_GLUE_FOLD & 32).
+"""A step's few output words to the host without a copy or an event (GLUE_HOST).
 
 The kernel stores every word as ``tag << 32 | value`` (64-bit stores, each whole) into pinned host memory; the reader polls
 until every word carries the step's tag. The launch is ordered on its stream like the copy it replaces, so a complete set of
@@ -11,7 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
-MAX_WORDS = 16
+MAX_WORDS = 16  # of one request
+MOST_WORDS = 64 * 9  # of several: 64 requests' eight tokens and a length each
 _SLOTS = 16  # steps in flight at most: far above the overlap scheduler's two
 
 
@@ -20,6 +21,16 @@ def _host_words_kernel(src_ptr, dst_ptr, n, tag):
     i = tl.arange(0, 16)
     m = i < n
     v = tl.load(src_ptr + i, mask=m, other=0) & 0xFFFFFFFF
+    tl.store(dst_ptr + i, (tag.to(tl.int64) << 32) | v, mask=m)
+
+
+@triton.jit(do_not_specialize=["n", "tokens", "tag"])
+def _many_host_words_kernel(src_ptr, dst_ptr, n, tokens, tag, BLOCK: tl.constexpr):
+    """The same from int32 halves: the low one of every token, then the lengths, which lie two to a word."""
+    i = tl.arange(0, BLOCK)
+    m = i < n
+    at = tl.where(i < tokens, 2 * i, i + tokens)
+    v = tl.load(src_ptr + at, mask=m, other=0).to(tl.int64) & 0xFFFFFFFF
     tl.store(dst_ptr + i, (tag.to(tl.int64) << 32) | v, mask=m)
 
 
@@ -57,19 +68,25 @@ class HostWordRing:
         self._tag = 0
 
     def put(self, region: torch.Tensor, tokens_shape, lens_shape) -> tuple:
-        """``region``: int64 words, the tokens then one int32 accept length in the last word's low half (its high half
-        is not read). Returns (tokens, lens, done), the host tensors valid once ``done`` is."""
+        """``region``: int64 words, the tokens then one int32 accept length a request, two to a word (the high half of the
+        last word may be nobody's). Returns (tokens, lens, done), the host tensors valid once ``done`` is."""
         words, out = self.reserve(region, tokens_shape, lens_shape)
-        launch_host_words(words)
+        _, dst, n, tag = words
+        if n <= MAX_WORDS and lens_shape.numel() == 1:
+            launch_host_words(words)
+        else:
+            _many_host_words_kernel[(1,)](
+                region.view(torch.int32), dst, n, tokens_shape.numel(), tag, BLOCK=triton.next_power_of_2(n), num_warps=4
+            )
         return out
 
     def reserve(self, region: torch.Tensor, tokens_shape, lens_shape) -> tuple:
-        """``put`` without its launch: ``(words, (tokens, lens, done))``, where ``words`` are the stores' args
-        (``launch_host_words``, or an extra program of a launch that follows the writers of ``region``)."""
-        n = int(region.numel())
-        assert region.dtype == torch.int64 and region.is_contiguous() and 1 < n <= MAX_WORDS
+        """``put`` without its launch: ``(words, (tokens, lens, done))``, where ``words`` are the stores' args for one
+        request (``launch_host_words``, or an extra program of a launch that follows the writers of ``region``)."""
+        n = tokens_shape.numel() + lens_shape.numel()
+        assert region.dtype == torch.int64 and region.is_contiguous() and 1 < n <= MOST_WORDS
         if self._pinned is None:
-            self._pinned = torch.zeros((_SLOTS, MAX_WORDS), dtype=torch.int64, pin_memory=True)
+            self._pinned = torch.zeros((_SLOTS, MOST_WORDS), dtype=torch.int64, pin_memory=True)
             self._np = self._pinned.numpy()
         self._tag += 1
         assert self._tag < 1 << 31

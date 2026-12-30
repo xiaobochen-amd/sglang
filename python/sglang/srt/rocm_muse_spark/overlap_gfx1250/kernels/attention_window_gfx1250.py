@@ -13,6 +13,7 @@ import torch
 
 from .hip import _check, _hip, compile_hip
 from .runtime import KV_FORM, Rows, far_of
+from .shared_text_gfx1250 import PAGES
 from .window_attention_gfx1250 import COMMON, _launcher
 
 WINDOW = 2048
@@ -26,7 +27,7 @@ _ROOMY = 768
 FINISH = r"""
 __device__ inline float head_sum(float s) {
 #pragma unroll
-  for (int n = 8; n; n >>= 1) s += __shfl_xor(s, n, 32);
+  for (int n = 8; n; n >>= 1) s += OTHER_LANE(s, n);
   return s;
 }
 struct U2 { int a, b; };
@@ -35,7 +36,7 @@ __device__ inline void encode(u2 o, int &code, int &scales) {
   const int l = threadIdx.x % 32;
   int top = max(max((int)(o.x & 0x7fff), (int)(o.x >> 16 & 0x7fff)), max((int)(o.y & 0x7fff), (int)(o.y >> 16 & 0x7fff)));
 #pragma unroll
-  for (int n = 4; n; n >>= 1) top = max(top, __shfl_xor(top, n, 32));
+  for (int n = 4; n; n >>= 1) top = max(top, OTHER_LANE(top, n));
   const unsigned bits = ((unsigned)top << 16) + 0x1fffffu;
   const int scale = bits >= 0x7f800000u ? 254 : max((int)(bits >> 23 & 0xff) - 8, 0);
   typedef int c2 __attribute__((vector_size(8)));
@@ -43,7 +44,7 @@ __device__ inline void encode(u2 o, int &code, int &scales) {
   code = c[0] == -1 ? 0x7f7f7f7f : c[0];
   scales = l % 8 ? 0 : scale << l;
 #pragma unroll
-  for (int n = 16; n >= 8; n >>= 1) scales |= __shfl_xor(scales, n, 32);
+  for (int n = 16; n >= 8; n >>= 1) scales |= OTHER_LANE(scales, n);
 }
 __device__ inline char *scales_at(const Output &to, int row, int head) {
   return to.codes + ((size_t)to.rows * 32 + row) * to.heads * 4 + head * 4;
@@ -195,26 +196,9 @@ __device__ inline void load_half_rows(const char *from, unsigned to, int rows, i
   const v8s shape = {3 << 25 | 4 << 22 | 1 << 20, 128 << 16, uni(rows) << 16, 128 << 16, uni(rows), uni(token), 0, 0};
   asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 th:TH_LOAD_NT\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
 }
-#if SPLIT == 2  // sglang: rows of K and V side by side; the K pool has the first 64 tokens of a page, the V pool the others
-#define IN_PAGE(t, page, token) ((long)((t) & 63) * (token) + ((t) >> 6 & 1) * far)
-#else
-#define IN_PAGE(t, page, token) ((long)((t) & ((page) - 1)) * (token))
-#endif
-#if SPLIT == 1  // sglang: K and V lie in pools of their own; a row in LDS is K of both heads, then V of both
-#define KEY_AT(h) ((h) * D)
-#define VALUE_AT(h) (2 * D + (h) * D)
-#else
-#define KEY_AT(h) ((h) * WIDE)
-#define VALUE_AT(h) ((h) * WIDE + D)
-#endif
-// rows of `bytes` each `stride` (the pool), written to LDS each `lds`
-template <int BYTES, int LDS> __device__ inline void load_part(const char *from, unsigned to, int rows, int stride) {
-  static_assert(BYTES == 64 || BYTES == 128);
-  const unsigned long long at = (unsigned long long)from;
-  const v4s where = {1, uni(to), uni((int)at), uni((int)((unsigned)(at >> 32) | 1u << 31))};
-  const v8s shape = {((LDS - BYTES) / 4 - 1) << 25 | (BYTES == 64 ? 3 : 4) << 22 | 1 << 20, BYTES << 16, uni(rows) << 16, BYTES << 16, uni(rows), uni(stride), 0, 0};
-  asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 th:TH_LOAD_NT\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
-}
+"""
+    + PAGES
+    + r"""
 __device__ inline void load_both(const char *from, long far, unsigned to, int rows, int token) {
 #if SPLIT == 1
   load_part<128, PK * 16>(from, to, rows, token), load_part<128, PK * 16>(from + far, to + 128, rows, token);
@@ -368,7 +352,7 @@ template <int S> __device__ inline float largest(const f8 (&x)[S]) {
       if (i * 3 + 2 < n) top = fmaxf(top, v[i * 3 + 2]);
       v[i] = top;
     }
-  return fmaxf(v[0], __shfl_xor(v[0], 16, 32));
+  return fmaxf(v[0], OTHER_LANE(v[0], 16));
 }
 template <int T, bool AHEAD> __device__ __attribute__((always_inline)) inline void window_whole(
     const char *qkv, char *kv, const Request *plan, char *out, char *codes, int reqs, int rows, const Arrival &arrival, char *ones, int lines, int groups, long far) {
@@ -826,7 +810,7 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
       float top = x[0][j][0];
 #pragma unroll
       for (int e = 1; e < 32; e++) top = fmaxf(top, x[e / 8][j][e % 8]);
-      top = fmaxf(top, __shfl_xor(top, 16, 32));
+      top = fmaxf(top, OTHER_LANE(top, 16));
       const float now = fmaxf(ref[j], __builtin_ceilf(top * by_score));
       const float down = __builtin_amdgcn_exp2f(ref[j] - now);
       if (__ballot(now > ref[j])) {
@@ -888,7 +872,7 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
         own[(c * J + j) * 32 + (c * 2 ^ lane) + half * 16] = __builtin_bit_cast(u4, v);
       }
 #if FORM == 2
-    total[j][0] += __shfl_xor(total[j][0], 16, 32);
+    total[j][0] += OTHER_LANE(total[j][0], 16);
 #endif
     const int row = (j2 * 2 + j) * 2 + lane / 8, query = h * 64 + row * 8 + lane % 8;
     if (!half && row < n) {
@@ -905,7 +889,6 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
   }
 }
 __device__ inline float load_word(const float *p) { return __builtin_bit_cast(float, __hip_atomic_load((const unsigned *)p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)); }
-__device__ inline u4 load_four(const float *p) { return __builtin_bit_cast(u4, __builtin_amdgcn_cooperative_atomic_load_8x16B((gi4 *)p, __ATOMIC_RELAXED, "agent")); }
 __device__ inline bool empty(u4 w) { return max(max(w.x, w.y), max(w.z, w.w)) == EMPTY; }
 extern "C" __global__ __launch_bounds__(128) void window_merge(
     const char *qkv, char *out, const Request *plan, float *part, int groups, int per, int rows, Arrival arrival, char *codes, char *ones, int lines) {
@@ -975,7 +958,7 @@ extern "C" __global__ __launch_bounds__(128) void window_merge(
 #pragma unroll
   for (int i = 0; i < H; i++) {
 #pragma unroll
-    for (int k = 16; k; k >>= 1) s[i] += __shfl_xor(s[i], k, 32);
+    for (int k = 16; k; k >>= 1) s[i] += OTHER_LANE(s[i], k);
     if (!l) seen[w][i] = s[i];
   }
   four[w][l] = acc;
@@ -992,9 +975,9 @@ _WHOLE = {AHEAD: "ahead", FEW: "1", SOME: "2", MANY: "4"}  # most requests, kern
 
 
 @functools.cache
-def _functions(device: int) -> dict[str, ctypes.c_void_p]:
+def _functions(device: int, form: int) -> dict[str, ctypes.c_void_p]:
     hip, module, found = _hip(), ctypes.c_void_p(), {}
-    source = f"#define SPLIT {KV_FORM}\n#define FORM 1\n" + _SOURCE
+    source = f"#define SPLIT {form}\n#define FORM 1\n" + _SOURCE
     _check(
         hip.hipModuleLoadData(ctypes.byref(module), compile_hip(source)), "module load"
     )
@@ -1082,12 +1065,13 @@ def window_plan(
         *(block, 2 * head, token, page, page.bit_length() - 1, block_table.stride(0)),
         *(requests, rows, eps, scale * 1.4426950408889634),
     )
-    launch(_functions(plan.device.index)["window_plan"], args, requests, 64, 0, beside)
+    fn = _functions(plan.device.index, kv_cache.form)["window_plan"]
+    launch(fn, args, requests, 64, 0, beside)
 
 
 def lay_ones(words: torch.Tensor) -> None:
     _, ones, lines = pack_output(None, words)
-    fn = _functions(words.device.index)["window_ones"]
+    fn = _functions(words.device.index, KV_FORM)["window_ones"]
     launch(fn, struct.pack("<Qi", ones, lines), 32, 256, 0, True)
 
 
@@ -1115,7 +1099,7 @@ def window_attention(
         tiles = 1 if whole == "ahead" else int(whole)
         groups = -(-requests * 2 // tiles) * 8
         args += struct.pack("<Q2iq", ones_at, lines, groups, far_of(kv_cache))
-        fn = _functions(qkvg.device.index)[f"window_whole_{whole}"]
+        fn = _functions(qkvg.device.index, kv_cache.form)[f"window_whole_{whole}"]
         return launch(fn, args, groups, 256, 0, beside)
     per = share or share_of(requests)
     groups = -(-(WINDOW - 1 + MAX_QUERY_LEN) // per)
@@ -1133,6 +1117,6 @@ def window_attention(
     then += struct.pack("<3i4x", groups, per, rows) + pack_arrival(comes)
     then += struct.pack("<2Qi", *pack_output(codes, ones))
     units = -(-requests * groups // 4) * 8
-    functions = _functions(qkvg.device.index)
+    functions = _functions(qkvg.device.index, kv_cache.form)
     launch(functions["window_parts"], first, units, 256, memory, beside)
     launch(functions["window_merge"], then, rows * 16, 128, 0, True)

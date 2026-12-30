@@ -31,13 +31,13 @@ struct Shares {
     auto before = [&](int r1, int its1) { return r1 < r && same(its1, half) ? its1 : 0; };
     int first = before(l, waves[0]) + before(l + 32, waves[1]);
 #pragma unroll
-    for (int k = 16; k; k >>= 1) first += __shfl_xor(first, k, 32);
+    for (int k = 16; k; k >>= 1) first += OTHER_LANE(first, k);
     return Plan{r, uni(first) + (LEAST == NW || half ? 0 : front), its, of(st, r), of(n, r), of(old, r)};
   }
 };
 __device__ inline int wave_sum(int x) {
 #pragma unroll
-  for (int k = 16; k; k >>= 1) x += __shfl_xor(x, k, 32);
+  for (int k = 16; k; k >>= 1) x += OTHER_LANE(x, k);
   return uni(x);
 }
 template <class Args, class Line> __device__ inline Shares share(const Args &p, Line line_of) {

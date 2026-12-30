@@ -17,13 +17,55 @@ What is different from the stock layers:
   backend at run time that servers without the switch share.
 * Forward hooks on these layers do not run.
 
-The kernels are built at startup and need the hipcc of HIP 7.18 or later (``SGLANG_ROCM_MUSE_OVERLAP_HIPCC``), or prebuilt
-code objects (``SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR``); a built one is kept in /tmp/sglang_muse_hip_<uid>.
+The kernels are built at startup by the hipcc of ROCm 10.1 (HIP 7.16) or later (``SGLANG_ROCM_MUSE_OVERLAP_HIPCC``, else the
+one in PATH) and kept in /tmp/sglang_muse_hip_<uid>, in a directory for each version of the compiler.
 """
 
 import torch
 
 from sglang.srt.environ import envs
+
+
+def _layers_unsupported(layers) -> list[str]:
+    """What of the layers' attention the kernels take for granted and do not find."""
+    from .kernels.attention_gfx1250 import serves_factors
+    from .kernels.attention_window_gfx1250 import WINDOW
+    from .kernels.runtime import barrier_behind
+
+    attentions = [layer.self_attn for layer in layers]
+    windows = [a.attn.sliding_window_size for a in attentions]
+    whole = [i for i, window in enumerate(windows) if window <= 0]
+    checks = [
+        (
+            all(w <= 0 or w == WINDOW - 1 for w in windows),
+            f"a sliding window of {WINDOW} tokens",
+        ),
+        (
+            all(
+                (a.rotary_emb is not None) == (w > 0)
+                for a, w in zip(attentions, windows)
+            ),
+            "rotary embeddings in the sliding-window layers and in no others",
+        ),
+        (
+            all(
+                serves_factors(
+                    1.0 if a.attn.k_scale is None else a.attn.k_scale.item(),
+                    a.scaling * a.scale_query_by,
+                )
+                for a in attentions
+            ),
+            "K scales and an attention scale that keep the scores in FP8's range",
+        ),
+        (
+            all(
+                any(barrier_behind(k, len(layers)) for k in range(i, j))
+                for i, j in zip(whole, whole[1:])
+            ),
+            "whole-context layers at least as far apart as the barriers of a step of few rows",
+        ),
+    ]
+    return [need for ok, need in checks if not ok]
 
 
 def _unsupported(model) -> list[str]:
@@ -50,9 +92,11 @@ def _unsupported(model) -> list[str]:
         get_exec().graph.cuda_graph_config,
     )
     requests = MAX_ROWS // DECODE_ROWS
-    gpu = torch.cuda.get_device_properties("cuda").gcnArchName
+    device = torch.cuda.get_device_properties("cuda")
+    gpu, units = device.gcnArchName, device.multi_processor_count
     checks = [
         (gpu.startswith("gfx1250"), f"a gfx1250 GPU, not {gpu}"),
+        (units >= 256, f"a whole GPU of 256 compute units, not {units}"),
         (
             parallel.tp_size == parallel.moe_ep_size == 4
             and parallel.pp_size == parallel.attn_dp_size == 1,
@@ -107,7 +151,15 @@ def _unsupported(model) -> list[str]:
                 "no PD disaggregation with paired K and V",
             ),
         ]
-    return [need for ok, need in checks if not ok]
+    else:
+        page = schedule.page_size
+        checks += [
+            (
+                page >= 64 and page & (page - 1) == 0,
+                "--page-size 64, 128 or a higher power of two",
+            )
+        ]
+    return [need for ok, need in checks if not ok] + _layers_unsupported(model.layers)
 
 
 def build(model):

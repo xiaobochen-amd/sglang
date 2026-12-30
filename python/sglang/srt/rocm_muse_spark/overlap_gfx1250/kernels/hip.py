@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Taken from vLLM (AMD's kernels, models/ergo/amd/ops/boundary_gfx1250 and layers/fused_moe/rocm_moe_down_gfx1250).
-"""Builds, loads and launches the HIP kernels of this package. A kernel is built at its first use, under the hash of its
-text and options; one found in SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR is not built."""
+"""Builds, loads and launches the HIP kernels of this package. A kernel is built at its first use and kept under the
+hash of its text and options."""
 
 import ctypes
 import functools
 import hashlib
 import os
 import re
+import stat
 import struct
 import subprocess
 import tempfile
@@ -38,6 +39,32 @@ struct Deadline {
     if (now - first > PATIENCE) asm volatile("s_trap 2");
   }
 };
+"""
+
+# In front of every kernel text; what clang of ROCm 10.1 (HIP 7.16.26385) needs and that of HIP 7.18.26433 does not.
+#
+# LOAD_FOUR: 16 bytes a lane, every word whole. The empty asm hides the loaded value from the optimizer: without it clang of
+# 10.1 crashes in instruction selection (SimplifyDemandedBits, APInt::andAssignSlowCase) once a word of it is compared with a
+# mark. Not needed any more once HIP 7.18 is required.
+#
+# OTHER_LANE: the 32-bit value of the lane whose number differs in the bit N, by DPP. HIP's `__shfl_xor` becomes
+# ds_bpermute with 10.1, which goes through the LDS and is waited for.
+PRELUDE = r"""typedef int four_words __attribute__((vector_size(16)));
+#define LOAD_FOUR(TYPE, FROM, SCOPE) ({                                                                      \
+  TYPE four = __builtin_bit_cast(TYPE, __builtin_amdgcn_cooperative_atomic_load_8x16B(                       \
+      (__attribute__((address_space(1))) four_words *)(FROM), __ATOMIC_RELAXED, SCOPE));                     \
+  asm("" : "+v"(four));                                                                                      \
+  four;                                                                                                      \
+})
+#define LANES_XOR(X, N) __builtin_amdgcn_update_dpp(X, X, 0x160 + N, 15, 15, true)
+#define OTHER_LANE(V, N) ({                                                                                  \
+  const auto own_lane = (V);                                                                                 \
+  const int lane_word = __builtin_bit_cast(int, own_lane), lane_bit = (N);                                   \
+  __builtin_bit_cast(__typeof__(own_lane),                                                                   \
+    lane_bit == 1 ? LANES_XOR(lane_word, 1) : lane_bit == 2 ? LANES_XOR(lane_word, 2) :                      \
+    lane_bit == 4 ? LANES_XOR(lane_word, 4) : lane_bit == 8 ? LANES_XOR(lane_word, 8) :                      \
+    __builtin_amdgcn_permlanex16(lane_word, lane_word, 0x76543210, 0xfedcba98, false, false));               \
+})
 """
 
 
@@ -81,21 +108,42 @@ def _check(rc: int, what: str) -> None:
 
 
 @functools.cache
+def _build_dir() -> str:
+    """Where this process keeps what it builds: one directory for each version of the compiler, below one of this user's."""
+    hipcc = envs.SGLANG_ROCM_MUSE_OVERLAP_HIPCC.get()
+    version = subprocess.run(
+        [hipcc, "--version"], capture_output=True, text=True
+    ).stdout
+    own = os.path.join(tempfile.gettempdir(), f"sglang_muse_hip_{os.getuid()}")
+    os.makedirs(own, mode=0o700, exist_ok=True)
+    found = os.lstat(own)
+    if (
+        not stat.S_ISDIR(found.st_mode)
+        or found.st_uid != os.getuid()
+        or found.st_mode & 0o022
+    ):
+        raise RuntimeError(
+            f"{own}, from which built GPU code is loaded, must be a directory that only this user can write"
+        )
+    path = os.path.join(own, hashlib.sha256(version.encode()).hexdigest()[:16])
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+@functools.cache
 def compile_hip(
     source: str, spills_checked: int = 0, flags: tuple[str, ...] = ()
 ) -> bytes:
+    """The code object of `source`. A kernel that keeps more than `spills_checked` registers in scratch memory is refused: a
+    reload in a loop or behind a wait costs 0.1 to 0.3 us."""
+    source = PRELUDE + source
     options = [*_PRELOAD, *_DEFINES, *flags, *placement_flags(source)]
     keep_waits = replay_waits_needed()
     built_from = source + repr(options) + ("" if keep_waits else "without replay waits")
     key = hashlib.sha256(built_from.encode()).hexdigest()[:16]
-    built = os.path.join(envs.SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR.get(), f"{key}.co")
-    if os.path.exists(built):
-        with open(built, "rb") as f:
-            return f.read()
-    root = os.path.join(tempfile.gettempdir(), f"sglang_muse_hip_{os.getuid()}")
+    root = _build_dir()
     path = os.path.join(root, f"{key}.co")
     if not os.path.exists(path):
-        os.makedirs(root, mode=0o700, exist_ok=True)
         base = os.path.join(root, f"{key}.{os.getpid()}")
         with open(base + ".hip", "w") as f:
             f.write(source)
@@ -116,8 +164,8 @@ def compile_hip(
         run = subprocess.run(cmd, capture_output=True, text=True)
         if run.returncode:
             raise RuntimeError(
-                f"{cmd[0]} cannot build a gfx1250 kernel of SGLANG_ROCM_MUSE_OVERLAP. These kernels need the hipcc of HIP "
-                f"7.18 or later (SGLANG_ROCM_MUSE_OVERLAP_HIPCC) or prebuilt ones (SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR, {key}.co):\n"
+                f"{cmd[0]} cannot build a gfx1250 kernel of SGLANG_ROCM_MUSE_OVERLAP. These kernels need the hipcc of ROCm "
+                f"10.1 (HIP 7.16) or later (SGLANG_ROCM_MUSE_OVERLAP_HIPCC):\n"
                 f"{run.stderr[-4000:]}"
             )
         spills = [int(n) for n in re.findall(r"VGPRs Spill: (\d+)", run.stderr)]

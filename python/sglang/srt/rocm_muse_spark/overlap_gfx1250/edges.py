@@ -1,8 +1,9 @@
-"""The launches at the two edges of a verify step's overlapping block (SGLANG_ROCM_MUSE_OVERLAP_EDGES=1, default off).
+"""The launches at the two edges of a verify step's overlapping block (SGLANG_ROCM_MUSE_OVERLAP_EDGES=1, default off), in steps
+whose first and last layer are stock ones: more than 128 rows.
 
-Into the block the stock layer's BF16 rows become MXFP8 and the step's marks are reset; out of it the last stream is
-normed for what is behind (the last stock layer, or the head) and the captured streams become the draft's BF16 context. As torch operations that is
-about 35 launches of 2 to 11 us a step on one stream; here it is one launch each.
+Into the block the stock layer's BF16 rows become MXFP8; out of it the last stream is normed for the last stock layer and the
+captured streams become the draft's BF16 context, one launch each. The step's marks are reset in one launch at every number of
+rows (``few.FewRows.fills``).
 """
 
 import os
@@ -14,39 +15,7 @@ import triton.language as tl
 from sglang.srt.rocm_muse_spark.mxfp4_moe import _mx_ru_quant
 
 ENABLED = os.environ.get("SGLANG_ROCM_MUSE_OVERLAP_EDGES", "0") == "1"
-_FILL = 8192
 _PART = 2048
-
-
-@triton.jit
-def _fill_many_kernel(PTRS, FIRST, WORDS, VALUES, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = tl.arange(0, BLOCK)
-    for r in tl.static_range(len(PTRS)):
-        part = pid - FIRST[r]
-        if (part >= 0) & (part * BLOCK < WORDS[r]):
-            at = part * BLOCK + offs
-            tl.store(
-                PTRS[r] + at, tl.full((BLOCK,), VALUES[r], tl.int32), mask=at < WORDS[r]
-            )
-
-
-def fill_many(regions: list[tuple[torch.Tensor, int]]) -> None:
-    """Every 32-bit word of each contiguous tensor := its value, in one launch."""
-    words = [t.contiguous().view(-1).view(torch.int32) for t, _ in regions]
-    assert all(w.data_ptr() == t.data_ptr() for w, (t, _) in zip(words, regions))
-    first, total = [], 0
-    for w in words:
-        first.append(total)
-        total += triton.cdiv(w.numel(), _FILL)
-    _fill_many_kernel[(total,)](
-        tuple(words),
-        tuple(first),
-        tuple(w.numel() for w in words),
-        tuple(v for _, v in regions),
-        BLOCK=_FILL,
-        num_warps=4,
-    )
 
 
 @triton.jit

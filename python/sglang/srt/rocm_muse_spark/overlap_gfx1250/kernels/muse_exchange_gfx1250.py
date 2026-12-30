@@ -131,7 +131,7 @@ UNROLL
     asm volatile("s_wait_storecnt 0x0\n\ts_trap 2" : : : "memory");
   }
 };
-__device__ __forceinline__ v4 fresh(const v4 *p) { return __builtin_bit_cast(v4, __builtin_amdgcn_cooperative_atomic_load_8x16B((gi4 *)p, __ATOMIC_RELAXED, "")); }
+__device__ __forceinline__ v4 fresh(const v4 *p) { return LOAD_FOUR(v4, p, ""); }
 #ifdef FAULT_MARKS
 #define LEFT_OPEN(any) ((unsigned)__builtin_amdgcn_ballot_w32(any) & 1)
 #else
@@ -460,6 +460,7 @@ struct RowsOut {
   int *count, *first, *first_tile, *tiles;
   int *counts;
   int *kept;
+  int *found;
   float eps, multiplier, scale, small;
   int splits, tile, max_tiles;
 #if defined(COPIES) && !defined(GIVEN_PLACES)
@@ -667,27 +668,28 @@ __device__ __forceinline__ unsigned walk(int c, int rest) {
 #else
 constexpr int COUNTED = PLACES;
 #endif
-__device__ __forceinline__ void sort_routes(const RowsOut &p) {
-  constexpr int NV = NW, BLOCKS = 2;
+// A route's place among all routes of its expert takes the counts of every group. So the groups that count (count_routes) and
+// those that give the places (rows_place) are two launches: a group waits for older launches and for other GPUs only, never for
+// one of its own launch, which may not have found a free compute unit.
+constexpr int BLOCKS = 2;
+__device__ __forceinline__ int blocks_of(const Link &q, int groups) { return ((q.tokens + 31) / 32 + groups - 1) / groups; }
+__device__ __forceinline__ int shared_word(const int *p) { return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+__device__ __forceinline__ void count_routes(const RowsOut &p) {
+  constexpr int NV = NW;
 #if COPIES && !defined(GIVEN_PLACES)
-  __shared__ int count[COUNTED], start[COUNTED], total[4][2];
-  __shared__ int all_[COUNTED], before_[COUNTED];
-  __shared__ unsigned handed[4];
+  __shared__ int count[COUNTED];
 #else
-  __shared__ int slots[256], count[PLACES], start[PLACES];
+  __shared__ int slots[256], count[PLACES];
 #endif
-  __shared__ unsigned short place[NV * BLOCKS][32][8];
   const Link &q = p.q;
-  const int t = threadIdx.x, l = t & 31, wv = t >> 5, me = blockIdx.x - q.senders, groups = gridDim.x - q.senders;
-  const int blocks = (q.tokens + 31) / 32, share = (blocks + groups - 1) / groups;
+  const int t = threadIdx.x, l = t & 31, wv = t >> 5, me = blockIdx.x - q.senders, groups = gridDim.x - q.senders, share = blocks_of(q, groups);
 #if COPIES && !defined(GIVEN_PLACES)
-  if (t < COUNTED) count[t] = 0, start[t] = -1;
+  if (t < COUNTED) count[t] = 0;
 #else
   if (t < 256) slots[t] = p.slot[t];
   if (t < PLACES) count[t] = 0;
 #endif
   group_barrier();
-  i4_ held[BLOCKS][2];
 UNROLL
   for (int j = 0; j < BLOCKS; j++) {
     const int nth = j * NV + wv, tok = (me * share + nth) * 32 + l;
@@ -708,6 +710,7 @@ UNROLL
 UNROLL
     for (int c = 0; c < 2; c++) {
       const i4_ id = ids[c];
+      i4_ found;
 UNROLL
       for (int k = 0; k < 4; k++) {
 #if COPIES && !defined(GIVEN_PLACES)
@@ -715,9 +718,9 @@ UNROLL
 #else
         const int e = !on || id[k] < 0 ? -1 : slots[id[k] & 255];
 #endif
-        held[j][c][k] = e;
-        if (e >= 0) place[nth][l][c * 4 + k] = __hip_atomic_fetch_add(&count[e], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+        found[k] = e < 0 ? -1 : __hip_atomic_fetch_add(&count[e], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP) << 8 | e;
       }
+      if (on) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_DEV" : : "v"((i4_ *)p.found + tok * 2 + c), "v"(found) : "memory");
     }
   }
   group_barrier();
@@ -728,19 +731,45 @@ UNROLL
   group_barrier();
   if (wv == 1) { for (int i = 0; i < 40; i++) __builtin_amdgcn_s_sleep(8); p.counts[me * COUNTED + t] = count[t]; }
 #else
-  if (t < COUNTED) p.counts[me * COUNTED + t] = count[t];
+  if (t < COUNTED) __hip_atomic_store(p.counts + me * COUNTED + t, count[t], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
   stored();
   group_barrier();
 #endif
   if (t == 0) tell(joined + me * 32, q.want);
+}
+__device__ __forceinline__ void place_routes(const RowsOut &p) {
+  constexpr int NV = NW;
+  __shared__ int start[COUNTED];
+#if COPIES && !defined(GIVEN_PLACES)
+  __shared__ int total[4][2], all_[COUNTED], before_[COUNTED];
+  __shared__ unsigned handed[4];
+#endif
+  const Link &q = p.q;
+  const int t = threadIdx.x, l = t & 31, wv = t >> 5, me = blockIdx.x, groups = gridDim.x, share = blocks_of(q, groups);
+  const u64 *const joined = (const u64 *)(p.counts + groups * COUNTED);
+#if COPIES && !defined(GIVEN_PLACES)
+  if (t < COUNTED) start[t] = -1;
+  group_barrier();
+#endif
+  await(q, joined + l * 32, l < groups);
+  i4_ held[BLOCKS][2];
+UNROLL
+  for (int j = 0; j < BLOCKS; j++) {
+    const int nth = j * NV + wv, tok = (me * share + nth) * 32 + l;
+    const bool on = nth < share && tok < q.tokens;
+UNROLL
+    for (int c = 0; c < 2; c++) {
+      const i4_ v = LOAD_FOUR(i4_, (const i4_ *)p.found + (on ? tok : 0) * 2 + c, "agent");
+      held[j][c] = on ? v : i4_{-1, -1, -1, -1};
+    }
+  }
 #if COPIES && !defined(GIVEN_PLACES)
   if (wv < 4) {
-    await(q, joined + l * 32, l < groups);
     int n[32][2] = {}, all[2] = {}, before[2] = {};
 UNROLL
     for (int g = 0; g < 32; g++) if (g < groups)
 UNROLL
-      for (int h = 0; h < 2; h++) n[g][h] = p.counts[g * COUNTED + wv * EXPERTS + h * 32 + l];
+      for (int h = 0; h < 2; h++) n[g][h] = shared_word(p.counts + g * COUNTED + wv * EXPERTS + h * 32 + l);
 UNROLL
     for (int g = 0; g < 32; g++)
 UNROLL
@@ -783,12 +812,11 @@ UNROLL
     }
 #else
   if (wv == 0) {
-    await(q, joined + l * 32, l < groups);
     int before[PER_LANE] = {}, all[PER_LANE] = {}, n[32][PER_LANE] = {};
 UNROLL
     for (int g = 0; g < 32; g++) if (g < groups)
 UNROLL
-      for (int h = 0; h < PER_LANE; h++) n[g][h] = p.counts[g * COUNTED + h * 32 + l];
+      for (int h = 0; h < PER_LANE; h++) n[g][h] = shared_word(p.counts + g * COUNTED + h * 32 + l);
 UNROLL
     for (int g = 0; g < 32; g++)
 UNROLL
@@ -840,10 +868,10 @@ UNROLL
         const int e = held[j][c][k];
 #if COPIES && !defined(GIVEN_PLACES)
         const int first = start[e & 255];
-        to[k] = e < 0 || first < 0 ? -1 : first + place[nth][l][c * 4 + k];
+        to[k] = e < 0 || first < 0 ? -1 : first + (e >> 8);
         if (to[k] >= 0) p.gather[to[k]] = tok * 8 + c * 4 + k;
 #else
-        to[k] = e < 0 ? -1 : start[e & (COPIES ? 127 : 63)] + place[nth][l][c * 4 + k];
+        to[k] = e < 0 ? -1 : start[e & (COPIES ? 127 : 63)] + (e >> 8);
         if (e >= 0) p.gather[to[k]] = tok * 8 + c * 4 + k;
 #endif
       }
@@ -858,8 +886,9 @@ UNROLL
     await(q, q.word[q.me] + s * MAXN + tok - s * q.n, tok < q.tokens);
   }
 }
-extern "C" __global__ __launch_bounds__(NT) void rows_out(RowsOut p) { PREFETCH_CODE(rows_out_bf16); if ((int)blockIdx.x < p.q.senders) send_rows<true>(p); else sort_routes(p); }
-extern "C" __global__ __launch_bounds__(NT) void rows_out_bf16(RowsOut p) { PREFETCH_CODE(sums_back); if ((int)blockIdx.x < p.q.senders) send_rows<false>(p); else sort_routes(p); }
+extern "C" __global__ __launch_bounds__(NT) void rows_out(RowsOut p) { PREFETCH_CODE(rows_out_bf16); if ((int)blockIdx.x < p.q.senders) send_rows<true>(p); else count_routes(p); }
+extern "C" __global__ __launch_bounds__(NT) void rows_out_bf16(RowsOut p) { PREFETCH_CODE(rows_place); if ((int)blockIdx.x < p.q.senders) send_rows<false>(p); else count_routes(p); }
+extern "C" __global__ __launch_bounds__(NT) void rows_place(RowsOut p) { PREFETCH_CODE(sums_back); place_routes(p); }
 
 struct SumsBack {
   Link q;
@@ -960,6 +989,8 @@ UNROLL
 UNROLL
         for (int e = 0; e < 8; e++) z.add(e, value(i, e));
       const float r = __builtin_amdgcn_rsqf(meeting.sum(z.all(), q) * (1.f / 4096) + p.eps) * c;
+UNROLL
+      for (int i = 0; i < 8; i++) asm("" : "+v"(x[i]));  // the products are formed again: held from the squares on, they do not fit
 UNROLL
       for (int i = 0; i < 8; i++)
 UNROLL
@@ -1197,7 +1228,8 @@ CODE_END
 @functools.cache
 def _module(device: int, rows: int, flags: tuple[str, ...]) -> ctypes.c_void_p:
     module = ctypes.c_void_p()
-    code = compile_hip(_SOURCE, flags=(f"-DMAXN={rows}", *flags))
+    # 52: `rows_out` with clang of ROCm 10.1 (its BF16 form 44, `sums_back` 12), read again once a row or route
+    code = compile_hip(_SOURCE, 52, (f"-DMAXN={rows}", *flags))
     _check(_hip().hipModuleLoadData(ctypes.byref(module), code), "module load")
     return module
 
@@ -1334,7 +1366,9 @@ class PromptExchange:
         self.codes = area(3, torch.uint8, 2048)
         self.normed = area(4, torch.bfloat16, POOLED)
         self.scales = area(5, torch.uint8, 128)
-        self._kept = torch.empty((tokens, 8), dtype=torch.int32, device=device)
+        self._kept, self._found = (
+            torch.empty((tokens, 8), dtype=torch.int32, device=device) for _ in range(2)
+        )
         self.coef = area(7, torch.float32, 8)
         self.states: torch.Tensor | None = None
         self._states_at = [0] * WORLD
@@ -1371,6 +1405,7 @@ class PromptExchange:
             *self.groups,
             "queries_out",
             "rows_out_bf16",
+            "rows_place",
             "cross_codes",
             "cross_next",
             "cross_both",
@@ -1566,13 +1601,16 @@ class PromptExchange:
         gather, row = views.order
         pointer = lambda t: 0 if t is None else t.data_ptr()  # noqa: E731
         args = self._link("rows_out", tokens, layer) + struct.pack(
-            "<31Q4f3i4x",
+            "<32Q4f3i4x",
             *map(pointer, (x, weight, r.picks, r.coef, r.logits, r.bias)),
             *self._landing[3 if quantized else 4],
             *self._landing[5],
             *self._landing[6],
             *self._landing[7],
-            *map(pointer, (r.slot, gather, row, *tables, self._counts, self._kept)),
+            *map(
+                pointer,
+                (r.slot, gather, row, *tables, self._counts, self._kept, self._found),
+            ),
             eps,
             r.multiplier,
             r.scale,
@@ -1583,6 +1621,7 @@ class PromptExchange:
         )
         assert receivers <= 32 and tokens <= receivers * 32 * 32
         self._go("rows_out", args, None if quantized else "rows_out_bf16")
+        self._go("rows_out", args, "rows_place", beside=True, groups=receivers)
         rows = views.quantized if quantized else views.bf16
         return Arrived(*rows, *views.picks, gather, views.row, *tables)
 

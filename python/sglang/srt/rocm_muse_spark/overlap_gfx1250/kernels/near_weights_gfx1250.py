@@ -122,6 +122,11 @@ def _look(weight: torch.Tensor) -> _Look:
     return _Look(len(agree), int(agree.sum()), *middle)
 
 
+def follows_rule(memory: torch.Tensor) -> bool:
+    """Whether the blocks of ``memory`` lie on the dies by ``die_of``."""
+    return _look(memory).follows_rule
+
+
 @torch.no_grad()
 def place_(up: torch.Tensor, down: torch.Tensor) -> bool:
     """Lays both matrices of a layer out by die, in their own memory, or neither."""

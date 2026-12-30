@@ -14,6 +14,7 @@ import torch
 
 from .hip import _check, _hip, compile_hip
 from .runtime import KV_FORM, far_of, init_logger
+from .shared_text_gfx1250 import PAGES
 from .window_attention_gfx1250 import COMMON
 
 logger = init_logger(__name__)
@@ -148,26 +149,9 @@ __device__ inline void load_keys(const char *from, unsigned to, int rows, int to
   const v8s shape = {3 << 25 | 5 << 22 | 1 << 20, 256 << 16, uni(rows) << 16, 256 << 16, uni(rows), token, 0, 0};
   asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 scope:SCOPE_SE\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
 }
-#if SPLIT == 2  // sglang: rows of K and V side by side; the K pool has the first 64 tokens of a page, the V pool the others
-#define IN_PAGE(t, page, token) ((long)((t) & 63) * (token) + ((t) >> 6 & 1) * far)
-#else
-#define IN_PAGE(t, page, token) ((long)((t) & ((page) - 1)) * (token))
-#endif
-#if SPLIT == 1  // sglang: K and V lie in pools of their own; a row in LDS is K of both heads, then V of both
-#define KEY_AT(h) ((h) * D)
-#define VALUE_AT(h) (2 * D + (h) * D)
-#else
-#define KEY_AT(h) ((h) * WIDE)
-#define VALUE_AT(h) ((h) * WIDE + D)
-#endif
-// rows of `bytes` each `stride` (the pool), written to LDS each `lds`
-template <int BYTES, int LDS> __device__ inline void load_part(const char *from, unsigned to, int rows, int stride) {
-  static_assert(BYTES == 64 || BYTES == 128);
-  const unsigned long long at = (unsigned long long)from;
-  const v4s where = {1, uni(to), uni((int)at), uni((int)((unsigned)(at >> 32) | 1u << 31))};
-  const v8s shape = {((LDS - BYTES) / 4 - 1) << 25 | (BYTES == 64 ? 3 : 4) << 22 | 1 << 20, BYTES << 16, uni(rows) << 16, BYTES << 16, uni(rows), uni(stride), 0, 0};
-  asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 th:TH_LOAD_NT\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
-}
+"""
+    + PAGES
+    + r"""
 __device__ inline void load_both(const char *from, long far, unsigned to, int rows, int token) {
 #if SPLIT == 1
   load_part<128, PK * 16>(from, to, rows, token), load_part<128, PK * 16>(from + far, to + 128, rows, token);
@@ -274,7 +258,7 @@ template <int J> __device__ inline void run(const Args &p, u4 *ring, lint *pace,
     float top = y[0][0];
 #pragma unroll
     for (int e = 1; e < 32; e++) top = fmaxf(top, y[e / 8][e % 8]);
-    top = fmaxf(top, __shfl_xor(top, 16, 32));
+    top = fmaxf(top, OTHER_LANE(top, 16));
     return fminf(shift[j], TOP - __builtin_ceilf(top * by_score));
   };
   if (samples) {

@@ -387,10 +387,10 @@ class FutureMap:
         self.accept_tokens_buf: Optional[torch.Tensor] = None
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
-        # (SGLANG_MUSE_GLUE_FOLD & 1) the last published lengths / bonus tokens, for a next batch with the same rows
+        # (GLUE_RELAY) the last published lengths / bonus tokens, for a next batch with the same rows
         self._held_seq_lens = self._held_bonus = None
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
-        # Set by the scheduler (SGLANG_MUSE_NO_DEAD_EVENTS) when the publish and its gathers share one stream and no
+        # Set by the scheduler (_MUSE_NO_DEAD_EVENTS) when the publish and its gathers share one stream and no
         # mixed-chunk tail reads it: then only a host CPU mirror or the confidence relay would wait on publish_ready.
         self.publish_stream_ordered = False
         # Debug consume-once state: armed by a recording publish, consumed by

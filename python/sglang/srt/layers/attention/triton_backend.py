@@ -864,7 +864,7 @@ class TritonAttnBackend(AttentionBackend):
         )
 
     def muse_draft_meta_buffers(self) -> Optional[dict]:
-        """(SGLANG_MUSE_GLUE_FOLD & 4) The replay buffers `fill_draft_verify_metadata` writes, for a draft prep launch
+        """(GLUE_DRAFT) The replay buffers `fill_draft_verify_metadata` writes, for a draft prep launch
         that writes them itself; None where the replay's metadata takes another path."""
         if not self._dflash_verify_in_one():
             return None
@@ -911,7 +911,7 @@ class TritonAttnBackend(AttentionBackend):
             name = IdSpaceKind.FULL.value
             swa = name in windows
             if staged_meta == (bs, num_tokens_per_req):
-                # (SGLANG_MUSE_GLUE_FOLD & 4) the draft prep launch wrote these buffers
+                # (GLUE_DRAFT) the draft prep launch wrote these buffers
                 return (
                     self.qo_indptr[: bs + 1],
                     self.kv_indptr[: bs + 1],

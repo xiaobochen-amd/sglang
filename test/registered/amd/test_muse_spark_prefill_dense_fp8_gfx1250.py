@@ -426,7 +426,11 @@ class TestModelGates(_Base):
             _fused_attn_boundary=Boundary("attention"),
         )
         cls = muse_model.MuseSpark1xDecoderLayer
-        for name in ("_pooler_fp8_weight", "_prefill_qkv_fp8_weight"):
+        for name in (
+            "_pooler_fp8_weight",
+            "_prefill_qkv_fp8_weight",
+            "behind_attention",
+        ):
             setattr(layer, name, types.MethodType(getattr(cls, name), layer))
         layer._can_fuse_unpool_boundary = lambda *args: False
 

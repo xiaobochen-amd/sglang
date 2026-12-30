@@ -28,6 +28,11 @@ KV_FORM = (
 DECODE_ROWS = 8  # rows of a request in a verify step
 MAX_ROWS = 64 * DECODE_ROWS
 PAUSED_ROWS = 16
+# Up to FEW_ROWS a step's launches overlap across layers: only every BARRIER_EVERY-th layer keeps a barrier (``keeps_barrier``),
+# so what a kernel writes for a later one needs SETS places in turn (``Turns``), not two.
+FEW_ROWS = 39
+BARRIER_EVERY = 4
+SETS = 2 * BARRIER_EVERY
 
 
 class _Logger(logging.LoggerAdapter):
@@ -48,24 +53,28 @@ class KVPools:
 
     dtype = torch.uint8
 
-    def __init__(self, key: torch.Tensor, value: torch.Tensor, page: int) -> None:
+    def __init__(
+        self, key: torch.Tensor, value: torch.Tensor, page: int, form: int = KV_FORM
+    ) -> None:
         for pool in (key, value):
             assert (
                 pool.element_size() == 1
                 and pool.is_contiguous()
                 and pool.shape[1:] == (4, 64)
             )
-        assert KV_FORM == SPLIT or page == 128, (
+        assert form == SPLIT or page == 128, (
             "K and V in pairs: pages of 128 tokens only"
         )
-        self.key, self.page, self.device = key, page, key.device
+        # Both are kept: the kernels reach the V pool by its distance from the K pool only.
+        self.key, self.value = key, value
+        self.page, self.form, self.device = page, form, key.device
         self.shape = torch.Size((key.shape[0] // page, 4, page, 128))
         self.far = value.data_ptr() - key.data_ptr()
 
     def stride(self, dim: int | None = None):
         strides = (
             self.page * 256,
-            *((128, 512) if KV_FORM == PAIRED else (64, 256)),
+            *((128, 512) if self.form == PAIRED else (64, 256)),
             1,
         )
         return strides if dim is None else strides[dim]
@@ -185,32 +194,110 @@ def tag_set(device: torch.device, *shape: int) -> torch.Tensor:
     return words[end[0] - size :][: math.prod(shape)].view(shape)
 
 
-def clear_tags() -> None:
+def cleared_tags() -> tuple[torch.Tensor, ...]:
+    """The tags of all kernels, for a launch of the step's start that clears them itself."""
     global _recorded
     _recorded = _recorded or torch.cuda.is_current_stream_capturing()
-    for words, _ in _tags:
+    return tuple(words for words, _ in _tags)
+
+
+def clear_tags() -> None:
+    for words in cleared_tags():
         fill(words, 0)
 
 
-_later: list | None = None  # fills to make together (``fills_together``)
+_fills: list[tuple[torch.Tensor, int]] | None = None
 
 
 def fill(x: torch.Tensor, value: int) -> None:
-    if _later is not None:
-        _later.append((x, value))
-        return
-    x.view(torch.int32).fill_(value)
+    if _fills is None:
+        x.view(torch.int32).fill_(value)
+    else:
+        _fills.append((x, value))
 
 
 @contextlib.contextmanager
-def fills_together(launch):
-    """``launch(regions)`` makes the fills of the block at its end."""
-    global _later
-    _later = []
+def fills_listed():
+    """Inside, ``fill`` only lists what it is asked for: for one launch that fills all of it."""
+    global _fills
+    assert _fills is None
+    _fills = listed = []
     try:
-        yield
-        regions = _later
+        yield listed
     finally:
-        _later = None
-    if regions:
-        launch(regions)
+        _fills = None
+
+
+_early_rows = 0
+
+
+def set_early_rows(rows: int) -> None:
+    """The step's rows if it keeps the barrier in some layers only, else 0. Before any kernel's ``new_step``."""
+    global _early_rows
+    assert 0 <= rows <= FEW_ROWS
+    _early_rows = rows
+
+
+def starts_early() -> bool:
+    """Whether this step keeps the experts' barrier in some layers only (`BARRIER_EVERY`)."""
+    return _early_rows > 0
+
+
+def barrier_behind(layer: int, layers: int) -> bool:
+    """Whether a step of few rows has a barrier in ``layer``, behind its attention, in a model of ``layers`` layers."""
+    last = layers - 2
+    return layer <= 1 or layer % BARRIER_EVERY == last % BARRIER_EVERY
+
+
+def keeps_barrier(layer: int, layers: int) -> bool:
+    """Whether the experts of ``layer`` wait for every launch before them, in a model of ``layers`` layers."""
+    return not starts_early() or barrier_behind(layer, layers)
+
+
+def rows_to_mark(x: torch.Tensor) -> torch.Tensor:
+    return x[..., :_early_rows, :] if starts_early() else x
+
+
+class Turns:
+    """SETS places for rows of ``row_bytes`` (behind ``head`` bytes) that say by themselves when they are there: the reader
+    waits until a word is no longer ``value``. The kernel that writes a place resets the one written ``later`` uses before."""
+
+    def __init__(
+        self,
+        device,
+        row_bytes: int,
+        head: int = 0,
+        value: int = -1,
+        later: int = BARRIER_EVERY,
+    ) -> None:
+        self.row_bytes, self.head, self.value, self.later = (
+            row_bytes,
+            head,
+            value,
+            later,
+        )
+        self.memory = torch.empty(
+            SETS * self._size(FEW_ROWS), dtype=torch.uint8, device=device
+        )
+        self.uses, self.full = 0, [False] * SETS
+
+    def _size(self, rows: int) -> int:
+        return -(-(self.head + rows * self.row_bytes) // 512) * 512
+
+    def new_step(self) -> None:
+        self.uses, self.full = 0, [starts_early()] * SETS
+        if starts_early():
+            fill(self.memory[: SETS * self._size(_early_rows)], self.value)
+
+    def next(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """(the place to write, reset; the place to reset)"""
+        mine, again = self.uses % SETS, (self.uses - self.later) % SETS
+        if not self.full[mine]:
+            raise RuntimeError(
+                "Muse: the marks of this buffer were not reset before use; restart the server"
+            )
+        self.uses += 1
+        self.full[mine], self.full[again] = False, True
+        size = self._size(_early_rows)
+        used = self.head + _early_rows * self.row_bytes
+        return self.memory[mine * size :][:used], self.memory[again * size :][:used]

@@ -1,4 +1,4 @@
-"""Unified target-verify replay metadata in one launch (SGLANG_MUSE_VERIFY_META_FOLD).
+"""Unified target-verify replay metadata in one launch (_MUSE_VERIFY_META_FOLD).
 
 The aiter backend's verify replay prep issues qo_indptr = arange(0, (bs + 1) * D, D) (arange + copy into the static
 buffer), the req_to_token -> block page table scatter (full + SWA), and, with SGLANG_ROCM_MUSE_REUSE_VERIFY_LENGTHS,
@@ -119,7 +119,7 @@ def verify_meta_fused(
     )
 
 
-FILL_MAX = 16  # tokens a folded slot copy holds
+FILL_MAX = 512  # tokens a folded slot copy holds: 64 requests of 8
 
 
 @triton.jit
@@ -141,15 +141,19 @@ def _verify_meta_fill_kernel(
     swa_loc_out_ptr,
     num_loc,
     swa_slot_mapping_len,
+    page_table_stride,
+    bs,
     N_FILL: tl.constexpr,
     FILL_BLOCK: tl.constexpr,
     DRAFT_NUM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    QO_BLOCK: tl.constexpr,
 ):
-    block_id = tl.program_id(0)
-    kv_len = tl.load(seq_lens_ptr).to(tl.int64) + DRAFT_NUM
-    if block_id == 0:
+    pid = tl.program_id(0)
+    block_id = tl.program_id(1)
+    kv_len = tl.load(seq_lens_ptr + pid).to(tl.int64) + DRAFT_NUM
+    if (block_id == 0) & (pid == 0):
         o = tl.arange(0, FILL_BLOCK)
         for i in tl.static_range(N_FILL):
             m = o < fill_sizes[i]
@@ -159,23 +163,25 @@ def _verify_meta_fill_kernel(
         # (a negative id indexes from the end, as the served fancy index does)
         loc = tl.where(loc < 0, loc + swa_slot_mapping_len, loc)
         tl.store(swa_loc_out_ptr + o, tl.load(swa_slot_mapping_ptr + loc, mask=ml, other=0), mask=ml)
-        tl.store(qo_indptr_ptr, 0)
-        tl.store(qo_indptr_ptr + 1, DRAFT_NUM)
-        tl.store(seqlen_k_ptr, kv_len.to(seqlen_k_ptr.dtype.element_ty))
-        tl.store(seqlen_k_i32_ptr, kv_len.to(tl.int32))
+        q = tl.arange(0, QO_BLOCK)
+        tl.store(qo_indptr_ptr + q, (q * DRAFT_NUM).to(tl.int32), mask=q < bs + 1)
+    if block_id == 0:
+        tl.store(seqlen_k_ptr + pid, kv_len.to(seqlen_k_ptr.dtype.element_ty))
+        tl.store(seqlen_k_i32_ptr + pid, kv_len.to(tl.int32))
 
     num_blocks = (kv_len + PAGE_SIZE - 1) // PAGE_SIZE
     offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if block_id * BLOCK_SIZE >= num_blocks:
         return
     mask = offsets < num_blocks
-    rp = tl.load(req_pool_indices_ptr).to(tl.int64)
+    rp = tl.load(req_pool_indices_ptr + pid).to(tl.int64)
     vals = tl.load(
         req_to_token_ptr + rp * req_to_token_stride + offsets.to(tl.int64) * PAGE_SIZE, mask=mask, other=0
     )
-    tl.store(page_table_ptr + offsets, vals // PAGE_SIZE, mask=mask)
+    row = pid.to(tl.int64) * page_table_stride
+    tl.store(page_table_ptr + row + offsets, vals // PAGE_SIZE, mask=mask)
     sw_vals = tl.load(swa_slot_mapping_ptr + vals)
-    tl.store(sw_page_table_ptr + offsets, sw_vals // PAGE_SIZE, mask=mask)
+    tl.store(sw_page_table_ptr + row + offsets, sw_vals // PAGE_SIZE, mask=mask)
 
 
 def fill_folds(fill) -> bool:
@@ -222,11 +228,12 @@ def verify_meta_fill_fused(
     seqlen_k: torch.Tensor,
     seqlen_k_i32: torch.Tensor,
 ) -> None:
-    """(SGLANG_MUSE_GLUE_FOLD & 8) One request: ``verify_meta_fused``, the verify graph's pending input-slot copies
+    """(GLUE_VERIFY) ``verify_meta_fused``, the verify graph's pending input-slot copies
     ``fill`` [(slot, source)] and ``swa_out_cache_loc = swa_slot_mapping[out_cache_loc]`` in one launch. Every input that
     is itself a pending slot is read from its source, so no program reads another's stores. Bitwise."""
-    block = 1024
-    _verify_meta_fill_kernel[(triton.cdiv(max(max_blocks, 1), block),)](
+    block, bs = 1024, int(seqlen_k.shape[0])
+    longest = max([int(out_cache_loc.numel()), *(int(s.numel()) for _, s in fill)])
+    _verify_meta_fill_kernel[(bs, triton.cdiv(max(max_blocks, 1), block))](
         tuple(s for _, s in fill),
         tuple(d for d, _ in fill),
         tuple(int(s.numel()) for _, s in fill),
@@ -244,9 +251,12 @@ def verify_meta_fill_fused(
         swa_out_cache_loc,
         int(out_cache_loc.numel()),
         int(swa_slot_mapping.shape[0]),
+        page_table.stride(0),
+        bs,
         N_FILL=len(fill),
-        FILL_BLOCK=FILL_MAX,
+        FILL_BLOCK=triton.next_power_of_2(longest),
         DRAFT_NUM=draft_num,
         PAGE_SIZE=page_size,
         BLOCK_SIZE=block,
+        QO_BLOCK=triton.next_power_of_2(bs + 1),
     )

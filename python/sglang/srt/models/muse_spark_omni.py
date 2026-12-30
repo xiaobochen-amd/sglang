@@ -298,7 +298,11 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
             and self.model.language_model.hopper_kernels
         ):
             input_embeds = _sp_embed_rows(self.model.language_model, input_ids)
-        if input_embeds is None:
+        if input_embeds is None and not (
+            # (these steps embed their tokens in the launch that starts them)
+            self.model.language_model.overlap is not None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
             # Breakable prefill graphs capture the multimodal model's inner
             # transformer against a stable input_embeds buffer.  The eager
             # outer tail must therefore materialize text embeddings too; if it
