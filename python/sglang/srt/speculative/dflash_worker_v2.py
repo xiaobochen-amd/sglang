@@ -403,6 +403,14 @@ _MUSE_DRAFT_TOPK_TILES = _MUSE_DRAFT_HEAD_FUSE and os.environ.get("SGLANG_MUSE_D
 _MUSE_DFC_EARLY = os.environ.get("SGLANG_MUSE_DFC_EARLY", "0") == "1"
 # draft rows (bs x gamma) the gfx1250 selection serves
 _GFX1250_SELECT_ROWS = 64
+# With SGLANG_MUSE_DRAFT_SELECT_WIDE=1 it serves wider batches too (10 requests and more), on the wide head GEMM.
+_GFX1250_SELECT_WIDE_ROWS = (
+    512 if os.environ.get("SGLANG_MUSE_DRAFT_SELECT_WIDE", "0") == "1" else _GFX1250_SELECT_ROWS
+)
+# The target's logit scale left to the sparse verify's top-k launch instead of its own launch over the vocab shard
+# (LogitsProcessor.defer_verify_scale); the kept values are the same bits.
+_MUSE_PUSH_GATHER = os.environ.get("SGLANG_MUSE_PUSH_GATHER", "0") == "1"
+_MUSE_DEFER_SCALE = os.environ.get("SGLANG_MUSE_DEFER_SCALE", "0") == "1"
 # Decode draft prep: the compact draft lengths + suffix starts (10 small torch launches) folded into one chunked
 # compact req->token rebuild launch (integer arithmetic, bitwise; kernels/ops/speculative/cache_locs.py).
 _MUSE_COMPACT_REBUILD_FUSED = os.environ.get("SGLANG_MUSE_COMPACT_REBUILD_FUSED", "0") == "1"
@@ -454,6 +462,16 @@ _MUSE_PA1_RNG = os.environ.get("SGLANG_MUSE_PA1_RNG", "0") == "1"
 _MUSE_SK_HOST_WORDS = os.environ.get("SGLANG_MUSE_SK_HOST_WORDS", "0") == "1"
 
 
+def push_all_gather(group, local: torch.Tensor) -> Optional[torch.Tensor]:
+    """``group.all_gather(local, dim=0)`` on Muse Spark's push plane (SGLANG_MUSE_PUSH_GATHER), None where it does not
+    apply; ``sequence_parallel.push_all_gather`` says what it does to words of zero."""
+    if not _MUSE_PUSH_GATHER:
+        return None
+    from sglang.srt.rocm_muse_spark.sequence_parallel import push_all_gather as gather
+
+    return gather(group, local)
+
+
 def _gfx1250_select_static_ok(draft_model) -> bool:
     """Whether the gfx1250 selection can serve this draft (inputs equal on every rank, so the ranks agree)."""
     from sglang.kernels.ops.speculative.dflash_candidates import MAX_PACKED_ID
@@ -493,6 +511,7 @@ def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, gree
     row, top-k row); the lattice launch resolves ``temperatures`` / ``greedy_mask`` from it."""
     from sglang.kernels.ops.speculative import dflash_select_gfx1250 as sel
     from sglang.kernels.ops.speculative.dflash_candidates import topk_packed
+    from sglang.srt.speculative import dflash_candidate_topk as cand_mod
 
     lm_head = draft_model.lm_head
     selector = draft_model.candidate_selector
@@ -501,13 +520,20 @@ def _gfx1250_select(draft_model, block_hidden, anchor_ids, *, temperatures, gree
     x = pred_hidden.reshape(bs * gamma, hidden).to(lm_head.weight.dtype).contiguous()
     w = lm_head.weight[: int(lm_head.shard_indices.num_org_elements)]
     start = int(lm_head.shard_indices.org_vocab_start_index)
-    if _MUSE_DRAFT_TOPK_TILES:
+    if bs * gamma > _GFX1250_SELECT_ROWS:
+        # past the one-launch head's rows: the wide head GEMM, the hidden projection on its own, the key top-k
+        logits = cand_mod._project_candidate_logits(x, lm_head, num_org=w.shape[0], use_quant_head=False)
+        hp = sel.hidden_proj(x, selector.hidden_projection.weight)
+        packed = sel.topk_packed_keys(logits, selector.top_k, start)
+    elif _MUSE_DRAFT_TOPK_TILES:
         _, hp, packed = sel.lmhead_proj_topk(x, w, selector.hidden_projection.weight, selector.top_k, start)
     else:
         logits, hp = sel.lmhead_proj(x, w, selector.hidden_projection.weight)
         topk = sel.topk_packed_keys if _MUSE_DRAFT_HEAD_FUSE else topk_packed
         packed = topk(logits, selector.top_k, start)
-    gathered = lm_head.tp_group.all_gather(packed, dim=0)
+    gathered = push_all_gather(lm_head.tp_group, packed)
+    if gathered is None:
+        gathered = lm_head.tp_group.all_gather(packed, dim=0)
     walk = functools.partial(sel.select_walk2, resolve=resolve) if _MUSE_DRAFT_HEAD_FUSE else sel.select_walk
     walk(
         gathered,
@@ -660,7 +686,7 @@ class _SelectorDraftSampler:
         if self._gfx1250_select_ok is None:
             self._gfx1250_select_ok = _gfx1250_select_static_ok(self.draft_model)
             logger.info("DFlash2 gfx1250 selection: %s", "on" if self._gfx1250_select_ok else "off (not applicable)")
-        return self._gfx1250_select_ok and bs * (self.block_size - 1) <= _GFX1250_SELECT_ROWS
+        return self._gfx1250_select_ok and bs * (self.block_size - 1) <= _GFX1250_SELECT_WIDE_ROWS
 
     def _resolve_rows(self, bs, req_pool_indices):
         if self.sampling_enabled:
@@ -1229,6 +1255,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
         )
         self._target_logits_processor = self._defer_target_verify_gather()
+        if _MUSE_DEFER_SCALE and self._target_logits_processor is not None:
+            self._target_logits_processor.defer_verify_scale = True
+        if os.environ.get("SGLANG_ROCM_MUSE_OVERLAP_DRAFT", "0") != "0":
+            from sglang.srt.rocm_muse_spark.overlap_gfx1250 import draft as overlap_draft
+
+            self.draft_model.overlap_layers = overlap_draft.build(self.draft_model)
         # LiLiCorr stages the same candidate ids and q rows as the selector.
         self._sparse_verify = DFlashSparseVerify.create(
             logits_processor=self._target_logits_processor,
@@ -1317,6 +1349,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 f"SGLANG_RAGGED_VERIFY_MODE={mode.value!r} with DFLASH does not "
                 "support attention DP yet; use SGLANG_RAGGED_VERIFY_MODE=static."
             )
+        if self._target_logits_processor is not None:
+            # (a compacted verify rebuilds the logits without their layout)
+            self._target_logits_processor.defer_verify_scale = False
         self._verify_planner = DSparkVerifyPlanner(
             draft_model=self.draft_model,
             gamma=gamma,
@@ -4034,11 +4069,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         sampling_info,
         prefix_lens: torch.Tensor,
         future_indices: torch.Tensor,
+        scale: float = 1.0,
     ) -> SparseSupport:
         """(SGLANG_MUSE_R6K_PA1) DFlashSparseVerify.support's pack and all-gather as served, then the merge, the
         accept (DFlashSparseVerify.accept's two draws: no draw runs between their served place and this one), the
         cutoff zeros, the commit and the relay scatters in one launch. Returns the merged support; the accept waits
-        in ``_r6k_accept`` for ``_accept_block``. Where the launch does not apply, the served merge runs and the
+        in ``_r6k_accept`` for ``_accept_block``. ``scale``: a logit scale the shard does not have yet. Where the launch does not apply, the served merge runs and the
         accept stays served."""
         from sglang.kernels.ops.speculative.dflash_sparse_commit_gfx1250 import (
             SparseCommitState,
@@ -4054,12 +4090,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_lp = self._target_logits_processor
         num_rows, shard_width = logits_shard.shape
         local = pack_shard_topk(
-            logits_shard, max_top_k=max_top_k, col_offset=tp_group.rank_in_group * shard_width
+            logits_shard, max_top_k=max_top_k, col_offset=tp_group.rank_in_group * shard_width, scale=scale
         )
-        gathered = torch.empty(
-            (tp_group.world_size * num_rows, local.shape[1]), dtype=local.dtype, device=local.device
-        )
-        tp_group.all_gather_into_tensor(gathered, local)
+        gathered = push_all_gather(tp_group, local)
+        if gathered is None:
+            gathered = torch.empty(
+                (tp_group.world_size * num_rows, local.shape[1]), dtype=local.dtype, device=local.device
+            )
+            tp_group.all_gather_into_tensor(gathered, local)
         candidate_ids, q_rows = self._selector_sample
         q_vals = q_rows.float()
         if not sparse_commit_applies(
@@ -5231,6 +5269,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # support (sparse verify), or the gather finishes.
         argmax_on_shard = False
         sparse_on_shard = False
+        shard_scale = 1.0
         self._r6k_accept = None
         logits_layout = logits_output.next_token_logits_layout
         if (
@@ -5251,6 +5290,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                     shard_width=logits_output.next_token_logits.shape[1],
                 )
             )
+            if logits_layout.pending_scale is not None:
+                if (
+                    sparse_on_shard
+                    and self._r6k_pa1_ok()
+                    and (_MUSE_SIM_TOP1 or SIMULATE_ACC_LEN <= 0)
+                ):
+                    shard_scale = logits_layout.pending_scale
+                else:
+                    logits_output.next_token_logits.mul_(logits_layout.pending_scale)
             if not (argmax_on_shard or sparse_on_shard):
                 target_lp.materialize_deferred_logits(logits_output)
                 if (
@@ -5317,6 +5365,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     sampling_info=info,
                     prefix_lens=prefix_lens,
                     future_indices=batch.req_pool_indices,
+                    scale=shard_scale,
                 )
             else:
                 sparse_support = self._sparse_verify.support(

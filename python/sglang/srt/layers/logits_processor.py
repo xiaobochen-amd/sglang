@@ -720,6 +720,10 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Set with defer_verify_gather by a worker that applies ``logit_scale`` to the deferred, softcapped vocab shard
+        # itself (``next_token_logits_layout.pending_scale``).
+        self.defer_verify_scale = False
+        self._pending_scale: Optional[float] = None
         # SGLANG_MUSE_LMHEAD_ARGMAX: (logits, (part_val, part_idx)) of the last _get_logits that folded the
         # argmax partials into its lm_head, until forward() moves them into its output.
         self._argmax_parts = None
@@ -1541,6 +1545,7 @@ class LogitsProcessor(nn.Module):
             ),
             softcap=self.final_logit_softcapping,
             valid_vocab_size=self.valid_vocab_size,
+            pending_scale=self._pending_scale,
         )
 
     def _mask_invalid_vocab_columns(self, logits: torch.Tensor) -> torch.Tensor:
@@ -1644,12 +1649,23 @@ class LogitsProcessor(nn.Module):
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
-        if argmax_parts is None:
-            apply_logit_scale(logits, self.logit_scale)
-
-        if self._can_gather_softcap_fused(
+        softcap_fused = self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
-        ):
+        )
+        self._pending_scale = None
+        if argmax_parts is None:
+            if (
+                softcap_fused
+                and self.defer_verify_scale
+                and self.defer_verify_gather
+                and logits_metadata.forward_mode.is_target_verify()
+                and self.logit_scale not in (None, 1.0)
+            ):
+                self._pending_scale = float(self.logit_scale)
+            else:
+                apply_logit_scale(logits, self.logit_scale)
+
+        if softcap_fused:
             if (
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()

@@ -1,4 +1,5 @@
-"""Prefill of Muse Spark on the overlapping gfx1250 kernels, up to 8192 rows a step; fewer than 80 rows are filled up with
+"""Prefill of Muse Spark on the overlapping gfx1250 kernels, up to 8192 rows a step (16384 with
+SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS=16384, for --chunked-prefill-size 16384); fewer than 80 rows are filled up with
 those of a request that does not exist.
 
 As in SGLang's sequence-parallel prefill, rank r holds the rows [r * n, (r + 1) * n) of the stream. The dense matrices
@@ -13,6 +14,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.rocm_muse_spark.sequence_parallel import sp_gather
 from sglang.srt.runtime_context import get_parallel
@@ -26,7 +28,7 @@ from .kernels.prefill_attention_gfx1250 import PromptAttention
 logger = logging.getLogger(__name__)
 
 WORLD, HIDDEN, POOLED = exchange.WORLD, exchange.HIDDEN, exchange.POOLED
-FEWEST, MAX_ROWS = 80, 8192
+FEWEST, MAX_ROWS = 80, envs.SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS.get()
 TILE = 64
 
 
@@ -102,9 +104,8 @@ class Prefill:
             for build in dict.fromkeys(dense.plan(n, *codes.shape)[2] for n in rows):
                 dense._function(build, self.device.index)
         router.warm_up(most, self.device.index)
-        for down in ((), ("-DDOWN=1",)):
-            for near in {w.experts.near for w in owner.layers.values()}:
-                experts._function(self.device.index, (*experts._NEAR[near], *down))
+        for near in {w.experts.near for w in owner.layers.values()}:
+            experts.warm_up(self.device.index, near, MAX_ROWS)
         one = torch.ones(HIDDEN, dtype=torch.float32, device=self.device)
         first = owner.model.layers[owner.span[0]].self_attn.pre_attn_norm
         self.enter = Factors(

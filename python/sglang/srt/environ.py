@@ -2794,6 +2794,7 @@ class Envs:
     SGLANG_ROCM_MUSE_OVERLAP_PAIRED_KV = EnvBool(False)
     # For development: run the stock layers too, go on with their results and log each layer's difference.
     SGLANG_ROCM_MUSE_OVERLAP_CHECK = EnvBool(False)
+    SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS = EnvInt(8192)
     # The hipcc (HIP 7.18 or later) that builds these kernels, and a directory of prebuilt ones that is looked up first.
     SGLANG_ROCM_MUSE_OVERLAP_HIPCC = EnvStr("hipcc")
     SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR = EnvStr("")

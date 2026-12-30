@@ -140,6 +140,7 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
     return out[:rows]
 
 
+_PUSH_GROUP = None  # the TP group of the push plane
 _PUSH = None  # (sp_collective module, push slot bytes) when the TP group runs carv2 with a push plane, else False
 
 
@@ -161,7 +162,7 @@ def _rs_unrolled_tuning():
 
 
 def _push_plane():
-    global _PUSH
+    global _PUSH, _PUSH_GROUP
     if _PUSH is None:
         _PUSH = False
         ca = get_parallel().tp_group.ca_comm
@@ -176,11 +177,46 @@ def _push_plane():
 
             spc.register_comm(lambda: obj, world_size=obj.world_size)
             _PUSH = (spc, int(push.slot_bytes))
+            _PUSH_GROUP = get_parallel().tp_group
             logger.info(
                 "Muse SP collectives on carv2 push memory (slot %d bytes)",
                 push.slot_bytes,
             )
     return _PUSH
+
+
+# SGLANG_MUSE_PUSH_GATHER=1: the decode step's small all-gathers outside the target layers (the verify's top-k support,
+# the draft's context projection and candidate keys) run on the push plane instead of RCCL.
+_PUSH_GATHER = os.environ.get("SGLANG_MUSE_PUSH_GATHER", "0") == "1"
+
+
+def push_all_gather(group, local: torch.Tensor) -> torch.Tensor | None:
+    """``[world * rows, ...]``: ``group.all_gather(local, dim=0)`` on the push plane, or None where it does not apply
+    (switch off, no push plane, another group, a shard that is not whole 16-byte vectors or exceeds the slot).
+
+    The payload is moved as 32-bit words and a word of zero bits arrives as 0x00008000 (the slot's empty marker is
+    zero): the same number for BF16 pairs (a 0.0 becomes -0.0) and for FP32 up to a denormal; integers must be stored
+    so that no word is zero. The launch has a thread per 16 bytes and at most one 256-thread block a CU, so the
+    whole grid is resident (its blocks poll for each other's rows)."""
+    if not _PUSH_GATHER:
+        return None
+    push = _push_plane()
+    if group is not _PUSH_GROUP:
+        return None
+    size = local.numel() * local.element_size()
+    if not push or size == 0 or size % 16 or size > push[1] or not local.is_contiguous():
+        return None
+    world, spc = group.world_size, push[0]
+    out = local.new_empty((world * local.shape[0], *local.shape[1:]))
+    vectors = world * size // 16
+    if vectors > 256 * _num_cus():
+        tuning = spc.Tuning(*_push_tuning())
+    else:
+        tuning = spc.Tuning(max(16, -(-vectors // 256)), 256)
+    spc.all_gather_push(
+        world, local.view(-1).view(torch.bfloat16), out.view(-1).view(torch.bfloat16), tuning=tuning
+    )
+    return out
 
 
 _PUSH_TARGET = None

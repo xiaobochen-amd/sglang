@@ -2785,6 +2785,79 @@ class AiterAttnBackend(AttentionBackend):
         )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
+    def extend_last_rows_applies(self, layer: RadixAttention) -> bool:
+        """Whether ``extend_last_rows`` serves ``layer``."""
+        return (
+            self.use_triton_unified_attention
+            and self.use_sliding_window_kv_pool
+            and self.muse_reuse_extend_metadata
+            and self.page_size > 1
+            and not self.kv_cache_is_vectorized_5d
+            and not self.use_mla
+            and not layer.is_cross_attention
+            and layer.qk_head_dim == layer.v_head_dim
+        )
+
+    def extend_last_rows(self, q, k, v, layer: RadixAttention, forward_batch):
+        """The attention [requests, heads * dim] of each request's last row in an EXTEND batch, ``q`` being these rows'
+        queries: K and V of all rows are stored first (unless None: they are in the cache), as ``forward_extend``
+        stores them, then every query reads its request's cache as in a decode step."""
+        k_scale = v_scale = None
+        if self.kv_cache_dtype == fp8_dtype:
+            k_scale = layer.k_scale if layer.k_scale is not None else self.k_scale
+            v_scale = layer.v_scale if layer.v_scale is not None else self.v_scale
+        sliding = layer.sliding_window_size is not None and layer.sliding_window_size > -1
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        k_cache = k_cache.view(
+            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+        )
+        v_cache = v_cache.view(
+            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+        )
+        if k is not None:
+            launch_reshape_and_cache_flash(
+                k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+                v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+                k_cache,
+                v_cache,
+                forward_batch.out_cache_loc,
+                (
+                    self.swa_kv_pool.full_to_swa_index_mapping.long()
+                    if layer.sliding_window_size > 0
+                    else None
+                ),
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+        table = self.forward_metadata.kv_indices
+        if sliding and self.forward_metadata.swa_page_table is not None:
+            table = self.forward_metadata.swa_page_table
+        requests = forward_batch.batch_size
+        q = q.reshape(requests, layer.tp_q_head_num, layer.qk_head_dim)
+        out = q.new_empty(q.shape, dtype=self.input_dtype)
+        unified_attention(
+            q=q,
+            k=k_cache,
+            v=v_cache,
+            out=out,
+            cu_seqlens_q=torch.arange(
+                requests + 1, dtype=torch.int32, device=q.device
+            ),
+            seqused_k=forward_batch.seq_lens,
+            max_seqlen_q=1,
+            max_seqlen_k=table.shape[1] * self.page_size,
+            softmax_scale=layer.scaling,
+            causal=True,
+            window_size=(layer.sliding_window_size - 1, 0) if sliding else (-1, -1),
+            block_table=table,
+            softcap=layer.logit_cap,
+            q_descale=None,
+            k_descale=k_scale,
+            v_descale=v_scale,
+            sinks=None,
+        )
+        return out.view(requests, -1)
+
     def _resolve_v2_num_draft_tokens(
         self,
         extend_seq_lens: Optional[torch.Tensor] = None,

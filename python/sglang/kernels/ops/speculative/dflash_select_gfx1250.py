@@ -37,6 +37,10 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+    flydsl_gemm,
+    flydsl_gemm_applies,
+)
 from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import CONFIGS as _LMHEAD_CONFIGS
 from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import _bm as _lmhead_bm
 
@@ -424,6 +428,13 @@ def lmhead_proj_topk(x: torch.Tensor, w: torch.Tensor, wp: torch.Tensor, k: int,
         num_warps=4,
     )
     return y, hp, packed
+
+
+def hidden_proj(x: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
+    """``x @ wp.T`` in BF16, the selector's hidden projection on its own: for batches past ``lmhead_proj``'s rows."""
+    if flydsl_gemm_applies(x, wp, torch.bfloat16):
+        return flydsl_gemm(x, wp, torch.bfloat16)
+    return torch.nn.functional.linear(x, wp)
 
 
 def topk_packed_keys(logits: torch.Tensor, k: int, start: int, *, ch: int = 1024, row_warps: int = 1) -> torch.Tensor:

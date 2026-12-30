@@ -99,9 +99,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.rocm_muse_spark import (
     finalize_allreduce,
+    last_rows,
     mxfp4_moe,
     overlap_gfx1250,
     router_pooler,
@@ -942,9 +944,11 @@ class MuseSpark1xAttention(nn.Module):
         forward_batch: ForwardBatch,
         reduce: bool = True,
         x_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+        last: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``x_fp8`` = (per-row FP8 copy, scales) of ``hidden_states`` from the boundary kernel: the QKV projection
-        runs on the FP8 weight copy when both exist for this width."""
+        runs on the FP8 weight copy when both exist for this width. ``last``: the output of these rows only (each
+        request's last one, last_rows.py)."""
         if hidden_states.shape[0] == 0:
             return hidden_states
         prefill_fp8 = _prefill_fp8_rows(forward_batch, hidden_states.shape[0])
@@ -990,6 +994,14 @@ class MuseSpark1xAttention(nn.Module):
             )
             kv_written = fused_qk is not None
             q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
+        if last is not None:
+            return self.last_rows_output(
+                q[last],
+                None if kv_written else k,
+                None if kv_written else v,
+                None if o_gate is None else o_gate[last],
+                forward_batch,
+            )
         defer = (
             _VERIFY_REDUCE_NORM_GATE
             and (
@@ -1021,6 +1033,13 @@ class MuseSpark1xAttention(nn.Module):
         output, _ = self.o_proj(output, skip_all_reduce=not reduce)
         return output
 
+    def last_rows_output(self, q, k, v, o_gate, forward_batch) -> torch.Tensor:
+        """The attention output [requests, hidden] of each request's last row from its ``q`` and ``o_gate`` (this
+        rank's heads), behind storing all rows' ``k`` and ``v`` where they are given."""
+        output = get_attn_backend().extend_last_rows(q, k, v, self.attn, forward_batch)
+        output = self._fused_o_norm_gate.forward(output, o_gate)
+        return self.o_proj(output)[0]
+
 
 class MuseSpark1xMLP(nn.Module):
     def __init__(self, config: MuseSparkTextConfig, prefix: str):
@@ -1045,6 +1064,9 @@ class MuseSpark1xMLP(nn.Module):
         gate, up = gate_up.chunk(2, dim=-1)
         output, _ = self.down_proj(F.silu(gate) * up)
         return output
+
+
+_MOST_EXPERT_ROWS = 8192
 
 
 class MuseSpark1xNativeExperts(nn.Module):
@@ -1085,8 +1107,21 @@ class MuseSpark1xNativeExperts(nn.Module):
         local_expert_start: int,
         post_expert_norm: nn.Module | None,
     ) -> torch.Tensor:
-        if hidden_states.shape[0] == 0:
+        rows = hidden_states.shape[0]
+        if rows == 0:
             return hidden_states
+        if rows > _MOST_EXPERT_ROWS:
+            # The fused kernel's buffer has a place for every route of its rows: 4 GiB at 16K rows.
+            parts = (
+                t.split(_MOST_EXPERT_ROWS)
+                for t in (hidden_states, topk_scores, topk_ids)
+            )
+            return torch.cat(
+                [
+                    self.forward(*part, local_expert_start, post_expert_norm)
+                    for part in zip(*parts)
+                ]
+            )
         if _want_fused_moe():
             return _run_fused_moe(
                 hidden_states,
@@ -1832,7 +1867,6 @@ class MuseSpark1xDecoderLayer(nn.Module):
         attn_input = (
             self.self_attn_input_norm(stream) if attn_input is None else attn_input
         )
-        prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_input.shape[0], sp)
         if sp is not None and not sp.verify and ulysses_prepared(self.self_attn):
             attn_output = ulysses_attention(
                 self.self_attn,
@@ -1854,6 +1888,21 @@ class MuseSpark1xDecoderLayer(nn.Module):
             attn_output = self.self_attn(
                 positions, attn_input, forward_batch, x_fp8=attn_input_fp8
             )
+        return self.behind_attention(
+            stream, attn_output, forward_batch, ffn_boundary, pre_norm_dtype, sp
+        )
+
+    def behind_attention(
+        self,
+        stream: torch.Tensor,
+        attn_output: torch.Tensor,
+        forward_batch: ForwardBatch,
+        ffn_boundary: FusedPostNormResidualPreNorm | None = None,
+        pre_norm_dtype: torch.dtype | None = None,
+        sp: SPShape | None = None,
+    ):
+        """``forward`` from the attention output on."""
+        prefill_fp8 = _prefill_fp8_rows(forward_batch, attn_output.shape[0], sp)
         target_verify = forward_batch.forward_mode.is_target_verify()
         ffn_input_fp8 = None
         if self.is_moe_layer and (
@@ -2094,6 +2143,8 @@ class MuseSpark1xModel(nn.Module):
         self.layers_to_capture: list[int] = []
         # overlap_gfx1250.OverlapLayers, set behind the loading of the weights when it is on.
         self.overlap = None
+        # The last layer's hidden states are returned as well (MuseSparkTextForCausalLM): last_rows.py stays off.
+        self.keeps_last_hidden_states = False
         # The DFlash draft's context projection of this rank's packed SP captures (set_dflash_context_projector).
         self.dflash_context_projector: (
             Callable[[torch.Tensor], torch.Tensor | None] | None
@@ -2191,6 +2242,7 @@ class MuseSpark1xModel(nn.Module):
             attn_input = self.layers[0].self_attn_input_norm(stream)
             attn_input_fp8 = None
             last = len(self.layers) - 1
+            whole = checked = None  # all rows of the last layer's output, where last_rows.py serves it
             tuned = (
                 _prefill_tuned_gemms()
                 if _PREFILL_GEMM_TUNABLEOP is not None
@@ -2229,8 +2281,29 @@ class MuseSpark1xModel(nn.Module):
                                 sp_pack,
                             )
                             attn_input_fp8 = None
-                            aux_hidden_states += captures
+                            if isinstance(captures, torch.Tensor):
+                                # all of them lie in the block, already side by side
+                                aux_hidden_states = captures
+                            else:
+                                aux_hidden_states += captures
                         continue
+                    if i == last and last_rows.applies(
+                        self, forward_batch, num_tokens, sp
+                    ):
+                        normed, places = last_rows.serve(
+                            layer,
+                            positions,
+                            stream,
+                            attn_input,
+                            forward_batch,
+                            sp,
+                            self._ffn_boundaries[i],
+                            final_pre_norm_dtype,
+                        )
+                        if not last_rows.CHECK:
+                            whole = last_rows.spread(normed, places, num_tokens)
+                            break
+                        checked = normed, places
                     stream, attn_input, attn_input_fp8 = layer(
                         positions,
                         stream,
@@ -2248,9 +2321,14 @@ class MuseSpark1xModel(nn.Module):
                         else:
                             aux_hidden_states.append(stream.to(torch.bfloat16))
             # == self.norm(norm_input).to(bf16) from the last boundary
-            hidden_states = attn_input
+            hidden_states = attn_input if whole is None else whole
             if sp is not None:
-                hidden_states = sp_gather(hidden_states, sp.num_tokens, push=sp.verify)
+                if whole is None:
+                    hidden_states = sp_gather(
+                        hidden_states, sp.num_tokens, push=sp.verify
+                    )
+                if checked is not None:
+                    last_rows.compare(hidden_states, *checked)
                 if sp_pack is not None:
                     packed_captures = sp_pack.finalize()
                     # The draft's context projection on this rank's token rows: one [N, hidden] gather
@@ -2269,8 +2347,11 @@ class MuseSpark1xModel(nn.Module):
                         sp_gather(a, sp.num_tokens, push=sp.verify)
                         for a in aux_hidden_states
                     ]
-            elif sp_pack is not None:
-                aux_hidden_states = sp_pack.finalize()
+            else:
+                if checked is not None:
+                    last_rows.compare(hidden_states, *checked)
+                if sp_pack is not None:
+                    aux_hidden_states = sp_pack.finalize()
         else:
             for i, layer in enumerate(self.layers):
                 stream = layer(positions, stream, forward_batch)
@@ -2447,6 +2528,9 @@ class MuseSparkTextForCausalLM(nn.Module):
             self.lm_head.tie_weights(self.model.embed_tokens)
         self.logits_processor = MuseSpark1xLogitsProcessor(
             config, logit_scale=config.output_multiplier
+        )
+        self.model.language_model.keeps_last_hidden_states = (
+            self.logits_processor.keep_last_hidden_states
         )
         self.capture_aux_hidden_states = False
         # Called by the model runner after each forward (outside graphs); see expert_placement.

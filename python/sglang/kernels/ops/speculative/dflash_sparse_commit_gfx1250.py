@@ -160,7 +160,7 @@ def _sparse_commit_kernel(
     c = (moffs % W).to(tl.int64)
     mbase = gathered_ptr + (r * num_rows + mrow) * (2 * W)
     bits = tl.load(mbase + c, mask=valid, other=0)
-    mids = tl.load(mbase + W + c, mask=valid, other=0)
+    mids = tl.load(mbase + W + c, mask=valid, other=0) & 0x7FFFFFFF  # (dflash_sparse_verify.ID_TAG)
     x = bits.to(tl.float32, bitcast=True)
     x = x / softcap
     x = libdevice.tanh(x)

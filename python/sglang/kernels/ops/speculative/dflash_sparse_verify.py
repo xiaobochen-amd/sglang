@@ -26,7 +26,7 @@ import ctypes
 import logging
 import os
 import subprocess
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 import triton
@@ -48,16 +48,22 @@ _PACK_HIP_SRC = os.path.join(
 )
 _PACK_HIP_ARCHS = ("gfx1250",)  # the kernel is wave32; measured on MI455X only
 _PACK_HIP_THREADS = 1024  # kThreads in dflash_sparse_pack.hip
-_PACK_HIP_MAX_CPT = 32  # kMaxCpt
-# HipKernel once built; False after a build or load failure (the torch.topk path then serves).
-_pack_hip_kernel = None
+# kMaxCpt of each kernel in the file: the narrowest one that holds the shard serves.
+_PACK_HIP_MAX_CPT = {"dflash_sparse_pack_topk": 32, "dflash_sparse_pack_topk_wide": 52}
+# The HipKernels by columns per lane once built; False after a build or load failure (the torch.topk path then serves).
+_pack_hip_kernels = None
+_pack_hip_misfit_logged = False
 
 
 class _PackHipArgs(ctypes.Structure):
     _fields_ = [("logits", ctypes.c_void_p), ("out", ctypes.c_void_p)] + [
         (n, ctypes.c_int32)
-        for n in ("n_cols", "row_stride", "col_offset", "w", "cpt", "pad")
-    ]
+        for n in ("n_cols", "row_stride", "col_offset", "w", "cpt")
+    ] + [("scale", ctypes.c_float)]
+
+
+# Bit 31 of every packed id: a push-plane all-gather rewrites 32-bit words of zero (id 0), so none is one.
+ID_TAG = tl.constexpr(-2147483648)
 
 
 def shard_topk_width(max_top_k: int) -> int:
@@ -78,14 +84,14 @@ def _pack_shard_topk_kernel(
     col_offset,
     W: tl.constexpr,
 ):
-    # out[row] = [float bits of the W values | W global ids], int32.
+    # out[row] = [float bits of the W values | W global ids + ID_TAG], int32.
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, W)
     v = tl.load(vals_ptr + row * vals_row_stride + offs)
     i = tl.load(ids_ptr + row * ids_row_stride + offs).to(tl.int32) + col_offset
     base = out_ptr + row * (2 * W)
     tl.store(base + offs, v.to(tl.int32, bitcast=True))
-    tl.store(base + W + offs, i)
+    tl.store(base + W + offs, i | ID_TAG)
 
 
 @triton.jit
@@ -107,7 +113,7 @@ def _merge_support_kernel(
     c = (offs % W).to(tl.int64)
     base = gathered_ptr + (r * num_rows + row) * (2 * W)
     bits = tl.load(base + c, mask=valid, other=0)
-    ids = tl.load(base + W + c, mask=valid, other=0)
+    ids = tl.load(base + W + c, mask=valid, other=0) & 0x7FFFFFFF
     x = bits.to(tl.float32, bitcast=True)
     # gathered_softcap_logits' formula, so kept values match the dense row bit for bit.
     x = x / softcap
@@ -275,17 +281,17 @@ def _pack_hip_cpt(logits_shard: torch.Tensor, w: int) -> int:
         and n_cols % 4 == 0
         and logits_shard.stride(0) % 4 == 0
         and logits_shard.data_ptr() % 16 == 0
-        and cpt <= _PACK_HIP_MAX_CPT
+        and cpt <= max(_PACK_HIP_MAX_CPT.values())
         # At least w lanes own a column: the kernel's threshold comes from the lane maxima.
         and triton.cdiv(n_cols, cpt) >= w
     )
     return cpt if fits else 0
 
 
-def _pack_hip():
-    """The built HipKernel, or None (other arch, build failure, or first use under graph capture)."""
-    global _pack_hip_kernel
-    if _pack_hip_kernel is None:
+def _pack_hip(cpt: int):
+    """The built HipKernel for ``cpt`` columns per lane, or None (other arch, build failure, or first use under graph capture)."""
+    global _pack_hip_kernels
+    if _pack_hip_kernels is None:
         if torch.cuda.is_current_stream_capturing():
             return None
         from sglang.kernels.arch import current_arch
@@ -293,16 +299,18 @@ def _pack_hip():
 
         arch = current_arch().hip.gcn_arch
         if arch not in _PACK_HIP_ARCHS:
-            _pack_hip_kernel = False
+            _pack_hip_kernels = False
             logger.warning(
                 "DFLASH sparse pack HIP kernel disabled: %s is not wave32 gfx1250", arch
             )
             return None
         try:
             mod = build_hip_module(_PACK_HIP_SRC, "sglang_dflash_sparse_pack_", arch)
-            _pack_hip_kernel = HipKernel(mod, "dflash_sparse_pack_topk")
+            _pack_hip_kernels = {
+                most: HipKernel(mod, name) for name, most in _PACK_HIP_MAX_CPT.items()
+            }
         except (OSError, subprocess.CalledProcessError, RuntimeError) as e:
-            _pack_hip_kernel = False
+            _pack_hip_kernels = False
             detail = e.stderr if isinstance(e, subprocess.CalledProcessError) else e
             logger.warning("DFLASH sparse pack HIP kernel disabled: %s", detail)
             return None
@@ -310,20 +318,39 @@ def _pack_hip():
             "DFLASH sparse pack: HIP top-k kernel built for %s (one launch per verify step)",
             arch,
         )
-    return _pack_hip_kernel or None
+    if not _pack_hip_kernels:
+        return None
+    return _pack_hip_kernels[min(most for most in _pack_hip_kernels if most >= cpt)]
+
+
+def _log_pack_misfit(rows: int, n_cols: int, w: int) -> None:
+    global _pack_hip_misfit_logged
+    if not _pack_hip_misfit_logged:
+        _pack_hip_misfit_logged = True
+        logger.warning(
+            "DFLASH sparse pack: the HIP top-k kernel does not take %d rows of %d columns at width %d; torch.topk serves",
+            rows, n_cols, w,
+        )  # fmt: skip
 
 
 def pack_shard_topk(
-    logits_shard: torch.Tensor, *, max_top_k: int, col_offset: int
+    logits_shard: torch.Tensor,
+    *,
+    max_top_k: int,
+    col_offset: int,
+    scale: float = 1.0,
 ) -> torch.Tensor:
     """``[rows, 2W]`` int32 of the top ``shard_topk_width(max_top_k)`` raw logits of
-    a contiguous fp32 vocab shard: their float bits, then their global ids."""
+    a contiguous fp32 vocab shard: their float bits, then their global ids with bit 31 set. ``scale``: a logit scale the
+    shard does not have yet (positive)."""
     assert logits_shard.dtype == torch.float32 and logits_shard.is_contiguous()
     rows, n_cols = logits_shard.shape
     w = shard_topk_width(max_top_k)
     out = torch.empty((rows, 2 * w), dtype=torch.int32, device=logits_shard.device)
     cpt = _pack_hip_cpt(logits_shard, w) if _SPARSE_PACK_HIP else 0
-    kernel = _pack_hip() if cpt else None
+    kernel = _pack_hip(cpt) if cpt else None
+    if _SPARSE_PACK_HIP and not cpt:
+        _log_pack_misfit(rows, n_cols, w)
     if kernel is not None:
         args = _PackHipArgs(
             logits_shard.data_ptr(),
@@ -333,7 +360,7 @@ def pack_shard_topk(
             col_offset,
             w,
             cpt,
-            0,
+            scale,
         )
         kernel.launch(
             rows,
@@ -342,6 +369,8 @@ def pack_shard_topk(
             block=_PACK_HIP_THREADS,
         )
         return out
+    if scale != 1.0:
+        logits_shard = logits_shard * scale
     vals, ids = radix_topk(logits_shard, w, sorted=False)
     _pack_shard_topk_kernel[(rows,)](
         vals,

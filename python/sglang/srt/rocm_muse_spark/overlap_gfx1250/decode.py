@@ -2,9 +2,10 @@
 
 Row g of a step belongs to rank g % 4: the owner holds its residual stream and multiplies it with the pooler and unpooler.
 All kernels between two layers synchronize through marks and tags in memory, so the layers 1 .. n - 2 run on them as one
-block; the first and the last layer stay on the stock code.
+block; the first and the last layer, whose experts the checkpoint keeps in BF16, stay on the stock code.
 """
 
+import contextlib
 import logging
 import types
 from collections import deque
@@ -20,6 +21,7 @@ from sglang.srt.rocm_muse_spark.expert_placement import register_post_placement
 from sglang.srt.rocm_muse_spark.sequence_parallel import sp_gather
 from sglang.srt.runtime_context import get_parallel
 
+from . import edges
 from .kernels import dense_fp8_gfx1250 as dense
 from .kernels import front_gfx1250 as front
 from .kernels import owned_gfx1250 as owned
@@ -36,6 +38,7 @@ from .kernels.runtime import (
     KVPools,
     Rows,
     clear_tags,
+    fills_together,
     mxfp8_rows,
 )
 from .prefill import MAX_ROWS as MAX_PREFILL
@@ -241,6 +244,15 @@ class OverlapLayers:
         stream, taps = self.layers_between(
             positions, attn_input, stream, forward_batch, captured
         )
+        behind = self.model.layers[self.span.stop].self_attn.pre_attn_norm
+        if edges.ENABLED and captured and all(i in self.span for i in captured):
+            tapped = [taps[i] for i in self.span if i in captured]
+            left = edges.leave(stream, tapped, behind)
+            if left is not None:
+                return (
+                    stream,
+                    *left,
+                )  # (the captures side by side: AuxHiddenStates as one tensor)
         attn_input = self.model.layers[self.span.stop].self_attn_input_norm(stream)
         return (
             stream,
@@ -466,14 +478,19 @@ class OverlapLayers:
 
     def first(self, x: torch.Tensor):
         """The stock boundary's BF16 rows as the kernels take them."""
-        return Rows(x, codes=mxfp8_rows(x))
+        return Rows(x, codes=(edges.mxfp8_rows if edges.ENABLED else mxfp8_rows)(x))
 
     def begin(self) -> None:
         self.step.kept = deque([[]], maxlen=5)
-        clear_tags()
-        for kernel in (self.dense, self.attention, self.front, self.pooled):
-            if (start := getattr(kernel, "new_step", None)) is not None:
-                start()
+        with (
+            fills_together(edges.fill_many)
+            if edges.ENABLED
+            else contextlib.nullcontext()
+        ):
+            clear_tags()
+            for kernel in (self.dense, self.attention, self.front, self.pooled):
+                if (start := getattr(kernel, "new_step", None)) is not None:
+                    start()
         self.rows.begin()
         if self.marked is not None:
             self.marked.begin()

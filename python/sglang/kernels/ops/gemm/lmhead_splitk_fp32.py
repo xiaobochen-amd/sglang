@@ -227,6 +227,14 @@ _TILE_320 = dict(
     num_buffers=4,
     variant="compute_bound",
 )
+# The BF16 candidate head on aiter's TDM GEMM (``gemm_a16w16_tdm``), whose waves take four quadrant tiles in opposite
+# orders: 80.4 us at 192 rows and 122.7 at 256, vs 93.0 and 143.7 for the fastest FlyDSL launch above (12-30).
+_TDM_192 = dict(
+    block_m=192, block_n=256, block_k=64, m_waves=2, n_waves=4, stages=4, interleave=True
+)
+_TDM_256 = dict(
+    block_m=128, block_n=256, block_k=128, m_waves=2, n_waves=4, stages=3, interleave=True
+)
 ROW_LAUNCHES = {
     (50512, 8192): {
         torch.float32: (
@@ -238,8 +246,8 @@ ROW_LAUNCHES = {
         ),
         torch.bfloat16: (
             (129, 160, _TILE_160),
-            (161, 192, _TILE_192),
-            (193, 256, _TILE_256),
+            (161, 192, _TDM_192),
+            (193, 256, _TDM_256),
             (257, 320, _TILE_320),
         ),
     },
@@ -311,6 +319,10 @@ def lmhead_fp32(
         from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
         launch = _row_launch(m, n, k, out_dtype)
+        if launch is not None and "block_m" in launch:
+            from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm
+
+            return gemm_a16w16_tdm(x, w.t(), **launch)
         if launch is not None:
             return gemm_a16w16(x, w, dtype=out_dtype, **launch)
         assert out_dtype == torch.float32 and wide_applies(x, w)

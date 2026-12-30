@@ -49,8 +49,8 @@ HEAD_LAUNCHES = (
     (64, _launch(64, 224, 64, 2, 2, 5)),
     (96, _launch(96, 224, 64, 2, 2, 5, bandwidth=True)),
     (128, _launch(128, 224, 64, 2, 2, 4)),
-    (192, _launch(192, 224, 64, 2, 2, 4)),
-    (256, _launch(256, 208, 64, 4, 1, 4)),
+    (192, _launch(192, 256, 64, 4, 4, 4)),
+    (256, _launch(128, 256, 128, 2, 4, 3)),
 )
 # (N, K, largest row count of the bucket) -> launch.
 DRAFT_LAUNCHES = {

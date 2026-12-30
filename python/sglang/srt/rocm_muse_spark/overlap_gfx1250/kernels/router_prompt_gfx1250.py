@@ -201,7 +201,8 @@ _FLAGS = (
 )
 _NAMES = ("RB", "CB", "STEPS")
 
-_PLANS = ((512, 2, 2, 2), (1024, 4, 4, 2), (2048, 8, 4, 4))
+# sglang: the last one, the build of the one before it on twice the groups
+_PLANS = ((512, 2, 2, 2), (1024, 4, 4, 2), (2048, 8, 4, 4), (4096, 16, 4, 4))
 FIRST_ROWS, MAX_ROWS = 257, _PLANS[-1][0]
 
 

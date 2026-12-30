@@ -22,6 +22,8 @@ class LogitsLayout(msgspec.Struct, frozen=True):
     vocab: Optional[VocabSlice] = None
     softcap: Optional[float] = None
     valid_vocab_size: Optional[int] = None
+    # A logit scale the shard does not have yet (LogitsProcessor.defer_verify_scale): its reader applies it.
+    pending_scale: Optional[float] = None
 
     def process_group(self):
         parallel = get_parallel()
@@ -61,6 +63,8 @@ class LogitsLayout(msgspec.Struct, frozen=True):
         if self.kind == "vocab":
             assert self.vocab is not None
             pg = self.process_group() if group is None else group
+            if self.pending_scale is not None:
+                logits = logits * self.pending_scale
             full = gather_full_logits(logits, self.vocab, pg, softcap=self.softcap)
             if raw_num_tokens is not None:
                 full = full[:raw_num_tokens]

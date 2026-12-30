@@ -24,6 +24,10 @@ _TILE_ROWS = 160
 _SLICES = 2 * INPUTS // 512
 _PASSES = 32
 MAX_ROWS = (_PASSES * _GROUPS // _SLICES - EXPERTS) * _TILE_ROWS // TOP_K
+# sglang: steps of more rows, whose routes may all meet on one rank. ``up`` is two launches then, the second one for the
+# tiles behind the first one's passes (``_BEHIND``); ``down`` has half as many slices a tile, its passes are enough.
+MOST_ROWS = 16384
+assert (_PASSES * _GROUPS * 2 // _SLICES - EXPERTS) * _TILE_ROWS >= MOST_ROWS * TOP_K
 
 
 def max_rows(copies: int) -> int:
@@ -665,6 +669,19 @@ _FLAGS = (
     "-greedy-regclass-priority-trumps-globalness=1",
 )
 _NEAR = {False: (), True: ("-DNEAR=1",)}
+_MANY = (
+    *(x for x in _FLAGS if "MOST_ROUTES" not in x),
+    f"-DMOST_ROUTES={MOST_ROWS * TOP_K}",
+)
+_BEHIND = _SOURCE.replace(
+    "const int rank = round * 128 ", "const int rank = (round + PASSES) * 128 "
+)
+assert _BEHIND != _SOURCE
+
+
+def _most(rows: int) -> int:
+    """The rows by which the scales of a step of ``rows`` rows are laid out."""
+    return MAX_ROWS if rows <= MAX_ROWS else MOST_ROWS
 
 
 def _copies(copies: int) -> tuple[str, ...]:
@@ -672,9 +689,13 @@ def _copies(copies: int) -> tuple[str, ...]:
 
 
 @functools.cache
-def _function(device: int, flags: tuple[str, ...] = ()) -> ctypes.c_void_p:
+def _function(
+    device: int, flags: tuple[str, ...] = (), many: bool = False, behind: bool = False
+) -> ctypes.c_void_p:
     module, fn = ctypes.c_void_p(), ctypes.c_void_p()
-    code = compile_hip(_SOURCE, flags=(*_FLAGS, *flags))
+    code = compile_hip(
+        _BEHIND if behind else _SOURCE, flags=(*(_MANY if many else _FLAGS), *flags)
+    )
     _check(_hip().hipModuleLoadData(ctypes.byref(module), code), "module load")
     rc = _hip().hipModuleGetFunction(ctypes.byref(fn), module, b"expert_matrix")
     _check(rc, "kernel expert_matrix")
@@ -692,7 +713,21 @@ def ended(device: torch.device) -> tuple[torch.Tensor, int]:
     return word, number
 
 
-def _launch(tensors: tuple[torch.Tensor, ...], flags: tuple[str, ...]) -> None:
+def warm_up(device: int, near: bool, rows: int) -> None:
+    """Builds what steps of up to ``rows`` rows launch."""
+    for many in (False, True)[: 1 + (rows > MAX_ROWS)]:
+        _function(device, _NEAR[near], many)
+        _function(device, (*_NEAR[near], "-DDOWN=1"), many)
+    if rows > MAX_ROWS:
+        _function(device, _NEAR[near], True, True)
+
+
+def _launch(
+    tensors: tuple[torch.Tensor, ...],
+    flags: tuple[str, ...],
+    many: bool = False,
+    behind: bool = False,
+) -> None:
     at, device = [t.data_ptr() for t in tensors], tensors[0].device.index
     args = struct.pack("<9I9H2x", *(a & 0xFFFFFFFF for a in at), *(a >> 32 for a in at))
     buf = ctypes.create_string_buffer(args, len(args))
@@ -702,7 +737,7 @@ def _launch(tensors: tuple[torch.Tensor, ...], flags: tuple[str, ...]) -> None:
     )
     grid = (_GROUPS, 1, 1, _THREADS, 1, 1, 0, current_raw_stream(device), None)
     rc = _hip().hipModuleLaunchKernel(
-        _function(device, flags), *grid, ctypes.addressof(extra)
+        _function(device, flags, many, behind), *grid, ctypes.addressof(extra)
     )
     _check(rc, "expert launch")
 
@@ -729,7 +764,8 @@ def up(
     flags: tuple[str, ...] = (),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     tokens, routes = x.shape[0], gather.shape[0]
-    if tokens > max_rows(copies):
+    many = tokens > MAX_ROWS
+    if tokens > (MOST_ROWS if many and not copies else max_rows(copies)):
         raise ValueError(
             f"expert up kernel: {tokens} tokens, at most {max_rows(copies)}"
         )
@@ -740,12 +776,15 @@ def up(
         x, x_scale, weight, weight_scale, 2 * INPUTS, count, first_row, gather
     )
     act = torch.empty((routes, INPUTS // 2), dtype=torch.uint8, device=x.device)
-    size = (2, MAX_ROWS * TOP_K, INPUTS // 64)
+    size = (2, _most(tokens) * TOP_K, INPUTS // 64)
     scale = torch.empty(size, dtype=torch.uint8, device=x.device)
-    _launch(
-        (count, first_row, x, weight, weight_scale, gather, x_scale, act, scale),
-        (*_NEAR[near], *flags),
-    )
+    for behind in (False, True)[: 1 + many]:
+        _launch(
+            (count, first_row, x, weight, weight_scale, gather, x_scale, act, scale),
+            (*_NEAR[near], *flags),
+            many,
+            behind,
+        )
     return act, scale
 
 
@@ -761,10 +800,11 @@ def down(
     flags: tuple[str, ...] = (),
 ) -> torch.Tensor:
     routes = act.shape[0]
-    if routes > max_rows(copies) * TOP_K:
+    many = routes > MAX_ROWS * TOP_K
+    if routes > (MOST_ROWS if many and not copies else max_rows(copies)) * TOP_K:
         raise ValueError(f"expert down kernel: {routes} routes")
     flags = (*_copies(copies), *flags)
-    assert act_scale.shape == (2, MAX_ROWS * TOP_K, INPUTS // 64)
+    assert act_scale.shape == (2, _most(routes // TOP_K) * TOP_K, INPUTS // 64)
     _check_operands(act, None, weight, weight_scale, INPUTS, count, first_row)
     out = torch.empty((routes, INPUTS), dtype=torch.bfloat16, device=act.device)
     word = _ended(act.device)
@@ -779,6 +819,6 @@ def down(
         out,
         word[0],
     )
-    _launch(tables, (*_NEAR[near], *flags, "-DDOWN=1"))
+    _launch(tables, (*_NEAR[near], *flags, "-DDOWN=1"), many)
     word[1] += _GROUPS
     return out

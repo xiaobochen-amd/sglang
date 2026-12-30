@@ -250,9 +250,7 @@ QKV_TDM: dict = {}
 #   one at 193..256 (23.5-24.2 vs 26.0-39.1; tgemm falls off from 232), 296..384 (27.3-28.2 vs 28.2-33.2) and
 #   456..512 (43.0-43.7 vs 49.7-51.2); at 257..295 it is no faster and at 385..448 slower (43 vs 35-36), so those
 #   keep tgemm,
-# * O projection [8192, 2048] at 129..256 rows: 10.1-11.0 vs hipBLASLt 10.5-12.1 us (wider: hipBLASLt stays),
-# * DFlash draft down [8192, 7168] at 152..256 rows: 26.7-28.3 vs hipBLASLt 29.3-43.4 us (below 152 hipBLASLt is
-#   faster, 25.7-25.9 vs 27.4-28.1).
+# * O projection [8192, 2048] at 129..256 rows: 10.1-10.8 vs hipBLASLt 10.5-12.1 us (wider: hipBLASLt stays).
 _QKV_GATE_128 = dict(
     tile_m=128,
     tile_n=128,
@@ -263,33 +261,81 @@ _QKV_GATE_128 = dict(
     split_k=2,
     variant="compute_bound",
 )
+
+
+def _fly(tile_m, tile_n, tile_k, m_warp, n_warp, num_buffers, split_k=1):
+    return dict(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        m_warp=m_warp,
+        n_warp=n_warp,
+        num_buffers=num_buffers,
+        split_k=split_k,
+        variant="compute_bound" if tile_m >= 128 else "bandwidth_bound",
+    )
+
+
+def _tdm_a16w16(block_m, block_n, block_k, m_waves, n_waves, stages, split_k=1):
+    """A launch of aiter's BF16-out TDM GEMM (``gemm_a16w16_tdm``)."""
+    return dict(
+        block_m=block_m,
+        block_n=block_n,
+        block_k=block_k,
+        m_waves=m_waves,
+        n_waves=n_waves,
+        stages=stages,
+        split_k=split_k,
+    )
+
+
+# The TP4 shapes of a verify step's draft and first / last layer at 129..256 rows (AgentX at 17..32 requests, where the
+# tables above end at 128 rows): the fastest of 25..80 launches a shape at 192 and at 256 rows, one MI455X, graph
+# replay, >= 3 GB of rotating weights. us per call vs hipBLASLt at 192 / 256 rows: fc slice [2048, 40960] 31.4 vs
+# 41.2 / 38.2 vs 43.2; the draft's hidden projection [256, 8192] 5.6 vs 26.8 / 6.2 vs 31.5, convolution [2048, 8192]
+# 10.9 vs 18.8 / 12.0 vs 18.4, QKV [2560, 8192] 11.6 vs 19.1 / 15.7 vs 22.1, gate/up [14336, 8192] 40.3 vs 48.8 /
+# 44.0 vs 52.4, down [8192, 7168] 24.5 vs 43.2 / 27.5 vs 31.4; pooler [4096, 8192] 15.9 vs 24.3 / 17.5 vs 26.5,
+# unpooler [8192, 4096] 15.5 vs 18.2 / 17.9 vs 20.9, joint router / pooler [4608, 8192] with an FP32 output 20.9 vs
+# 475 / 26.8 vs 473.
+_B, _F = torch.bfloat16, torch.float32
 _GFX1250_FLYDSL_ROWS: dict = {
     (4608, 8192): (
-        (
-            129,
-            192,
-            torch.bfloat16,
-            dict(tile_m=64, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4, split_k=2),
-        ),
-        (193, 256, torch.bfloat16, _QKV_GATE_128),
-        (296, 384, torch.bfloat16, _QKV_GATE_128),
-        (456, 512, torch.bfloat16, _QKV_GATE_128),
+        (129, 192, _B, dict(tile_m=64, tile_n=64, tile_k=128, m_warp=1, n_warp=2, num_buffers=4, split_k=2)),
+        (193, 256, _B, _QKV_GATE_128),
+        (296, 384, _B, _QKV_GATE_128),
+        (456, 512, _B, _QKV_GATE_128),
+        (129, 192, _F, _fly(64, 64, 256, 2, 4, 4)),
+        (193, 256, _F, _fly(128, 128, 128, 2, 4, 4, 2)),
     ),
-    (8192, 2048): (
-        (
-            129,
-            256,
-            torch.bfloat16,
-            dict(tile_m=64, tile_n=128, tile_k=128, m_warp=1, n_warp=4, num_buffers=4),
-        ),
-    ),
+    (8192, 2048): ((129, 256, _B, _fly(64, 128, 128, 2, 4, 4)),),
     (8192, 7168): (
-        (
-            152,
-            256,
-            torch.bfloat16,
-            dict(tile_m=128, tile_n=64, tile_k=128, m_warp=2, n_warp=2, num_buffers=4),
-        ),
+        (129, 192, _B, _fly(192, 128, 128, 4, 2, 3, 4)),
+        (193, 256, _B, _fly(128, 128, 128, 2, 4, 4, 2)),
+    ),
+    (14336, 8192): (
+        (129, 192, _B, _fly(96, 128, 128, 2, 4, 4)),
+        (193, 256, _B, _fly(128, 128, 128, 2, 4, 4)),
+    ),
+    (8192, 4096): (
+        (129, 192, _B, _fly(192, 64, 128, 4, 2, 4, 2)),
+        (193, 256, _B, _fly(128, 64, 256, 4, 2, 3)),
+    ),
+    (4096, 8192): (
+        (129, 192, _B, _fly(192, 64, 128, 4, 2, 4, 4)),
+        (193, 256, _B, _fly(128, 128, 128, 2, 4, 4, 4)),
+    ),
+    (2560, 8192): (
+        (129, 192, _B, _tdm_a16w16(64, 64, 256, 2, 4, 4, 2)),
+        (193, 256, _B, _fly(128, 128, 128, 2, 4, 4, 4)),
+    ),
+    (2048, 8192): ((129, 256, _B, _tdm_a16w16(64, 64, 256, 2, 4, 4, 2)),),
+    (2048, 40960): (
+        (129, 192, _B, _fly(192, 64, 128, 4, 2, 4, 8)),
+        (193, 256, _B, _fly(128, 128, 128, 2, 4, 4, 8)),
+    ),
+    (256, 8192): (
+        (129, 192, _B, _fly(64, 32, 256, 2, 2, 4, 8)),
+        (193, 256, _B, _fly(64, 64, 128, 2, 4, 4, 16)),
     ),
 }
 _on_gfx1250 = False
@@ -520,12 +566,14 @@ def rowmajor_gemm_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
     )
 
 
-def _flydsl_entry(m: int, n: int, k: int):
-    """(out dtype, launch) of the FlyDSL GEMM for ``m`` rows of an ``[n, k]`` weight, or None."""
-    for lo, hi, out_dtype, launch in FLYDSL_ROWS.get((n, k), ()):
-        if lo <= m <= hi:
-            return out_dtype, launch
-    return FLYDSL.get((n, k, _bm(m)))
+def _flydsl_entry(m: int, n: int, k: int, out_dtype: torch.dtype):
+    """The FlyDSL GEMM's launch for ``m`` rows of an ``[n, k]`` weight with this output dtype, or None. (One shape can
+    have both: [4608, 8192] is the QKV + gate weight, BF16 out, and the joint router / pooler, FP32 out.)"""
+    for lo, hi, dtype, launch in FLYDSL_ROWS.get((n, k), ()):
+        if lo <= m <= hi and dtype == out_dtype:
+            return launch
+    dtype, launch = FLYDSL.get((n, k, _bm(m)), (None, None))
+    return launch if dtype == out_dtype else None
 
 
 def linear_rowmajor_applies(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -541,11 +589,9 @@ def flydsl_gemm_applies(
     x: torch.Tensor, weight: torch.Tensor, out_dtype: torch.dtype
 ) -> bool:
     """Whether ``flydsl_gemm(x, weight)`` has a tuned launch with this output dtype."""
-    cfg = _flydsl_entry(x.shape[0], *weight.shape) if x.dim() == 2 else None
     return (
-        cfg is not None
-        and cfg[0] == out_dtype
-        and x.dim() == 2
+        x.dim() == 2
+        and _flydsl_entry(x.shape[0], *weight.shape, out_dtype) is not None
         and x.is_contiguous()
         and weight.is_contiguous()
         and x.dtype == weight.dtype == torch.bfloat16
@@ -553,11 +599,24 @@ def flydsl_gemm_applies(
     )
 
 
-def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ W.T`` with FP32 accumulate on the tuned FlyDSL launch (``flydsl_gemm_applies``)."""
+def flydsl_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out_dtype: Optional[torch.dtype] = None
+) -> torch.Tensor:
+    """``x @ W.T`` with FP32 accumulate on the tuned FlyDSL launch (``flydsl_gemm_applies``). ``out_dtype`` None: the
+    launch the shape has (BF16 out where it has both)."""
     from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16
 
-    out_dtype, launch = _flydsl_entry(x.shape[0], *weight.shape)
+    if out_dtype is None:
+        out_dtype = next(
+            d
+            for d in (torch.bfloat16, torch.float32)
+            if _flydsl_entry(x.shape[0], *weight.shape, d) is not None
+        )
+    launch = _flydsl_entry(x.shape[0], *weight.shape, out_dtype)
+    if "block_m" in launch:
+        from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm
+
+        return gemm_a16w16_tdm(x, weight.t(), **launch)
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 

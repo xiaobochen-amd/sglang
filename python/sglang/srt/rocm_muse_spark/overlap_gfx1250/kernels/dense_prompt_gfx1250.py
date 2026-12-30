@@ -371,7 +371,7 @@ def _held(wm: int, wn: int, kh: int, rb: int, cb: int, inputs: int) -> int:
 @functools.cache
 def plan(rows: int, columns: int, inputs: int) -> tuple[int, int, tuple]:
     best = None
-    for times, tiles in ((1, 2), (1, 4), (1, 8), (2, 8), (2, 16)):
+    for times, tiles in ((1, 2), (1, 4), (1, 8), (2, 8), (2, 16), (4, 16)):
         cols = columns * tiles // (GROUPS * times)
         each = -(-rows // (2 * tiles)) * 2
         if (tiles - 1) * each >= rows or cols < 64:

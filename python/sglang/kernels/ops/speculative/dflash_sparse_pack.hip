@@ -1,6 +1,6 @@
 // pack_shard_topk's contract in one launch on wave32 gfx12 (gfx1250): the exact top-W of each contiguous fp32
 // vocab-shard row on merge_shard_topk's order-preserving key, ties at the W-th key to the lowest columns, written as
-// [W float bits | W global ids] int32. One 1024-lane block per row; the row stays in registers.
+// [W float bits | W global ids + bit 31] int32. One 1024-lane block per row; the row stays in registers.
 //
 // 1. Each lane loads CPT consecutive columns (16-byte loads) and keeps its maximum key.
 // 2. Threshold: one 11-bit histogram pass over the lane maxima gives T0 = the lower edge of the digit holding the
@@ -22,7 +22,6 @@ namespace {
 constexpr int kThreads = 1024;  // _PACK_HIP_THREADS in dflash_sparse_verify.py
 constexpr int kWave = 32;
 constexpr int kWaves = kThreads / kWave;
-constexpr int kMaxCpt = 32;  // _PACK_HIP_MAX_CPT: columns per lane, so n_cols <= 32768
 constexpr int kBins = 2048;
 // Each lane of the scanning wave owns 64 consecutive bins; 4 pad words per 64 keep its 16-byte reads
 // at most 2-way bank conflicted.
@@ -89,11 +88,11 @@ __device__ void wave_select(int* hist, int k_rem, int lane, int* sel) {
   for (int i = 0; i < kLaneBins / 4; ++i) own[i] = make_int4(0, 0, 0, 0);
 }
 
-}  // namespace
-
 // logits [rows, n_cols] fp32 (rows 16-byte aligned, n_cols % 4 == 0), out [rows, 2 * w] int32; one block per row.
 // cpt = columns per lane (a multiple of 4, <= kMaxCpt) with ceil(n_cols / cpt) >= w lanes owning a column.
-extern "C" __global__ __launch_bounds__(kThreads) void dflash_sparse_pack_topk(
+// scale: the logit scale where the head left it to its reader, else 1.
+template <int kMaxCpt>
+__device__ __forceinline__ void pack_topk(
     const float* __restrict__ logits,
     int* __restrict__ out,
     int n_cols,
@@ -101,8 +100,7 @@ extern "C" __global__ __launch_bounds__(kThreads) void dflash_sparse_pack_topk(
     int col_offset,
     int w,
     int cpt,
-    int pad) {
-  (void)pad;
+    float scale) {
   __shared__ __attribute__((aligned(16))) int hist[kWave * kLaneStride];
   __shared__ int sel[4];
   __shared__ uint32_t wave_sums[kWaves];
@@ -121,10 +119,10 @@ extern "C" __global__ __launch_bounds__(kThreads) void dflash_sparse_pack_topk(
   for (int q = 0; q < kMaxCpt / 4; ++q) {
     if (4 * q < nv) {
       const float4 v = *reinterpret_cast<const float4*>(src + c0 + 4 * q);
-      u[4 * q + 0] = to_ukey(__float_as_uint(v.x));
-      u[4 * q + 1] = to_ukey(__float_as_uint(v.y));
-      u[4 * q + 2] = to_ukey(__float_as_uint(v.z));
-      u[4 * q + 3] = to_ukey(__float_as_uint(v.w));
+      u[4 * q + 0] = to_ukey(__float_as_uint(v.x * scale));
+      u[4 * q + 1] = to_ukey(__float_as_uint(v.y * scale));
+      u[4 * q + 2] = to_ukey(__float_as_uint(v.z * scale));
+      u[4 * q + 3] = to_ukey(__float_as_uint(v.w * scale));
       lane_max = max(lane_max, max(max(u[4 * q], u[4 * q + 1]), max(u[4 * q + 2], u[4 * q + 3])));
     } else {
       u[4 * q + 0] = u[4 * q + 1] = u[4 * q + 2] = u[4 * q + 3] = 0;
@@ -206,8 +204,20 @@ extern "C" __global__ __launch_bounds__(kThreads) void dflash_sparse_pack_topk(
       }
       if (slot >= 0) {
         dst[slot] = int(from_ukey(u[j]));
-        dst[w + slot] = c0 + j + col_offset;
+        dst[w + slot] = int(uint32_t(c0 + j + col_offset) | 0x80000000u);  // ID_TAG in dflash_sparse_verify.py
       }
     }
   }
 }
+
+}  // namespace
+
+// Columns per lane, _PACK_HIP_MAX_CPT: a shard of up to 32768 columns, or of up to 53248 (a 200K vocabulary on TP4).
+#define PACK_KERNEL(name, max_cpt)                                                                                 \
+  extern "C" __global__ __launch_bounds__(kThreads) void name(                                                     \
+      const float* __restrict__ logits, int* __restrict__ out, int n_cols, int row_stride, int col_offset, int w,  \
+      int cpt, float scale) {                                                                                      \
+    pack_topk<max_cpt>(logits, out, n_cols, row_stride, col_offset, w, cpt, scale);                                \
+  }
+PACK_KERNEL(dflash_sparse_pack_topk, 32)
+PACK_KERNEL(dflash_sparse_pack_topk_wide, 52)

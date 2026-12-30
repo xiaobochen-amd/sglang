@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 from functools import partial
 from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
@@ -118,6 +119,9 @@ if TYPE_CHECKING:
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
+
+# The TP slices of the draft's target-hidden projection gathered on Muse Spark's push plane.
+_MUSE_PUSH_GATHER = os.environ.get("SGLANG_MUSE_PUSH_GATHER", "0") == "1"
 
 
 def _logical_linear_weight_shape(
@@ -388,7 +392,9 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        reduce: bool = True,
     ) -> torch.Tensor:
+        """``reduce=False`` leaves this rank's part of the output for the caller to sum over the ranks."""
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
@@ -404,7 +410,7 @@ class DFlashAttention(nn.Module):
                     kwargs["sinks"] = self.attention_sink_bias
                 attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
                 attn_output = self.apply_attention_output(attn_output, hidden_states)
-                output, _ = self.o_proj(attn_output)
+                output, _ = self.o_proj(attn_output, skip_all_reduce=not reduce)
                 return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
@@ -465,7 +471,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(attn_output, skip_all_reduce=not reduce)
         return output
 
     def apply_attention_output(
@@ -1276,6 +1282,8 @@ class DFlashDraftModel(nn.Module):
         if self.use_hc:
             config = _hc_draft_config(config)
         self.config = config
+        # overlap_gfx1250.draft.DraftLayers, set by the worker when it is on: runs all layers of a decode step.
+        self.overlap_layers = None
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -1642,6 +1650,15 @@ class DFlashDraftModel(nn.Module):
             y = flydsl_gemm(target_hidden, shard)
         else:
             y = F.linear(target_hidden, shard)
+        if (
+            _MUSE_PUSH_GATHER and y.shape[0] <= 1024
+        ):  # a decode step's rows; a prefill keeps RCCL
+            from sglang.srt.rocm_muse_spark.sequence_parallel import push_all_gather
+
+            world, (m, n) = parallel.tp_size, y.shape
+            gathered = push_all_gather(parallel.tp_group, y.contiguous())
+            if gathered is not None:
+                return gathered.view(world, m, n).transpose(0, 1).reshape(m, world * n)
         return parallel.tp_group.all_gather(y, dim=-1)
 
     @torch.no_grad()
@@ -1681,6 +1698,17 @@ class DFlashDraftModel(nn.Module):
                 device=hidden_states.device,
             )
 
+        checked = None
+        if self.overlap_layers is not None and self.overlap_layers.serves(
+            hidden_states
+        ):
+            checked = self.overlap_layers(positions, hidden_states, forward_batch)
+            if not self.overlap_layers.checks():
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=self.output_adapter(checked),
+                )
+
         output_conv = None
         for layer in self.layers:
             hidden_states, residual, output_conv = layer(
@@ -1704,6 +1732,8 @@ class DFlashDraftModel(nn.Module):
                 )
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
+        if checked is not None:
+            self.overlap_layers.compare(checked, hidden_states)
 
         return LogitsProcessorOutput(
             next_token_logits=None,

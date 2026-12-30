@@ -17,7 +17,7 @@ from .hip import _check, _hip, _IpcHandle, compile_hip
 from .near_weights_gfx1250 import NEAR_WEIGHTS
 from .rocm_code_fetch_gfx1250 import CODE_FETCH
 from .rocm_placement_gfx1250 import PLACEMENT
-from .runtime import tag_set
+from .runtime import fill, tag_set
 from .window_attention_gfx1250 import _launcher
 
 HIDDEN = 8192
@@ -1769,4 +1769,4 @@ class Front:
         )
 
     def new_step(self) -> None:
-        self.parts.zero_()
+        fill(self.parts, 0)

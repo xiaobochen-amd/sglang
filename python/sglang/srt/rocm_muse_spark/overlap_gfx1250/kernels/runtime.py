@@ -4,6 +4,7 @@
 """What the kernels share: how they see SGLang's K and V pools, and the marks and tags in memory by which a kernel that
 runs beside the one before it knows which rows are there."""
 
+import contextlib
 import ctypes
 import functools
 import logging
@@ -191,5 +192,25 @@ def clear_tags() -> None:
         fill(words, 0)
 
 
+_later: list | None = None  # fills to make together (``fills_together``)
+
+
 def fill(x: torch.Tensor, value: int) -> None:
+    if _later is not None:
+        _later.append((x, value))
+        return
     x.view(torch.int32).fill_(value)
+
+
+@contextlib.contextmanager
+def fills_together(launch):
+    """``launch(regions)`` makes the fills of the block at its end."""
+    global _later
+    _later = []
+    try:
+        yield
+        regions = _later
+    finally:
+        _later = None
+    if regions:
+        launch(regions)

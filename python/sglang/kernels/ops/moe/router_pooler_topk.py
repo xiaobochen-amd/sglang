@@ -382,8 +382,10 @@ def pack_joint_router_pooler_weight(router, pooler):
 
 def joint_router_pooler_applies(x, packed) -> bool:
     """Rows the joint path serves: 8 / 16 / 24, and the widths with a split-K row-major launch (FP32 partials keep
-    the router's high + low halves exact)."""
+    the router's high + low halves exact); above 128 rows those with an FP32 FlyDSL launch."""
     m = x.shape[0]
+    if m > 128:
+        return flydsl_gemm_applies(x, packed, torch.float32)
     return m in (8, 16, 24) or (
         rowmajor_gemm_applies(x, packed)
         and rowmajor_gemm_partials_split(m, *packed.shape) > 1
@@ -398,7 +400,7 @@ def joint_router_pooler_topk(
     m, k = x.shape
     assert k == 8192 and packed.shape == (4608, 8192)
     if flydsl_gemm_applies(x, packed, torch.float32):
-        partial = flydsl_gemm(x, packed)[None]
+        partial = flydsl_gemm(x, packed, torch.float32)[None]
         sk = 1
     elif m not in (8, 16, 24) or (*packed.shape, _bm(m)) in TDM:
         partial = rowmajor_gemm_partials(x, packed)
