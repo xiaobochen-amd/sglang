@@ -1,5 +1,51 @@
 # Muse Spark Open on 4x MI455X (TP4 / EP4): the SGLang side
 
+## Serving on four cards
+
+One switch, `SGLANG_ROCM_MUSE_OVERLAP=1`, runs the whole step on kernels that overlap each other
+(`python/sglang/srt/rocm_muse_spark/overlap_gfx1250`): the target's layers, the check of the drafted tokens, the DFlash2
+draft and the launches between them. It needs nothing but this repository and an image with ROCm 10.1 or later: the
+kernels are built by the image's `hipcc` at the first start, which takes a few minutes longer, and kept in `/tmp`.
+
+```bash
+export SGLANG_ROCM_MUSE_OVERLAP=1 SGLANG_ROCM_MUSE_OVERLAP_PAIRED_KV=1
+python3 -m sglang.launch_server \
+  --model-path /models/Muse-Spark-Open-816B-A42B-Quark-MXFP4 \
+  --tensor-parallel-size 4 --expert-parallel-size 4 --attention-backend aiter \
+  --page-size 128 --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.88 --swa-full-tokens-ratio 0.2 \
+  --max-running-requests 64 --cuda-graph-max-bs-decode 64 --cuda-graph-backend-prefill disabled \
+  --chunked-prefill-size 8192 --max-prefill-tokens 8192 --prefill-decode-interval 24 \
+  --speculative-algorithm DFLASH --speculative-draft-model-path /models/Muse-Spark-Open-DFlash2 \
+  --speculative-draft-attention-backend triton --speculative-num-draft-tokens 8 --speculative-draft-window-size 2048 \
+  --reasoning-parser muse --tool-call-parser muse
+```
+
+Two settings differ by the number of sessions:
+
+| | 1 to 32 sessions | 64 sessions |
+| --- | --- | --- |
+| `SGLANG_ROCM_MUSE_OVERLAP_EXPERT_COPIES` | 32: a step's experts are dealt out evenly, 51 GB a card | 0: that memory goes to the KV cache |
+| `--prefill-decode-interval` | 24 | 8 |
+
+| Switch | What | Default |
+| --- | --- | --- |
+| `SGLANG_ROCM_MUSE_OVERLAP` | the overlapping kernels | 0 |
+| `SGLANG_ROCM_MUSE_OVERLAP_PAIRED_KV` | K and V of a token side by side in the inner layers: faster attention. Not with a storage backend for the cache or a PD peer, which read the pools as SGLang lays them out | 0 |
+| `SGLANG_ROCM_MUSE_OVERLAP_EXPERT_COPIES` | experts of each card that lie on the next one too, 0 or 32 | 32 with `--max-running-requests` of 32 or less, else 0 |
+| `SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS` | rows of a prefill step on these kernels, 8192 or 16384 (with `--chunked-prefill-size 16384`) | 8192 |
+| `SGLANG_ROCM_MUSE_OVERLAP_HIPCC` | another compiler | `hipcc` |
+| `SGLANG_ROCM_MUSE_OVERLAP_CHECK` | for development: every layer beside SGLang's own, with the difference in the log | 0 |
+
+Precision: dense matrices, queries, keys and values in 8 bits, the experts' inputs in MXFP4 as the checkpoint prescribes,
+sums, router and logits in FP32, the draft and both heads in BF16. The start is refused, with the reason, for a model or a
+setting the kernels are not made for. Weight updates and weight export are not supported while the switch is on.
+
+A kernel here may start before the one in front of it has ended, and then waits for its rows. The rule for changes: a
+workgroup waits for older launches and for the other cards only, never for a workgroup of its own launch that may not have
+started (`kernels/claims_gfx1250.py` says how the experts' launch does without it).
+
+The rest of this file is about the older build with the sgl-amd-mono monokernels and about TP8.
+
 ## Current best TEP8 c=1 configuration (2026-12-26)
 
 This branch contains the SGLang side of the best measured TEP8 c=1 configuration (TP 8 + EP 8 on 2 nodes x 4 MI455X, one
@@ -8,7 +54,7 @@ before the merge, on `mi455x/tp4-serving` 310bd22370 over SGLang `afeee9ccff`. T
 the bench commands and the result are in the sgl-amd-mono fork, branch `mi455x/tp4-mono`, directory
 `scripts/muse_tp8/repro/c1_best_1226/` (README.md there). The sections below describe the earlier TP4 build.
 
-## TP4 build
+## The older TP4 build
 
 The commits below come from `mi455x/tp4-serving` of JohnQin-llm/sglang-amd, now merged here, so that repository is no
 longer needed. Together with the sgl-amd-mono monokernels they serve Muse Spark Open 816B (Quark MXFP4) with the DFlash2
@@ -79,9 +125,6 @@ numerics against stock SGLang.
 | `SGLANG_MUSE_NO_DEAD_EVENTS` | no GPU event records that nothing waits on | bitwise |
 | `SGLANG_MUSE_ONE_GATHER`, `_ONE_GATHER_MERGE` | argmax rows and the draft fc slice in one all-gather | draft only. Off where the draft instance replaces its fc projection, as the sgl-amd-mono draft kernels do at TP4 (every `launch.sh` point), so under the launch scripts it has no effect; elsewhere bitwise against SGLang's own fc projection |
 | `SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY`, `SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS`, `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH` | existing SGLang options | bitwise |
-| `SGLANG_PF_EXTEND_PAGED_FLY` | full-layer FP8 extend over a cached prefix on the FlyDSL varlen kernel (Muse P numerics: P biased by 2^8, rescale threshold 0) after a per-layer gather of each request's keys; extends of 256+ new tokens with 8192+ keys in the longest sequence | prefill only; not bitwise against the Triton extend, the same error against float64 |
-| `SGLANG_PF_EXTEND_SPLIT_KV`, `_SPLIT_KV_F32` | split-KV for short extends over long prefixes (prefix segments as extra non-causal batches), partials merged by LSE in FP32 | prefill only; relative L2 error against float64 0.17 %, as the unsplit kernel (BF16 partials, `_F32=0`: about 0.24 %) |
-| `SGLANG_PF_ULYSSES_FP8` | Ulysses QKV + gate / O prefill projections on FP8 copies (per-row activations, per-channel weights) on aiter's WMMA preshuffle a8w8 GEMM | prefill only; FP8 rounding of these projections, as MI355X's prefill dense FP8 recipe; decode / verify unchanged |
 | `SGLANG_ROCM_MUSE_ULYSSES_PIPELINE` | existing option (default 1): the Ulysses all-to-alls in row chunks overlapped with the projections | - |
 | `SGLANG_LOG_CHAT_PROMPT_ENCODE` | one WARNING-level log line a chat request with its prompt render and encode time | logging only |
 | `SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP` | A8W4 MoE prefill variants built at load | startup only |
@@ -112,9 +155,6 @@ Code defaults that differ from 0 / unset:
 - `SGLANG_ROCM_MUSE_GFX1250_MOE_WARMUP`: a row list; `0` disables it.
 - `SGLANG_MUSE_DRAFT_ATTN_MAX_BS=2`.
 - `SGLANG_MUSE_VERIFY_SPLITS_MAX_SEQS=1`.
-- `SGLANG_PF_EXTEND_SPLIT_KV_F32=1` (FP32 split partials, with `SGLANG_PF_EXTEND_SPLIT_KV=1`).
-- `SGLANG_PF_EXTEND_WARMUP=1`: with the paged FlyDSL extend on, its launches compile at init instead of in the
-  first long prefill. Startup only.
 - `SGLANG_ENABLE_STICKY_PROMPT_ENCODE=1`: with several tokenizer workers, a long chat prompt is encoded in the
   worker its conversation picks; any failure encodes locally. The token ids do not depend on the worker.
 
@@ -127,8 +167,6 @@ Code defaults that differ from 0 / unset:
   full layers from about 16K tokens).
 - `SGLANG_MUSE_FP8_JOINT_GFX1250`: the FP8 joint router / pooler at up to 16 rows. It changes numerics.
 - `SGLANG_MUSE_SHARDED_PROJ_EXACT=1`: test mode.
-- `SGLANG_MUSE_OPLOG`, `SGLANG_PF_KV_DUMP`: debug only (a per-rank log of two decode steps' eager ops; one
-  extend's FP8 K / V cache rows).
 
 ## Limits
 

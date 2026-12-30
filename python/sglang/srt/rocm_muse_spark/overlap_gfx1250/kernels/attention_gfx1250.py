@@ -12,7 +12,17 @@ import torch
 
 from . import attention_long_gfx1250 as long_context
 from . import attention_window_gfx1250 as windows
-from .runtime import MAX_ROWS, DecodeBatch, Rows, fill, init_logger
+from .runtime import (
+    KV_FORM,
+    MAX_ROWS,
+    SPLIT,
+    DecodeBatch,
+    Rows,
+    Turns,
+    fill,
+    init_logger,
+    starts_early,
+)
 
 logger = init_logger(__name__)
 
@@ -33,45 +43,47 @@ def _parts(device: torch.device) -> torch.Tensor:
     return parts
 
 
+def serves_factors(k_scale: float, scaling: float) -> bool:
+    """Whether queries in FP8 and scores as powers of two hold with this scale of the cached keys and this one of the scores."""
+    by_two = scaling * 1.4426950408889634
+    return 0.5 <= k_scale * by_two <= 32 and by_two <= 1.25
+
+
 class DecodeAttention:
     """Attention of a decode step."""
 
     def __init__(self, device: torch.device) -> None:
-        windows._functions(device.index)
         self._long = long_context.blocker(device) is None
-        if self._long:
-            long_context._functions(device.index)
+        for form in {SPLIT, KV_FORM}:  # the outer layers' cache is SPLIT in any case
+            windows._functions(device.index, form)
+            if self._long:
+                long_context._functions(device.index, form)
         self._ones = [
             torch.full(
                 (2, MAX_ROWS * 32 * bytes_ // 4), -1, dtype=torch.int32, device=device
             )
             for bytes_ in (2 * _HEAD_DIM, _HEAD_DIM + _HEAD_DIM // 32)
         ]
+        self._few = Turns(device, 32 * (_HEAD_DIM + _HEAD_DIM // 32))
+        _parts(device)  # made here, not between the launches of the first step
         self._uses = [0, 0]
         self._marks = self._windows = self._long_beside = True
         size = max(windows.PLAN_BYTES, long_context.PLAN_BYTES)
         self._plans = torch.zeros(6, size, dtype=torch.uint8, device=device)
         self._planned: dict[tuple, int] = {}
 
-    def refuse_factors(self, scales: list[tuple[float, float]]) -> None:
-        factors = [k * s * 1.4426950408889634 for k, s in scales]
-        most = max(s for _, s in scales) * 1.4426950408889634
-        fits = 0.5 <= min(factors) and max(factors) <= 32 and most <= 1.25
-        if (self._long or self._windows) and not fits:
-            logger.warning(
-                "Muse attention: score factors %g to %g, scores times %g: BF16 queries",
-                *(min(factors), max(factors), most),
-            )
-            self._long = self._windows = False
-
     def new_step(self) -> None:
-        if self._marks:
+        self._few.new_step()
+        if self._marks and not starts_early():
             for both in self._ones:
                 fill(both, -1)
         self._uses = [0, 0]
         self._planned.clear()
 
     def _output(self, rows: int, in_codes: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        if starts_early():
+            assert in_codes
+            return tuple(t.view(torch.int32) for t in self._few.next())
         size = rows * 32 * (_HEAD_DIM + _HEAD_DIM // 32 if in_codes else 2 * _HEAD_DIM)
         both, mine = self._ones[in_codes][:, : size // 4], self._uses[in_codes] % 2
         self._uses[in_codes] += 1
@@ -83,9 +95,19 @@ class DecodeAttention:
         serves |= self._long and not window and rope is None
         return serves and windows.plan_blocker(cache) is None
 
+    def plan_ahead(self, attentions, positions, batches: list[DecodeBatch]) -> None:
+        """The step's plans beside its first launch: ``batches``, with their cache, of the layers ``attentions``."""
+        for attention, batch in zip(attentions, batches):
+            if self._plans_for(attention, batch.kv_cache):
+                self._plan(attention, positions, batch, beside=True)
+        logger.info_once(
+            "Muse attention: %d plans beside the first launch", len(self._planned)
+        )
+
     def _plan(self, attention, positions, batch: DecodeBatch, beside=False):
         tensors = batch.block_table, batch.seq_lens, batch.starts, batch.slots
-        key = bool(attention.attn.sliding_window), *(t.data_ptr() for t in tensors)
+        kind = bool(attention.attn.sliding_window), batch.kv_cache.form
+        key = *kind, *(t.data_ptr() for t in tensors)
         if (at := self._planned.get(key)) is not None:
             return self._plans[at], False
         if (at := len(self._planned)) == self._plans.shape[0]:

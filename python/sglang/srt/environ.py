@@ -2737,9 +2737,6 @@ class Envs:
     # gfx1250: full-layer FP8 extends of any cached prefix on that kernel's paged layout; off keeps the Triton kernel.
     # Needs an aiter with the paged FMHA managers (#7553).
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED = EnvBool(False)
-    # gfx1250: that paged kernel writes the attention weights as BF8 bytes straight from the scores, with no exp and no
-    # convert. Fewer instructions per key; each weight is rounded to 2 mantissa bits, was 3.
-    SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P = EnvBool(False)
     # gfx1250, with SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED: the sliding layers' FP8 extends on that kernel too.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_SWA = EnvBool(False)
     # Spec-v2 decode without the per-step seq_lens_cpu D2H (the aiter Muse verify path reads GPU lengths only).
@@ -2790,17 +2787,22 @@ class Envs:
     # products, another K summation order. Set to 0 to keep the previous launches.
     SGLANG_ROCM_MUSE_DENSE_TDM = EnvBool(True)
     # gfx1250, TP4 / EP4 with DFLASH: the layers between the first and the last one on kernels that overlap each other
-    # (rocm_muse_spark/overlap_gfx1250, which says what it needs and what it changes).
+    # (rocm_muse_spark/overlap_gfx1250, which says what it needs and what it changes), and with them the draft, the check of its
+    # tokens and the launches between the graphs. What such a kernel does not take goes to SGLang's kernels, with the reason in
+    # the log.
     SGLANG_ROCM_MUSE_OVERLAP = EnvBool(False)
     # K and V of a token side by side in these layers' pools: faster whole-context attention, but the pools no longer
     # hold what the stock kernels, a storage backend or a PD peer expect.
     SGLANG_ROCM_MUSE_OVERLAP_PAIRED_KV = EnvBool(False)
+    # Experts of each GPU that lie on the next one too, 0 or 32 (51 GB a GPU), so that a step's experts can be dealt out evenly.
+    # Not set: 32 with --max-running-requests of 32 or less, else 0.
+    SGLANG_ROCM_MUSE_OVERLAP_EXPERT_COPIES = EnvInt(None)
     # For development: run the stock layers too, go on with their results and log each layer's difference.
     SGLANG_ROCM_MUSE_OVERLAP_CHECK = EnvBool(False)
+    # Rows of a prefill step on these kernels at most: 8192, or 16384 with --chunked-prefill-size 16384.
     SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS = EnvInt(8192)
-    # The hipcc (HIP 7.18 or later) that builds these kernels, and a directory of prebuilt ones that is looked up first.
+    # The hipcc (ROCm 10.1 / HIP 7.16 or later) that builds these kernels.
     SGLANG_ROCM_MUSE_OVERLAP_HIPCC = EnvStr("hipcc")
-    SGLANG_ROCM_MUSE_OVERLAP_CODE_DIR = EnvStr("")
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)
@@ -3195,6 +3197,34 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT": _DeprecatedEnv(
         note="A unified-memory page move waits for its transfers' own timeouts; "
         "it has no deadline of its own."
+    ),
+    # Muse Spark on gfx1250: a second route for the same extends and projections.
+    **{
+        name: _DeprecatedEnv(
+            note="The extend that gathered a request's keys first was removed; "
+            "SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_PAGED=1 runs full-layer extends "
+            "over a cached prefix on the same kernel without the gather."
+        )
+        for name in (
+            "SGLANG_PF_EXTEND_PAGED_FLY",
+            "SGLANG_PF_EXTEND_PAGED_FLY_MIN_Q",
+            "SGLANG_PF_EXTEND_PAGED_FLY_MIN_KV",
+            "SGLANG_PF_EXTEND_SPLIT_KV",
+            "SGLANG_PF_EXTEND_SPLIT_KV_F32",
+            "SGLANG_PF_EXTEND_WARMUP",
+        )
+    },
+    "SGLANG_PF_ULYSSES_FP8": _DeprecatedEnv(
+        note="It has no effect; SGLANG_ROCM_MUSE_GFX1250_PREFILL_DENSE_FP8=1 runs "
+        "these projections, the pooler and the unpooler on FP8 copies."
+    ),
+    "SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY_BF8_P": _DeprecatedEnv(
+        note="It has no effect: the paged extend kernel keeps its attention weights "
+        "in FP8 (E4M3)."
+    ),
+    "SGLANG_PF_KV_DUMP": _DeprecatedEnv(
+        note="The debug dump of an extend's cache rows was removed; it has no "
+        "replacement."
     ),
 }
 

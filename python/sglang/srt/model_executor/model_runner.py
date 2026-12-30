@@ -261,6 +261,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGr
 from sglang.srt.observability.profile_utils import build_step_span_name
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    STEP_STREAM_NAME,
     assert_published,
     get_context,
     get_device,
@@ -276,6 +277,7 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
     remote_instance_transfer_engine_enabled,
     set_global_dwdp_manager,
+    set_stream,
 )
 from sglang.srt.sampling.sampling_observer import SamplingObserver
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
@@ -604,6 +606,9 @@ class ModelRunner:
         self.forward_stream = torch.get_device_module(self.device).Stream(
             priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
         )
+
+        if get_schedule().launches_before_result and not self.is_draft_worker:
+            set_stream(STEP_STREAM_NAME, self.forward_stream)
 
         # Read-done mailbox: the scheduler's WAR barrier reads it from the runner
         # its worker names, and treats None as the coarse whole-forward fence.

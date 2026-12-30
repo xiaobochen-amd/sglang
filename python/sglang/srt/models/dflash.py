@@ -392,9 +392,7 @@ class DFlashAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
-        reduce: bool = True,
     ) -> torch.Tensor:
-        """``reduce=False`` leaves this rank's part of the output for the caller to sum over the ranks."""
         if _is_npu:
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
@@ -410,7 +408,7 @@ class DFlashAttention(nn.Module):
                     kwargs["sinks"] = self.attention_sink_bias
                 attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
                 attn_output = self.apply_attention_output(attn_output, hidden_states)
-                output, _ = self.o_proj(attn_output, skip_all_reduce=not reduce)
+                output, _ = self.o_proj(attn_output)
                 return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
@@ -471,7 +469,7 @@ class DFlashAttention(nn.Module):
                 q, k, v, forward_batch, sinks=self.attention_sink_bias, **kwargs
             )
         attn_output = self.apply_attention_output(attn_output, hidden_states)
-        output, _ = self.o_proj(attn_output, skip_all_reduce=not reduce)
+        output, _ = self.o_proj(attn_output)
         return output
 
     def apply_attention_output(
@@ -1274,6 +1272,8 @@ class DFlashDraftModel(nn.Module):
     token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
+    # SGLANG_ROCM_MUSE_OVERLAP: the layers on overlapping kernels (rocm_muse_spark/overlap_gfx1250/draft.py), set by the worker.
+    overlap = None
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1282,8 +1282,6 @@ class DFlashDraftModel(nn.Module):
         if self.use_hc:
             config = _hc_draft_config(config)
         self.config = config
-        # overlap_gfx1250.draft.DraftLayers, set by the worker when it is on: runs all layers of a decode step.
-        self.overlap_layers = None
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -1686,6 +1684,15 @@ class DFlashDraftModel(nn.Module):
         hidden_states = self.input_adapter(
             input_embeds if dt is None else input_embeds.to(dt)
         )
+        overlap, beside = self.overlap, None
+        if overlap is not None and overlap.serves(hidden_states, forward_batch):
+            if not overlap.check:
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=overlap(hidden_states, positions, forward_batch),
+                )
+            if not torch.cuda.is_current_stream_capturing():
+                beside = overlap(hidden_states, positions, forward_batch).clone()
         if self.use_hc:
             hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
@@ -1697,17 +1704,6 @@ class DFlashDraftModel(nn.Module):
                 dtype=torch.float32,
                 device=hidden_states.device,
             )
-
-        checked = None
-        if self.overlap_layers is not None and self.overlap_layers.serves(
-            hidden_states
-        ):
-            checked = self.overlap_layers(positions, hidden_states, forward_batch)
-            if not self.overlap_layers.checks():
-                return LogitsProcessorOutput(
-                    next_token_logits=None,
-                    hidden_states=self.output_adapter(checked),
-                )
 
         output_conv = None
         for layer in self.layers:
@@ -1732,9 +1728,9 @@ class DFlashDraftModel(nn.Module):
                 )
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
-        if checked is not None:
-            self.overlap_layers.compare(checked, hidden_states)
 
+        if beside is not None:
+            overlap.compare(beside, hidden_states)
         return LogitsProcessorOutput(
             next_token_logits=None,
             hidden_states=self.output_adapter(hidden_states),

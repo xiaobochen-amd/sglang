@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Union
 import msgspec
 import torch
 
-from sglang.kernels.ops.memory.host_words import MAX_WORDS
+from sglang.kernels.ops.memory.host_words import MOST_WORDS
 from sglang.kernels.ops.memory.host_words import RING as _host_words
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.environ import envs
@@ -431,8 +431,8 @@ class GenerationBatchResult:
             ):
                 if (
                     GLUE_HOST
-                    and nb == 1
-                    and region.numel() == n_tok + 1 <= MAX_WORDS
+                    and n_tok + nb <= MOST_WORDS
+                    and region.numel() == n_tok + (nb + 1) // 2
                     and self._copies_tokens_only(return_logprob, return_hidden_states)
                 ):
                     # (no copy, no event: ``copy_done`` polls the words)

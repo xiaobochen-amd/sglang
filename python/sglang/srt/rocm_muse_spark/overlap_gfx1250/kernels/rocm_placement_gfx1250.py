@@ -6,6 +6,8 @@ of the L2. The first chiplet is read once, before the first kernel is built."""
 
 import torch
 
+from sglang.srt.runtime_context import step_stream
+
 from .runtime import init_logger
 
 logger = init_logger(__name__)
@@ -44,7 +46,12 @@ def _measure() -> int:
 
     groups = 256
     out = torch.full((groups,), -1, dtype=torch.int32, device="cuda")
-    launch_kernel(load_kernel(_PROBE, "chiplets"), "<Q", (out.data_ptr(),), groups, 32)
+    probe = load_kernel(_PROBE, "chiplets")
+    torch.cuda.synchronize()
+    # sglang: the first chiplet belongs to the hardware queue, so on the steps' stream
+    with torch.cuda.stream(step_stream()):
+        launch_kernel(probe, "<Q", (out.data_ptr(),), groups, 32)
+    torch.cuda.synchronize()
     seen = out.cpu()
     if int(seen.min()) < 0:
         raise RuntimeError("The workgroups' chiplets could not be read")

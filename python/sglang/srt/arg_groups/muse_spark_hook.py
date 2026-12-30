@@ -11,6 +11,7 @@ from sglang.srt.connector import ConnectorType, parse_connector_type
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_config
 from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.aiter import turn_on_aiter_by_default
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,20 @@ MUSE_SPARK_ENV_DEFAULTS = (
 # Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
 # see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
 MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
+
+# gfx1250 with SGLANG_ROCM_MUSE_OVERLAP; these go before MUSE_SPARK_ENV_DEFAULTS.
+MUSE_SPARK_OVERLAP_ENV_DEFAULTS = (
+    # A prompt keeps the sliding-window slots of its last window only. With those of the whole prompt kept, nine prompts of 1.16M
+    # tokens together filled the window pool (--swa-full-tokens-ratio 0.2): the older ones lost their window, a prefix without
+    # it is not reused, and five of the nine were prefilled again.
+    (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, True),
+    # The target's LM head at 17 to 256 rows, in front of the overlapping kernels' check, on a launch with one tile a compute unit.
+    (envs.SGLANG_ROCM_MUSE_GFX1250_TP4_HEAD_MLP_GEMM, True),
+    # A verify graph's inputs in fewer launches (see also utils/muse_glue.py).
+    (envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),
+    (envs.SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS, True),
+    (envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY, True),
+)
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
@@ -79,9 +94,15 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
             "is enabled: the Muse Spark Hopper kernels are not batch-invariant."
         )
     sm90 = get_platform().is_sm90 and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
+    overlap = envs.SGLANG_ROCM_MUSE_OVERLAP.get()
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS + (
-        MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ()
+    # The layers of a prefill that are not on the overlapping kernels run on aiter's.
+    if overlap and turn_on_aiter_by_default():
+        applied.append("SGLANG_USE_AITER=True")
+    for field, value in (
+        (MUSE_SPARK_OVERLAP_ENV_DEFAULTS if overlap else ())
+        + MUSE_SPARK_ENV_DEFAULTS
+        + (MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ())
     ):
         if not field.is_set():
             field.set(value)
@@ -156,6 +177,12 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
                 and cfg.speculative_dflash_block_size is None
             ):
                 defaults["speculative_num_draft_tokens"] = 8
+            if (
+                envs.SGLANG_ROCM_MUSE_OVERLAP.get()
+                and cfg.speculative_draft_kv_cache_dtype is None
+            ):
+                # The draft's overlapping kernels read BF16 keys and values (twice the memory of FP8 ones).
+                defaults["speculative_draft_kv_cache_dtype"] = "bf16"
     if defaults:
         declare_resolution(server_args, "muse_spark_launch_defaults", **defaults)
         logger.info("Muse Spark launch defaults: %s", defaults)

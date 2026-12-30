@@ -177,6 +177,30 @@ def handle_amd_specifics(server_args: Any):
         hip = current_arch().hip
         if hip is not None and hip.gcn_arch == "gfx1250":
             os.environ.setdefault("AITER_FORCE_A8W4", "1")
+            # The chiplet that runs a launch's first workgroup belongs to the hardware
+            # queue. Kernels are built for one such chiplet (near memory, near half of
+            # the L2), so a stream has to keep its queue; HIP reads this in every worker.
+            os.environ.setdefault("DEBUG_HIP_DYNAMIC_QUEUES", "0")
+            logger.info(
+                "gfx1250: DEBUG_HIP_DYNAMIC_QUEUES=%s",
+                os.environ["DEBUG_HIP_DYNAMIC_QUEUES"],
+            )
+            if envs.SGLANG_ROCM_MUSE_OVERLAP.get():
+                # By default the ROCm runtime keeps its host memory (signals, kernel
+                # arguments, queues, pinned buffers) in pages of the process that it
+                # registers with the driver. When the host moves such a page (NUMA
+                # balancing, compaction), the driver stops every GPU queue of the
+                # process until the page is registered anew: with pages moved on
+                # purpose the queues stood still for a good part of a run, and never
+                # with 0. The price of 0: this memory comes from the driver's pool
+                # (mem_info_gtt_total), which all processes of the host share, and
+                # HiCache's host pools with it. The runtime reads the variable when
+                # it starts, so it has to be there before the workers are.
+                os.environ.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+                logger.info(
+                    "gfx1250: HSA_USERPTR_FOR_PAGED_MEM=%s",
+                    os.environ["HSA_USERPTR_FOR_PAGED_MEM"],
+                )
 
 
 def handle_nccl_pre_warm(server_args: Any):

@@ -90,9 +90,7 @@ void dense_arrival(const char *x, const char *xs, const char *w, const char *ws,
     li4 *scales_to = mine + q * PITCH + CODES + h, *codes_at = mine + q * PITCH + h;
     const __attribute__((address_space(3))) int *scales_at = (const __attribute__((address_space(3))) int *)(mine + q * PITCH + CODES);
     const char *word_at = xs + (size_t)min(l, rows - 1) * (K / 32) + group % 64 * 4;
-    lf4 *sums_to = (lf4 *)&sums[wv][0][q][h * 2], *parts_at = (lf4 *)&sums[0][0][t / PIECES % ROWS][t % PIECES];
-    gi2 *out = (gi2 *)(y + (size_t)(t / PIECES) * (columns * 2) + (group * PIECES + t % PIECES) * 8);
-    asm volatile("" : "+v"(scales_from), "+v"(scales_to), "+v"(codes_at), "+v"(scales_at), "+v"(word_at), "+v"(sums_to), "+v"(parts_at), "+v"(out));
+    asm volatile("" : "+v"(scales_from), "+v"(scales_to), "+v"(codes_at), "+v"(scales_at), "+v"(word_at));
     unsigned loads = __builtin_amdgcn_ballot_w32(q < rows), stores = __builtin_amdgcn_ballot_w32(t / PIECES < rows && in_columns(t));
     unsigned real_rows = __builtin_amdgcn_ballot_w32(t / PIECES < there);
     const unsigned long long a = (unsigned long long)(x + wv * KW);
@@ -125,6 +123,7 @@ void dense_arrival(const char *x, const char *xs, const char *w, const char *ws,
         if (s + AHEAD < STEPS) take(s + AHEAD);
         __builtin_amdgcn_sched_barrier(0);
       }
+      lf4 *const sums_to = (lf4 *)&sums[wv][0][q][h * 2];
       UNROLL for (int c = 0; c < CT; c++) {
         sums_to[c * 4] = f4{acc[c][0], acc[c][1], acc[c][2], acc[c][3]};
         sums_to[c * 4 + 1] = f4{acc[c][4], acc[c][5], acc[c][6], acc[c][7]};
@@ -142,6 +141,9 @@ void dense_arrival(const char *x, const char *xs, const char *w, const char *ws,
     asm volatile("s_wait_dscnt 0x0" : : : "memory");
     group_barrier();
     if (__builtin_amdgcn_inverse_ballot_w32(stores)) {
+      const int me = wv * 32 + (int)__builtin_amdgcn_mbcnt_lo(~0u, 0);
+      const lf4 *const parts_at = (lf4 *)&sums[0][0][me / PIECES % ROWS][me % PIECES];
+      gi2 *const out = (gi2 *)(y + (size_t)(me / PIECES) * (columns * 2) + (group * PIECES + me % PIECES) * 8);
       f4 v[WAVES];
       UNROLL for (int i = 0; i < WAVES; i++) v[i] = parts_at[i * (HELD * ROWS * PIECES)];
       const f4 s = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));

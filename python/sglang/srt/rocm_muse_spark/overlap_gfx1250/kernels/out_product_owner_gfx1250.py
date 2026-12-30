@@ -105,15 +105,18 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
   const int r = wv * EACH + h;
   lf4 *parts_at = (lf4 *)&room[room_of(wv % 2 * 4, 0) + r * SP + q * 2], *others_at = (lf4 *)&room[room_of(4 - wv % 2 * 4, 0) + r * SP + q * 2];
   const unsigned long low = box[(wv * EACH) & 3], high = box[(wv * EACH + 1) & 3];
-  unsigned long to = (h ? high : low) + (size_t)((lo + r) / 4 * 4 + p.me) * ROWB + group * (COLUMNS * 2) + q * 16;
+  // The row's place at its owner. Made at each store: an address held for the asm below would lie in the low registers.
+  const auto place = [&](int row) __attribute__((always_inline)) {
+    const int l = __builtin_amdgcn_mbcnt_lo(~0u, 0);
+    return (l / 16 ? high : low) + (size_t)(row / 4 * 4 + p.me) * ROWB + group * (COLUMNS * 2) + l % 16 * 16;
+  };
   unsigned first_codes = (lo + h) * K + q * 16, first_scales = (lo + q) * (K / 32);
-  asm volatile("" : "+v"(to));
   Deadline wait;
   if (p.marks && real > lo) {
     if (!wv) {
       const char *line = p.x + (size_t)(lo + group % (real - lo)) * K + group / (real - lo) % (K / 512) * 512 + l * 16;
       LOOP for (;;) {
-        const u4 v = __builtin_bit_cast(u4, __builtin_amdgcn_cooperative_atomic_load_8x16B((gi4 *)line, __ATOMIC_RELAXED, "agent"));
+        const u4 v = load_four(line);
         if (!__ballot(max(max(v.x, v.y), max(v.z, v.w)) == MARK)) break;
         wait.check();
       }
@@ -123,14 +126,13 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
   const auto read = [&](f4 (&s)[2][NW], int i) __attribute__((always_inline)) {
     UNROLL for (int u = 0; u < NW; u++) UNROLL for (int e = 0; e < 2; e++) s[e][u] = (u < 4 ? parts_at : others_at)[i * NEXT + u % 4 * TILE + e];
   };
-  const auto finish = [&](f4 (&s)[2][NW], int row, unsigned long at) __attribute__((always_inline)) {
+  const auto finish = [&](f4 (&s)[2][NW], int row) __attribute__((always_inline)) {
     UNROLL for (int m = NW / 2; m; m >>= 1) UNROLL for (int e = 0; e < 2; e++) UNROLL for (int j = 0; j < m; j++) s[e][j] = s[e][2 * j] + s[e][2 * j + 1];
     const unsigned limit = row < real ? ~1u : 0;
     const u4 v{min(pack(s[0][0].x, s[0][0].y), limit), min(pack(s[0][0].z, s[0][0].w), limit), min(pack(s[1][0].x, s[1][0].y), limit), min(pack(s[1][0].z, s[1][0].w), limit)};
     DELAY
-    if (row < hi) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" : : "v"(at), "v"(v) : "memory");
+    if (row < hi) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" : : "v"(place(row)), "v"(v) : "memory");
   };
-  constexpr size_t NEXT_TILE = (size_t)16 * ROWB;
   const auto load = [&](int at, int first, unsigned codes, unsigned scale, li4 *into, li2x *scales_into) __attribute__((always_inline)) {
     if (first + 16 <= p.rows) {
       UNROLL for (int e = 0; e < 8; e++) __builtin_amdgcn_global_load_async_to_lds_b128((gi4 *)(slice + codes + e * 2 * K), into + at * NEXT + 2 * e * PITCH, 0, 8);
@@ -138,10 +140,10 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
       UNROLL for (int e = 0; e < 8; e++) __builtin_amdgcn_global_load_async_to_lds_b128((gi4 *)(slice + min(codes + e * 2 * K, (unsigned)most * K + codes % K)), into + at * NEXT + 2 * e * PITCH, 0, 8);
       scale = min(scale, (unsigned)most * (K / 32));
     }
-    if (threadIdx.x % 32 < 16) __builtin_amdgcn_global_load_async_to_lds_b64((gi2x *)(scales + scale), scales_into + at * NEXT * 2, 0, 8);
+    if (__builtin_amdgcn_mbcnt_lo(~0u, 0) < 16) __builtin_amdgcn_global_load_async_to_lds_b64((gi2x *)(scales + scale), scales_into + at * NEXT * 2, 0, 8);
   };
   const auto load_again = [&](int at, int first) __attribute__((always_inline)) {
-    int l = threadIdx.x % 32;
+    int l = __builtin_amdgcn_mbcnt_lo(~0u, 0);
     asm volatile("" : "+v"(l));
     const int q = l % 16, h = l / 16;
     load(at, first, (first + h) * K + q * 16, (first + q) * (K / 32), (li4 *)&mine[h * PITCH + q], (li2x *)&mine[16 * PITCH] + q);
@@ -200,7 +202,7 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
         read(s, i - 1);
         asm volatile("s_wait_dscnt 0x0" : : : "memory");
         __builtin_amdgcn_s_barrier_signal(-1);
-        finish(s, r0 + (i - 1) * 16 + r, to), to += NEXT_TILE;
+        finish(s, r0 + (i - 1) * 16 + r);
       } else {
         asm volatile("s_wait_dscnt 0x0" : : : "memory");
         __builtin_amdgcn_s_barrier_signal(-1);
@@ -211,11 +213,10 @@ extern "C" __global__ __launch_bounds__(NW * 32) __attribute__((amdgpu_num_vgpr(
       asm volatile("" : : : "memory");
       f4 s[2][NW];
       read(s, n - 1);
-      finish(s, r0 + (n - 1) * 16 + r, to), to += NEXT_TILE;
+      finish(s, r0 + (n - 1) * 16 + r);
     }
     LOOP for (int i = n; i < TILES; i++) {
-      if (r0 + i * 16 + r < hi) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" : : "v"(to), "v"(u4{0, 0, 0, 0}) : "memory");
-      to += NEXT_TILE;
+      if (r0 + i * 16 + r < hi) asm volatile("global_store_b128 %0, %1, off scope:SCOPE_SYS" : : "v"(place(r0 + i * 16 + r)), "v"(u4{0, 0, 0, 0}) : "memory");
     }
     r0 += TILES * 16;
     if (r0 >= hi) break;

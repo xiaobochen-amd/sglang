@@ -29,6 +29,14 @@ def use_aiter() -> bool:
     return get_platform().is_hip and envs.SGLANG_USE_AITER.get()
 
 
+def turn_on_aiter_by_default() -> bool:
+    """AITER kernels on unless SGLANG_USE_AITER says otherwise; whether this changed it."""
+    if envs.SGLANG_USE_AITER.is_set():
+        return False
+    envs.SGLANG_USE_AITER.set(True)
+    return True
+
+
 def use_aiter_gfx95() -> bool:
     return use_aiter() and get_platform().is_gfx95
 

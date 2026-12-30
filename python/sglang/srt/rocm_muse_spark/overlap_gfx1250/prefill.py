@@ -7,7 +7,6 @@ multiply a rank's own rows, attention runs on all rows of the rank's heads, the 
 """
 
 import functools
-import logging
 import types
 from typing import NamedTuple
 
@@ -24,8 +23,6 @@ from .kernels import experts_prompt_gfx1250 as experts
 from .kernels import muse_exchange_gfx1250 as exchange
 from .kernels import router_prompt_gfx1250 as router
 from .kernels.prefill_attention_gfx1250 import PromptAttention
-
-logger = logging.getLogger(__name__)
 
 WORLD, HIDDEN, POOLED = exchange.WORLD, exchange.HIDDEN, exchange.POOLED
 FEWEST, MAX_ROWS = 80, envs.SGLANG_ROCM_MUSE_OVERLAP_PREFILL_ROWS.get()
@@ -104,7 +101,7 @@ class Prefill:
             for build in dict.fromkeys(dense.plan(n, *codes.shape)[2] for n in rows):
                 dense._function(build, self.device.index)
         router.warm_up(most, self.device.index)
-        for near in {w.experts.near for w in owner.layers.values()}:
+        for near in {owner.layers[i].experts.near for i in owner.span}:
             experts.warm_up(self.device.index, near, MAX_ROWS)
         one = torch.ones(HIDDEN, dtype=torch.float32, device=self.device)
         first = owner.model.layers[owner.span[0]].self_attn.pre_attn_norm

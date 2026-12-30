@@ -1763,6 +1763,14 @@ def model_execution_configs_installed() -> bool:
     return bool(_CONTEXT.config_bag("model").execution_configs)
 
 
+# The stream that forwards run on when it is not the default one; a runner installs it.
+STEP_STREAM_NAME = "step"
+
+
+def step_stream() -> Any | None:
+    return _CONTEXT.resources.streams.get(STEP_STREAM_NAME)
+
+
 def get_stream(name: str) -> Any:
     return _CONTEXT.get_stream(name)
 

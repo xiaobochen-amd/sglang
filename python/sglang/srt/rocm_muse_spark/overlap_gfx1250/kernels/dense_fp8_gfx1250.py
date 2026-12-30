@@ -13,9 +13,14 @@ import torch
 from .hip import DEADLINE, _check, _hip, compile_hip
 from .rocm_code_fetch_gfx1250 import CODE_FETCH
 from .rocm_placement_gfx1250 import PLACEMENT
-from .runtime import Rows, fill, init_logger, tag_set
-
-logger = init_logger(__name__)
+from .runtime import (
+    Rows,
+    Turns,
+    fill,
+    rows_to_mark,
+    starts_early,
+    tag_set,
+)
 
 INPUTS = 8192
 PARTS = 8
@@ -125,6 +130,9 @@ __device__ __forceinline__ void parts(const char *x, const char *w, const char *
     __syncthreads();
   }
   const auto load = [&](int at) __attribute__((always_inline)) {
+    // Hides the lane's number, so that the address is made here; held over the whole kernel it goes through scratch.
+    int l = threadIdx.x & 31;
+    asm volatile("" : "+v"(l));
     const char *const first = x + (size_t)at * (16 * K * 2) + k0 * 2 + l * 16;
     li4 *const place = (li4 *)&mine[at % AHEAD * TILE + l];
     if (at * 16 + 16 <= there) {
@@ -366,6 +374,7 @@ __device__ __forceinline__ void whole(const char *x, const char *xs, const char 
     UNROLL for (int s = 0; s < STEPS; s++) {
       UNROLL for (int c = 0; c < CT; c++)
         acc[c] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(0, b[c][s], 0, a[s % AHEAD], 0, acc[c], 0, 0, wk[c][s], 0, 0, ak[s % AHEAD], 0, 0);
+      if (TILES > 1) __builtin_amdgcn_sched_barrier(0);
       if (s + AHEAD < STEPS) take(s + AHEAD);
     }
     if (TILES > HELD) {
@@ -491,7 +500,7 @@ class _Turns:
         self.new_step()
 
     def new_step(self) -> None:
-        fill(self.pair, -1)
+        fill(rows_to_mark(self.pair), -1)
         self.turn = 0
 
     def next(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -509,9 +518,17 @@ def _sums_of(device: torch.device, columns: int) -> _Turns:
     return _Turns(device, (OWN_ROWS, columns), torch.bfloat16)
 
 
+@functools.cache
+def _few_of(device: torch.device, columns: int) -> Turns:
+    return Turns(device, columns * 2)
+
+
 def output(rows: int, columns: int, device, marks: bool):
     if marks:
         assert rows <= OWN_ROWS
+        if starts_early():
+            pair = _few_of(device, columns).next()
+            return tuple(t.view(torch.bfloat16).view(rows, columns) for t in pair)
         return tuple(t[:rows] for t in _sums_of(device, columns).next())
     return torch.empty(rows, columns, dtype=torch.bfloat16, device=device), None
 
@@ -651,8 +668,9 @@ class Dense:
 
         self.stages = stages
         self.wide = wide.Wide(device) if wide.enabled(device) else None
-        self.parts, self.sums = (
-            [of(device, columns) for columns in COLUMNS] for of in (_parts_of, _sums_of)
+        self.parts, self.sums, self.few = (
+            [of(device, columns) for columns in COLUMNS]
+            for of in (_parts_of, _sums_of, _few_of)
         )
         from . import dense_arrival_gfx1250 as arrival
 
@@ -666,7 +684,7 @@ class Dense:
                 _function(f"dense_{name}_{blocks}", device.index)
 
     def new_step(self) -> None:
-        for turns in (*self.parts, *self.sums):
+        for turns in (*self.parts, *self.few, *(() if starts_early() else self.sums)):
             turns.new_step()
         if self.wide is not None:
             self.wide.new_step()

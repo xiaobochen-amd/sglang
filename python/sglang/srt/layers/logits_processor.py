@@ -720,6 +720,8 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Rows up to which another launch runs a target verify's LM head (0: none), see forward
+        self.verify_head_elsewhere_rows = 0
         # Set with defer_verify_gather by a worker that applies ``logit_scale`` to the deferred, softcapped vocab shard
         # itself (``next_token_logits_layout.pending_scale``).
         self.defer_verify_scale = False
@@ -981,6 +983,20 @@ class LogitsProcessor(nn.Module):
         )
         del hidden_states
 
+        if (
+            self.verify_head_elsewhere_rows
+            and logits_metadata.forward_mode.is_target_verify()
+            and pruned_states.shape[0] <= self.verify_head_elsewhere_rows
+        ):
+            # The verify's own launch multiplies the head (DFlashWorkerV2._overlap_verify); a step it cannot serve
+            # gets its logits from these rows (``verify_logits_from_hidden``).
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=hidden_states_to_store,
+                last_hidden_states=pruned_states,
+                mm_input_embeds=logits_metadata.mm_input_embeds,
+            )
+
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
@@ -1060,6 +1076,18 @@ class LogitsProcessor(nn.Module):
         )
         logprobs_result.write_input_to(logits_output)
         return logits_output
+
+    def verify_logits_from_hidden(
+        self, hidden_states: torch.Tensor, lm_head
+    ) -> Tuple[torch.Tensor, Optional[LogitsLayout]]:
+        """The verify logits a forward left out (``verify_head_elsewhere_rows``), from its ``last_hidden_states``, and
+        their layout, as ``forward`` returns them."""
+        metadata = LogitsMetadata(forward_mode=ForwardMode.TARGET_VERIFY)
+        logits = self._get_logits(hidden_states, lm_head, metadata)
+        self._argmax_parts = None
+        return logits, self._deferred_vocab_layout(logits) if self.is_deferred_shard(
+            logits
+        ) else None
 
     def _is_lm_head_vp(self, lm_head: VocabParallelEmbedding) -> bool:
         return (

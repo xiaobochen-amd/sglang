@@ -319,7 +319,7 @@ extern "C" __global__ __launch_bounds__(NW * 32)
   if (wm >= (PAIRS ? 16 : nb)) return;
   wait_for(2, 16);
   struct Operands {
-    v16i A[HR], W0, W1;
+    v8i A[HR], W0, W1;
     int ka[HR], kb;
   };
   int xl = hk * 16 - (m + 1) * XP, wl = m * 16 + hk * 256, al = m * XSP, bl = l * 4;
@@ -335,19 +335,12 @@ extern "C" __global__ __launch_bounds__(NW * 32)
   const auto fetch = [&](const Addresses &a, int k) __attribute__((always_inline)) {
     Operands p;
     UNROLL for (int h = 0; h < HR; h++) {
-      UNROLL for (int q = 0; q < 2; q++) {
-        const v4i x = *(l4 *)(a.x - h * 16 * XP + k * 64 + q * 32);
-        UNROLL for (int o = 0; o < 4; o++) p.A[h][q * 4 + o] = x[o];
-      }
+      const int x = a.x - h * 16 * XP + k * 64;
+      p.A[h] = joined(*(l4 *)x, *(l4 *)(x + 32));
       p.ka[h] = *(LD int *)(a.ka + h * 16 * XSP + k * 4);
     }
-    UNROLL for (int q = 0; q < 2; q++) {
-      const v4i v = *(l4 *)(a.w + k * 1024 + q * 512), u = *(l4 *)(a.w + 4096 + k * 1024 + q * 512);
-      UNROLL for (int o = 0; o < 4; o++) {
-        p.W0[q * 4 + o] = v[o];
-        p.W1[q * 4 + o] = u[o];
-      }
-    }
+    const int v = a.w + k * 1024, u = v + 4096;
+    p.W0 = joined(*(l4 *)v, *(l4 *)(v + 512)), p.W1 = joined(*(l4 *)u, *(l4 *)(u + 512));
     p.kb = *(LD int *)(a.kb + k * 128);
     return p;
   };
@@ -371,8 +364,8 @@ extern "C" __global__ __launch_bounds__(NW * 32)
     v8f acc[HR][2] = {};
     const auto product = [&](const Operands &p) __attribute__((always_inline)) {
       UNROLL for (int h = 0; h < HR; h++) {
-        acc[h][0] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, p.A[h], 4, p.W0, 0, acc[h][0], 0, 0, p.ka[h], 0, 0, p.kb, 0, 0);
-        acc[h][1] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, p.A[h], 4, p.W1, 0, acc[h][1], 0, 0, p.ka[h], 1, 0, p.kb, 0, 0);
+        acc[h][0] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, widened(p.A[h]), 4, widened(p.W0), 0, acc[h][0], 0, 0, p.ka[h], 0, 0, p.kb, 0, 0);
+        acc[h][1] = __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(4, widened(p.A[h]), 4, widened(p.W1), 0, acc[h][1], 0, 0, p.ka[h], 1, 0, p.kb, 0, 0);
       }
     };
     const int b = base + own_, step = np % ring;
@@ -400,20 +393,20 @@ extern "C" __global__ __launch_bounds__(NW * 32)
       if (PAIRS && (part || !tall)) ((vi *)USED2[sl])[l] = c + 1;
       ORDER;
       product(p);
-      if (++kc == KS) {
-        product(q);
-        break;
+      const bool more = ++kc < KS;
+      bool there = false;
+      if (more) {
+        c += np;
+        sl += step;
+        if (sl >= ring) sl -= ring;
+        a = addresses(sl, kc, b, part);
+        DELAY
+        there = here();
+        if (there) p = fetch(a, 0);
       }
-      c += np;
-      sl += step;
-      if (sl >= ring) sl -= ring;
-      a = addresses(sl, kc, b, part);
-      DELAY
-      if (here()) {
-        p = fetch(a, 0);
-        product(q);
-      } else {
-        product(q);
+      product(q);
+      if (!more) break;
+      if (!there) {
         wait_here();
         p = fetch(a, 0);
       }
@@ -433,7 +426,7 @@ extern "C" __global__ __launch_bounds__(NW * 32)
         const bool low = !(lane & q);
         unsigned a = v[r], b = v[r | q];
         asm volatile("" : "+v"(a), "+v"(b));
-        const unsigned got = __shfl_xor(low ? b : a, q, 32);
+        const unsigned got = OTHER_LANE(low ? b : a, q);
         v[r] = low ? a : got;
         v[r | q] = low ? got : b;
       }
@@ -476,6 +469,12 @@ def prepare(device: torch.device) -> None:
         for near in (), ("-DNEAR=1",):
             _function(device.index, (*_defines(height), *near))
         _function(device.index, (*_defines(height), *_BESIDE, "-DNEAR=1"))
+
+
+def prepare_ring(device: torch.device, copies: int, rank: int) -> None:
+    for height in _WAVES:
+        defines = (*_defines(height), *_BESIDE, *ring_defines(copies, rank))
+        _function(device.index, (*defines, "-DNEAR=1"))
 
 
 def expert_down(

@@ -10,6 +10,7 @@ import functools
 from .hip import _hip
 from .rocm_code_fetch_gfx1250 import CODE_FETCH
 from .rocm_placement_gfx1250 import PLACEMENT
+from .shared_text_gfx1250 import TAGS
 
 PART_ROWS = 448
 
@@ -18,20 +19,9 @@ COMMON = (
     + f"#define PART_ROWS {PART_ROWS}\n"
     + r"""
 #include <hip/hip_runtime.h>
-#ifndef HAND
-#define HAND "SCOPE_DEV"
-#endif
-__device__ inline unsigned tag_load(const unsigned *p) {
-  unsigned v;
-  asm volatile("global_load_b32 %0, %1, off scope:" HAND "\n\ts_wait_loadcnt 0x0" : "=v"(v) : "v"(p) : "memory");
-  return v;
-}
-__device__ inline void tag_store(unsigned *p, unsigned v) {
-  asm volatile("global_store_b32 %0, %1, off scope:" HAND : : "v"(p), "v"(v) : "memory");
-}
-__device__ inline void tag_add(unsigned *p) {
-  asm volatile("global_atomic_add_u32 %0, %1, off scope:" HAND : : "v"(p), "v"(1u) : "memory");
-}
+"""
+    + TAGS
+    + r"""
 typedef __bf16 b16 __attribute__((vector_size(32)));
 typedef __bf16 b8 __attribute__((vector_size(16)));
 typedef float f8 __attribute__((vector_size(32)));
@@ -43,6 +33,7 @@ typedef __attribute__((address_space(1))) i4 gi4;
 typedef __attribute__((address_space(3))) i4 li4;
 typedef __attribute__((address_space(3))) b8 lb8;
 constexpr int D = 128;
+__device__ __forceinline__ u4 load_four(const void *p) { return LOAD_FOUR(u4, p, "agent"); }
 struct B8 { b8 a, b; };
 struct U4 { u4 a, b; };
 __device__ inline float lo(unsigned w) { return __builtin_bit_cast(float, w << 16); }
@@ -79,25 +70,12 @@ struct Deadline {
     else if (now - first > 6000000000ll) asm volatile("s_trap 2");
   }
 };
-template <int N, class F> __device__ inline void load_written(const Tags &tags, u2 (&raw)[N], F load) {
-  Deadline wait;
-#pragma clang loop unroll(disable)
-  for (;;) {
-    load();
-    if (!tags.marks) return;
-    bool missing = false;
-#pragma unroll
-    for (int i = 0; i < N; i++) missing |= marked(raw[i]);
-    if (!__ballot(missing)) return;
-    wait.check();
-  }
-}
 template <int N, class At> __device__ inline void load_parts(const float *parts, int cols, u2 (&raw)[N], At at) {
   Deadline wait;
   u4 v[N][4];
   auto word = [&](int i, int k) {
     const long a = at(i);
-    return a < 0 ? u4{0, 0, 0, 0} : __builtin_bit_cast(u4, __builtin_amdgcn_cooperative_atomic_load_8x16B((gi4 *)(parts + (size_t)k * PART_ROWS * cols + a + threadIdx.x % 32 * 4), __ATOMIC_RELAXED, "agent"));
+    return a < 0 ? u4{0, 0, 0, 0} : load_four(parts + (size_t)k * PART_ROWS * cols + a + threadIdx.x % 32 * 4);
   };
   const int probe = __builtin_amdgcn_readfirstlane(threadIdx.x / 32 % 4);
 #pragma clang loop unroll(disable)
@@ -127,17 +105,6 @@ template <int N, class At> __device__ inline void load_parts(const float *parts,
     const f4 s = (__builtin_bit_cast(f4, v[i][0]) + __builtin_bit_cast(f4, v[i][1])) + (__builtin_bit_cast(f4, v[i][2]) + __builtin_bit_cast(f4, v[i][3]));
     raw[i] = u2{pack(s.x, s.y), pack(s.z, s.w)};
   }
-}
-__device__ inline void wait_qkv(const unsigned *gate, int kvh, int kh, int st, int n) {
-  if (!gate) return;
-  const int t = threadIdx.x, qb = 4 * kvh, blocks = qb + kvh, mine = 4 + kvh;
-  const int tile = st / 16 + t / mine, i = t % mine;
-  if (tile <= (st + n - 1) / 16) {
-    const unsigned *tag = gate + (tile * blocks + (i < 4 ? kh * 4 + i : qb + i - 4)) * 32;
-    Deadline wait;
-    while (tag_load(tag) != 16u) wait.check();
-  }
-  __syncthreads();
 }
 __device__ inline void store_dev(void *p, u4 v) {
   asm volatile("global_store_b128 %0, %1, off scope:" HAND : : "v"(p), "v"(v) : "memory");

@@ -12,7 +12,7 @@ import torch
 from . import dense_fp8_gfx1250 as dense
 from .dense_fp8_gfx1250 import INPUTS, MAX_ROWS, QKVG, _address
 from .hip import _check, _hip, compile_hip
-from .runtime import Rows, fill, init_logger
+from .runtime import Rows, fill, init_logger, rows_to_mark, tag_set
 
 EARLY_LINES = r"""
 __device__ __forceinline__ int early_share(int id, int groups, int lines, int thread, int threads) {
@@ -39,9 +39,8 @@ constexpr int RING = 4;
 constexpr int AHEAD = 6;
 constexpr int P = 4, KQ = K / P, KW2 = KQ / 2, KL = KW2 / 2, ST = KW2 / 128, BLOCKS = 4, COLS = 4608;
 constexpr int RP = KL / 16 + 1, SP = 17, KEPT = RING * 2 * 16 * RP, SEG = KEPT + 132 * 32, SUMS = SEG + KEPT, WORDS = SUMS + 2 * 4 * 16 * SP;
-constexpr int CHUNK = 32 * 96, ROOM = SEG + 3 * CHUNK;
-static_assert(CHUNK <= KEPT && WORDS + 32 * 4 <= ROOM);
-constexpr size_t ROW = 3 * 512, OWN = 132 * ROW, GROUP = P * OWN, YROW = (size_t)COLS * 2;
+constexpr int ROOM = WORDS + 32 * 16;
+constexpr size_t ROW = 4 * 512, OWN = 132 * ROW, GROUP = P * OWN, YROW = (size_t)COLS * 2;
 __device__ __forceinline__ int one(int v) { return __builtin_amdgcn_readfirstlane(v); }
 template <int I> struct constant { static constexpr int value = I; constexpr operator int() const { return I; } };
 template <int N, int I = 0, class F> __device__ __forceinline__ void each(const F &f) { if constexpr (I < N) { f(constant<I>{}); each<N, I + 1>(f); } }
@@ -52,8 +51,8 @@ template <class T> __device__ __forceinline__ T *scalar(T *p) { return (T *)held
 #define HERE asm volatile("" : : : "memory")
 #define LANDED(LEFT) do { __builtin_amdgcn_s_wait_asynccnt(LEFT); asm volatile("s_wait_tensorcnt %0" : : "n"(LEFT) : "memory"); } while (0)
 extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_num_vgpr(1024), amdgpu_waves_per_eu(1, 1)))
-void dense_wide(const char *x, const char *xs, const char *w, const char *ws, char *parts, unsigned *mail, char *y, char *other, const unsigned *gate, const int *real, int rows, int need, int number, int lay) {
-  PREFETCH_CODE(code_end);
+void dense_wide(const char *x, const char *xs, const char *w, const char *ws, char *parts, unsigned *mail, char *other, const unsigned *gate, const int *real, int rows, int need, int number, int lay) {
+  PREFETCH_CODE(dense_wide_sums);
   __shared__ v4i room[ROOM];
   const int t = threadIdx.x, l = t & 31, wv = one(t >> 5), q = l & 15, h = l >> 4, kh = wv & 1, ch = wv >> 1;
   const int id = one(by_chiplet(blockIdx.x)), part = id % P, cg = id / P, n = one((rows + 15) / 16);
@@ -103,8 +102,8 @@ void dense_wide(const char *x, const char *xs, const char *w, const char *ws, ch
     load_to = held(to_room + slot * (2 * 16 * RP * 16)), load_lo = held((int)from), load_hi = held((int)(from >> 32) | 1 << 31), load_rows = held(count), load_rows16 = held(count << 16);
   };
   const auto load = [&]() __attribute__((always_inline)) {
-    const v4i where = {1, load_to, load_lo, load_hi};
-    const v8i shape = {3 << 25 | 6 << 22 | 1 << 20, KL << 16, load_rows16, KL << 16, load_rows, K, 0, 0};
+    const v4i where = {1, one(load_to), one(load_lo), one(load_hi)};
+    const v8i shape = {3 << 25 | 6 << 22 | 1 << 20, KL << 16, one(load_rows16), KL << 16, one(load_rows), K, 0, 0};
     asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 scope:SCOPE_SE\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
   };
   v16i a[2][ST];
@@ -151,15 +150,13 @@ void dense_wide(const char *x, const char *xs, const char *w, const char *ws, ch
   f8 acc[2][BLOCKS] = {};
   f4 parts2[2][4] = {}, done[4] = {};
   gc *const all_sent = (gc *)parts + cg * GROUP;
-  const auto lane_of = [=](int k) __attribute__((always_inline)) { return (int)((part + k & 3) * OWN + (kh * 2 + h) * ROW + (3 - k) * 512 + ch * 256 + q * 16); };
-  const int lane_sent[3] = {lane_of(1), lane_of(2), lane_of(3)};
-  const int kept_base = (int)(unsigned)(unsigned long)(li4 *)(room + KEPT + (kh * 2 + h) * 32 + ch * 16 + q);
+  const auto lane_of = [=](int k) __attribute__((always_inline)) { return (int)((part + k & 3) * OWN + (kh * 2 + h) * ROW + (4 - k & 3) * 512 + ch * 256 + q * 16); };
+  const int lane_sent[4] = {lane_of(0), lane_of(1), lane_of(2), lane_of(3)};
   const auto sums_at = [=](int slot, int wave) __attribute__((always_inline)) { return (lf4 *)(room + SUMS + ((slot * 4 + wave) * 16 + q) * SP + h * 2); };
   lf4 *const out_sums[2] = {sums_at(0, wv), sums_at(1, wv)};
   const auto row_at = [=](int k) __attribute__((always_inline)) { return (const lf4 *)(room + SUMS + (ch * 2 * 16 + kh * 8 + (k + part & 3) + h * 4) * SP + q); };
   const lf4 *const in_sums[4] = {row_at(0), row_at(1), row_at(2), row_at(3)};
   gc *send_at = all_sent;
-  int keep_at = 0;
   unsigned hold = missing(*(li *)(unsigned long)(unsigned)(heard_at + min(RING, tag_tile) * 64), RING);
   const int last_rows = one(max(rows, 16) - 16);
   int at_load, next_slot = 32 * RP * 16, hear_slot = min(RING + 1, tag_tile) * 64, at_tag = min(RING + 3, tag_tile), say_slot = at_tag * 64, at_scale = min(2, last_tile);
@@ -171,9 +168,7 @@ void dense_wide(const char *x, const char *xs, const char *w, const char *ws, ch
   const auto ask_at = [=](gc *from, li *to) __attribute__((always_inline)) { __builtin_amdgcn_global_load_async_to_lds_b32((gi *)from, to, 0, 16); };
 #define S(V) (V = held(V))
   const auto send_done = [&]() __attribute__((always_inline)) {
-    gc *const to[3] = {send_at + lane_sent[0], send_at + lane_sent[1], send_at + lane_sent[2]};
-    *(lf4 *)(unsigned long)(unsigned)(kept_base + keep_at) = done[0];
-    *(gf4 *)to[0] = done[1], *(gf4 *)to[1] = done[2], *(gf4 *)to[2] = done[3];
+    UNROLL for (int k = 0; k < 4; k++) *(gf4 *)(send_at + lane_sent[k]) = done[k];
   };
   const auto step = [&](int i, auto P_) __attribute__((always_inline)) {
     constexpr int p = P_;
@@ -214,7 +209,7 @@ void dense_wide(const char *x, const char *xs, const char *w, const char *ws, ch
       if constexpr (m == 14) early_scale = (gc *)xs + (unsigned long long)(unsigned)first * 256, S(early_scale);
       if constexpr (m == 17) hear_slot = min(i + RING + 2, tag_tile) * 64, S(hear_slot);
       if constexpr (m == 15) next_slot = (i + 2 & RING - 1) * (32 * RP * 16), S(next_slot);
-      if constexpr (m == 16) send_at = all_sent + (unsigned long long)(unsigned)max(i - 2, 0) * (4 * ROW), S(send_at), keep_at = max(i - 2, 0) * (4 * 512), S(keep_at);
+      if constexpr (m == 16) send_at = all_sent + (unsigned long long)(unsigned)max(i - 2, 0) * (4 * ROW), S(send_at);
       if constexpr (m == 20) hold_next = missing(told, i + RING + 1);
       if constexpr (m == 28) hold = hold_next;
       if constexpr (m == 25) ask_early(early_at), ask_early(early_scale_at);
@@ -239,48 +234,47 @@ void dense_wide(const char *x, const char *xs, const char *w, const char *ws, ch
     if (l < 6) asm volatile("s_wait_alu depctr_va_vdst(0)\n\tds_or_b32 %0, %1\n\ts_wait_alu depctr_vm_vsrc(0)" : : "v"((int)(unsigned)(unsigned long)(li4 *)room), "v"(0) : "memory");
     asm volatile("s_wait_dscnt 0x0" : : : "memory");
     asm volatile("s_wait_storecnt 0x0" : : : "memory");
-    unsigned *const box = mail + cg * (P * 64);
-    if (l < P) __scoped_atomic_store_n(box + l * 64 + part * 4 + wv, (unsigned)number, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    {
-      Deadline wait;
-      _Pragma("clang loop unroll(disable)") while (__ballot(__scoped_atomic_load_n(box + part * 64 + q, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != (unsigned)number)) wait.check();
-    }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_CLUSTR);
     __syncthreads();
-    if (!wv && q == l) __scoped_atomic_store_n(box + part * 64 + q, 0u, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
-    const gc *const mine = (gc *)parts + cg * GROUP + part * OWN;
-    const int all = (rows - part + 3) / 4, share = one((all + 3) / 4), j0 = one(wv * share), count = one(max(min(all - j0, share), 0));
-    if (count > 0) {
-      const unsigned long long from = (unsigned long long)(mine + (size_t)(unsigned)j0 * ROW);
-      const int place = wv ? SEG + (wv - 1) * CHUNK : 0;
-      const v4i where = {1, one((int)(unsigned)(unsigned long)(li4 *)(room + place)), one((int)from), one((int)(from >> 32) | 1 << 31)};
-      const v8i shape = {0, (int)ROW << 16, count << 16, (int)ROW << 16, count, (int)ROW, 0, 0};
-      asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 scope:SCOPE_SE\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
-      LANDED(0);
-      HERE;
-      const lf4 *row = (const lf4 *)(room + place + l), *own = (const lf4 *)(room + KEPT + j0 * 32 + l);
-      gc *to = (gc *)y + (size_t)(j0 * 4 + part) * YROW + cg * 256 + l * 8;
-      typedef __bf16 b2 __attribute__((vector_size(4)));
-      int j = j0;
-      const auto rows_of = [&](auto N_) __attribute__((always_inline)) {
-        constexpr int N = N_;
-        f4 v[N][P];
-        each<N * P>([&](auto O) __attribute__((always_inline)) { constexpr int k = O / P, o = O % P; v[k][o] = o ? row[k * 96 + (o - 1) * 32] : own[k * 32]; });
-        v2i out[N];
-        each<N>([&](auto K_) __attribute__((always_inline)) {
-          constexpr int k = K_;
-          const f4 f = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]);
-          const int kept = (j + k) * 4 + part < there ? -1 : 0;
-          out[k] = v2i{__builtin_bit_cast(int, b2{(__bf16)f[0], (__bf16)f[1]}) & kept, __builtin_bit_cast(int, b2{(__bf16)f[2], (__bf16)f[3]}) & kept};
-        });
-        each<N>([&](auto K_) __attribute__((always_inline)) { constexpr int k = K_; ((gi2 *)to)[k * (4 * YROW / 8)] = out[k]; });
-        row += N * 96, own += N * 32, to += N * 4 * YROW, j += N;
-      };
-      int left = count;
-      _Pragma("clang loop unroll(disable)") for (; left >= 8; left -= 8) rows_of(constant<8>{});
-      _Pragma("clang loop unroll(disable)") for (; left; left--) rows_of(constant<1>{});
-    }
+    if (!t) __scoped_atomic_store_n(mail + id * 32, (unsigned)number, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
   }
+}
+// Behind it: the four parts of the inputs added up. A workgroup has 128 columns and every fourth row.
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_num_vgpr(128)))
+void dense_wide_sums(const char *parts, const unsigned *mail, char *y, const int *real, int rows, int number) {
+  PREFETCH_CODE(code_end);
+  const int t = threadIdx.x, l = t & 31, id = one(by_chiplet(blockIdx.x)), part = id % P, cg = id / P, there = real ? one(min(rows, *real)) : rows;
+  if (t < P) {
+    Deadline wait;
+    _Pragma("clang loop unroll(disable)") while (__scoped_atomic_load_n(mail + (cg * P + t) * 32, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != (unsigned)number) wait.check();
+  }
+  __syncthreads();
+  // (a wave has a stretch of the group's rows, each with its four parts behind one another)
+  constexpr int ROWS_EACH = 32, CHUNK = ROWS_EACH * P * 32;
+  __shared__ v4i room[4 * CHUNK];
+  const int wv = one(t >> 5), all = (rows - part + 3) / 4, share = one((all + 3) / 4), j0 = one(wv * share), count = one(max(min(all - j0, share), 0));
+  if (count <= 0) return;
+  const unsigned long long from = (unsigned long long)((gc *)parts + cg * GROUP + part * OWN + (size_t)(unsigned)j0 * ROW);
+  v4i *const mine = room + wv * CHUNK;
+  const v4i where = {1, one((int)(unsigned)(unsigned long)(li4 *)mine), one((int)from), one((int)(from >> 32) | 1 << 31)};
+  const v8i shape = {0, (int)ROW << 16, count << 16, (int)ROW << 16, count, (int)ROW, 0, 0};
+  asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 scope:SCOPE_DEV\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
+  LANDED(0);
+  HERE;
+  typedef __bf16 b2 __attribute__((vector_size(4)));
+  const auto rows_of = [&](int j, auto N_) __attribute__((always_inline)) {
+    constexpr int N = N_;
+    f4 v[N][P];
+    each<N * P>([&](auto O) __attribute__((always_inline)) { constexpr int k = O / P, o = O % P; v[k][o] = ((const lf4 *)(mine + l))[(j + k) * 128 + o * 32]; });
+    each<N>([&](auto K_) __attribute__((always_inline)) {
+      constexpr int k = K_;
+      const f4 f = (v[k][0] + v[k][1]) + (v[k][2] + v[k][3]);
+      const int row = (j0 + j + k) * 4 + part, kept = row < there ? -1 : 0;
+      *(gi2 *)(y + (size_t)row * YROW + cg * 256 + l * 8) = v2i{__builtin_bit_cast(int, b2{(__bf16)f[0], (__bf16)f[1]}) & kept, __builtin_bit_cast(int, b2{(__bf16)f[2], (__bf16)f[3]}) & kept};
+    });
+  };
+  int j = 0;
+  _Pragma("clang loop unroll(disable)") for (; j + 4 <= count; j += 4) rows_of(j, constant<4>{});
+  _Pragma("clang loop unroll(disable)") for (; j < count; j++) rows_of(j, constant<1>{});
 }
 CODE_END
 """
@@ -317,17 +311,18 @@ class Wide:
     """`x @ w.T` in BF16 for QKV and gate, from `x.codes`."""
 
     def __init__(self, device: torch.device) -> None:
-        _function("dense_wide", device.index)
+        for name in ("dense_wide", "dense_wide_sums"):
+            _function(name, device.index)
         groups = _COLUMN_GROUPS * _PARTS
-        size = groups * _ROOM * (_PARTS - 1) * 128
+        size = groups * _ROOM * _PARTS * 128
         self.parts = torch.empty(size, dtype=torch.float32, device=device)
-        self.mail = torch.zeros(groups * 64, dtype=torch.int32, device=device)
+        self.mail = tag_set(device, groups * 32)
         self.there = torch.full((MAX_ROWS * 32,), 1, dtype=torch.int32, device=device)
         self.pair = torch.empty(2, MAX_ROWS, QKVG, dtype=torch.bfloat16, device=device)
         self.number = self.uses = self.last = 0
 
     def new_step(self) -> None:
-        fill(self.pair, -1)
+        fill(rows_to_mark(self.pair), -1)
         self.uses = self.last = 0
 
     def turn(self, rows: int) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -354,11 +349,15 @@ class Wide:
         tags, need = (self.there, 1) if x.tags is None else (x.tags, x.number)
         self.number = self.number % 0x7FFFFFFF + 1
         first = x.codes.data_ptr()
-        tensors = codes, scales, self.parts, self.mail, y, other, tags, real
+        tensors = codes, scales, self.parts, self.mail, other, tags, real
         pointers = first, first + rows * INPUTS, *map(_address, tensors)
         args = *pointers, rows, need, self.number, lay
         groups, beside = _COLUMN_GROUPS * _PARTS, x.tags is not None
         dense._launch(
-            "dense_wide", "<10Q4i", args, groups, 128, device, beside, _function
+            "dense_wide", "<9Q4i", args, groups, 128, device, beside, _function
+        )
+        args = *map(_address, (self.parts, self.mail, y, real)), rows, self.number
+        dense._launch(
+            "dense_wide_sums", "<4Q2i", args, groups, 128, device, True, _function
         )
         return Rows(y, marks=marks)

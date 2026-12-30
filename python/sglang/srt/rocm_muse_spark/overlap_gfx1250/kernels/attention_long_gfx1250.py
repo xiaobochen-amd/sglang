@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # ruff: noqa: E501
 # Taken from vLLM (AMD's Muse Spark kernels, vllm/models/muse_spark/amd/ops/attention_long_gfx1250); edits are marked "sglang:".
-"""Whole-context attention for decode steps in one launch with FP8 queries, keys and values. A
-step's plan cuts each request's keys into runs, one a wave."""
+"""Whole-context attention for decode steps with FP8 queries, keys and values. A step's plan cuts each request's keys into
+runs, one a wave. ``long_parts`` writes the sums of each run, ``long_merge`` adds up those of a query: a launch of its own,
+since a group that waits for groups of its own launch keeps a compute unit that they may need to start."""
 
 import ctypes
 import functools
@@ -15,7 +16,8 @@ from . import attention_window_gfx1250 as windows
 from .attention_window_gfx1250 import FINISH, pack_output
 from .hip import _check, _hip, compile_hip
 from .request_shares_gfx1250 import SHARES
-from .runtime import KV_FORM, Rows, far_of
+from .runtime import Rows, far_of
+from .shared_text_gfx1250 import PAGES
 from .window_attention_gfx1250 import COMMON
 
 WIDE_ROWS = range(9, 40)
@@ -44,26 +46,9 @@ constexpr unsigned EMPTY = 0xffffffffu;
 """
     + SHARES
     + r"""
-#if SPLIT == 2  // sglang: rows of K and V side by side; the K pool has the first 64 tokens of a page, the V pool the others
-#define IN_PAGE(t, page, token) ((long)((t) & 63) * (token) + ((t) >> 6 & 1) * far)
-#else
-#define IN_PAGE(t, page, token) ((long)((t) & ((page) - 1)) * (token))
-#endif
-#if SPLIT == 1  // sglang: K and V lie in pools of their own; a row in LDS is K of both heads, then V of both
-#define KEY_AT(h) ((h) * D)
-#define VALUE_AT(h) (2 * D + (h) * D)
-#else
-#define KEY_AT(h) ((h) * WIDE)
-#define VALUE_AT(h) ((h) * WIDE + D)
-#endif
-// rows of `bytes` each `stride` (the pool), written to LDS each `lds`
-template <int BYTES, int LDS> __device__ inline void load_part(const char *from, unsigned to, int rows, int stride) {
-  static_assert(BYTES == 64 || BYTES == 128);
-  const unsigned long long at = (unsigned long long)from;
-  const v4s where = {1, uni(to), uni((int)at), uni((int)((unsigned)(at >> 32) | 1u << 31))};
-  const v8s shape = {((LDS - BYTES) / 4 - 1) << 25 | (BYTES == 64 ? 3 : 4) << 22 | 1 << 20, BYTES << 16, uni(rows) << 16, BYTES << 16, uni(rows), uni(stride), 0, 0};
-  asm volatile("s_wait_alu depctr_va_sdst(0) depctr_sa_sdst(0)\n\ts_wait_tensorcnt 10\n\ttensor_load_to_lds %0, %1 th:TH_LOAD_NT\n\tv_nop_e32\n\tv_nop_e32" : : "s"(where), "s"(shape) : "memory");
-}
+"""
+    + PAGES
+    + r"""
 __device__ inline void load_both(const char *from, long far, unsigned to, long token) {
 #if SPLIT == 1
   load_part<128, PK * 16>(from, to, CK, (int)token), load_part<128, PK * 16>(from + far, to + 128, CK, (int)token);
@@ -182,7 +167,6 @@ __device__ inline void norm4(u2 raw, float eps, float *v, float by = 1.f) {
   for (int i = 0; i < 4; i++) v[i] *= r;
 }
 __device__ inline float load_word(const float *p) { return __builtin_bit_cast(float, __hip_atomic_load((const unsigned *)p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)); }
-__device__ inline u4 load_four(const float *p) { return __builtin_bit_cast(u4, __builtin_amdgcn_cooperative_atomic_load_8x16B((gi4 *)p, __ATOMIC_RELAXED, "agent")); }
 __device__ inline bool empty(u4 w) { return max(max(w.x, w.y), max(w.z, w.w)) == EMPTY; }
 template <bool B> struct Flag { static constexpr bool value = B; };
 #define CONST(T) const __attribute__((address_space(4))) T
@@ -222,25 +206,7 @@ __device__ inline Output_ output_of(const Plan_ *plan, float *part, const Share_
   for (int e = 0; e < M; e++) o.at[e] = part_offset(q + min(e, max(o.last, 0)) * us.team, second);
   return o;
 }
-struct First { Output_ o; Share_ us; };
-union Words { First of; int word[32]; };
-static_assert(sizeof(First) == 128);
-__device__ inline int packed(const First &o) {
-  Words w{o};
-  int all = 0;
-#pragma unroll
-  for (int i = 0; i < 32; i++) asm volatile("v_writelane_b32 %0, %1, %2" : "+v"(all) : "s"(uni(w.word[i])), "n"(i));
-  return all;
-}
-__device__ inline First unpacked(int all) {
-  Words w;
-  FENCE;
-#pragma unroll
-  for (int i = 0; i < 32; i++) w.word[i] = __builtin_amdgcn_readlane(all, i);
-  FENCE;
-  return w.of;
-}
-template <class F> __device__ inline void stream(const char *qkv, char *kv, const Plan_ *plan, const Arrival &arrival, F meanwhile) {
+__device__ inline void stream(const char *qkv, char *kv, const Plan_ *plan, const Arrival &arrival) {
   __shared__ u4 ring[NW * DEPTH * CK * PK];
   __shared__ u4 queries[2][H * 64 * QP];
   __shared__ float added[WAVES][64];
@@ -261,10 +227,7 @@ template <class F> __device__ inline void stream(const char *qkv, char *kv, cons
   const unsigned *tags_ = arrival.tags;
   const int marked_ = arrival.marked;
   asm volatile("" : : "s"(none), "s"(cut), "s"(teams), "s"(c0), "s"(c1), "s"(block), "s"(shift), "s"(table), "s"(tags_), "s"(marked_));
-  if (none < 0) return meanwhile();
-#ifdef ABSENT
-  if (rank == ABSENT && !kh) return meanwhile();
-#endif
+  if (none < 0) return;
   const int team = run < cut ? 0 : 1, begins = rank * NW;
   const int r = g_.its[team].r, old = g_.its[team].old;
   const unsigned ring_at = (unsigned)(unsigned long)(__attribute__((address_space(3))) u4 *)ring;
@@ -289,7 +252,6 @@ template <class F> __device__ inline void stream(const char *qkv, char *kv, cons
     u2 raw[10];
     const bool waits_here = arrival.tags || arrival.marked;
     if (waits_here && !m) load_first();
-    if (!m) meanwhile();
     wait_rows(arrival, st, st + n);
     load_lines(qkv, arrival.marked, raw, [&](int k) -> long {
       if (k >= 8) return fills ? (st + w) * (long)COLS + (HEADS + kh + (k - 8) * PAIRS) * WIDE : -1;
@@ -410,7 +372,7 @@ template <class F> __device__ inline void stream(const char *qkv, char *kv, cons
         float top = x[i][0][0];
 #pragma unroll
         for (int e = 1; e < 32; e++) top = fmaxf(top, x[i][e / 8][e % 8]);
-        const int two_to = (int)__builtin_ceilf(fmaxf(fmaxf(top, __shfl_xor(top, 16, 32)), -100.f)) + 127 - 7;
+        const int two_to = (int)__builtin_ceilf(fmaxf(fmaxf(top, OTHER_LANE(top, 16)), -100.f)) + 127 - 7;
         scales[g + i] = part ? scales[g + i] | two_to << 16 : two_to;
 #pragma unroll
         for (int s = 0; s < 4; s++) {
@@ -579,12 +541,12 @@ template <bool ONE> __device__ __attribute__((always_inline)) inline void collec
         const float *all = o.all + (half ? PLACES : 0) + (its * 2 + (its ? 0 : ((CONST(Row) *)&plan->rows[row])->second));
         Deadline wait;
         const unsigned piece_ = piece(l) * 4, last_at = o.at[M - 1] + piece_;
-        for (; __ballot(empty(load_four((const float *)(o.from + (size_t)last_at)))); wait.check());
+        for (; __ballot(empty(load_four(o.from + (size_t)last_at))); wait.check());
         unsigned x;
 #pragma clang loop unroll(disable)
         for (;;) {
 #pragma unroll
-          for (int e = 0; e < M; e++) v[e] = load_four((const float *)(o.from + (size_t)(o.at[e] + piece_)));
+          for (int e = 0; e < M; e++) v[e] = load_four(o.from + (size_t)(o.at[e] + piece_));
           x = __builtin_bit_cast(unsigned, load_word(all));
           if (!__ballot(any_empty(v, x))) break;
           wait.check();
@@ -594,7 +556,7 @@ template <bool ONE> __device__ __attribute__((always_inline)) inline void collec
         for (int e = 0; e < M; e++) acc += e <= last ? __builtin_bit_cast(f4, v[e]) : f4{0, 0, 0, 0};
       }
 #pragma unroll
-      for (int n = 8; n; n >>= 1) s += __shfl_xor(s, n, 32);
+      for (int n = 8; n; n >>= 1) s += OTHER_LANE(s, n);
     }
     f4 open;
     const bool here = ahead && !(arrival.marked && __ballot(marked(gate[0])));
@@ -635,27 +597,28 @@ template <bool ONE> __device__ __attribute__((always_inline)) inline void collec
     clear();
   }
 }
-extern "C" __global__ __launch_bounds__(WAVES * 32) __attribute__((amdgpu_num_vgpr(512), amdgpu_waves_per_eu(1, 2))) void attention_long(
+extern "C" __global__ __launch_bounds__(WAVES * 32) __attribute__((amdgpu_num_vgpr(512), amdgpu_waves_per_eu(1, 2))) void long_parts(
     const char *qkv, char *kv, const Plan_ *plan, float *part, Arrival arrival, Late, long) {
-  PREFETCH_CODE(code_end);
-  const int w = uni(threadIdx.x / 32);
-  if (w < 4) __builtin_amdgcn_s_setprio(3); else __builtin_amdgcn_s_setprio(1);
-  if (!w) __builtin_prefetch(&plan->rows[where_am_i().rank / 8 + 16 * (threadIdx.x % 32)]);
-  __shared__ f4 four[WAVES][32];
-  __shared__ float seen[WAVES][H];
-  __shared__ int kept[WAVES][32];
-  stream(qkv, kv, plan, arrival, [&]() __attribute__((always_inline)) {
-    const All a = arguments();
-    First f{Output_{}, share_of(a.late.rows, where_am_i(), a.late.groups / 2)};
-    if (w % f.us.at_once < f.us.mine) f.o = output_of(a.plan, a.part, f.us, w % f.us.at_once, w);
-    kept[w][threadIdx.x % 32] = packed(f);
-  });
-  const First f = unpacked(kept[w][threadIdx.x % 32]);
+  PREFETCH_CODE(long_merge);
+  if (uni(threadIdx.x / 32) < 4) __builtin_amdgcn_s_setprio(3); else __builtin_amdgcn_s_setprio(1);
+  stream(qkv, kv, plan, arrival);
   const All a = arguments();
   fill_ones(a.late.ones, a.late.lines, a.late.groups, WAVES);
+}
+// Behind long_parts. A query's parts are added in an order that follows from `late.groups`, the groups of long_parts.
+extern "C" __global__ __launch_bounds__(WAVES * 32) __attribute__((amdgpu_num_vgpr(256))) void long_merge(
+    const char *, char *, const Plan_ *, float *, Arrival, Late, long) {
+  PREFETCH_CODE(code_end);
+  __shared__ f4 four[WAVES][32];
+  __shared__ float seen[WAVES][H];
+  const int w = uni(threadIdx.x / 32);
+  const All a = arguments();
+  const Share_ us = share_of(a.late.rows, where_am_i(), a.late.groups / 2);
+  Output_ o{};
+  if (w % us.at_once < us.mine) o = output_of(a.plan, a.part, us, w % us.at_once, w);
   const Output out{a.late.out, a.late.codes, a.late.rows, HEADS};
-  if (f.us.at_once == 1) collect<true>(a.qkv, a.plan, a.part, out, a.late.ones != nullptr, a.arrival, f.us, f.o, four, seen);
-  else collect<false>(a.qkv, a.plan, a.part, out, a.late.ones != nullptr, a.arrival, f.us, f.o, four, seen);
+  if (us.at_once == 1) collect<true>(a.qkv, a.plan, a.part, out, a.late.ones != nullptr, a.arrival, us, o, four, seen);
+  else collect<false>(a.qkv, a.plan, a.part, out, a.late.ones != nullptr, a.arrival, us, o, four, seen);
 }
 CODE_END
 """
@@ -663,21 +626,27 @@ CODE_END
 
 
 @functools.cache
-def _functions(device: int) -> dict[str, ctypes.c_void_p]:
+def _functions(device: int, form: int) -> dict[str, ctypes.c_void_p]:
     hip, module, found = _hip(), ctypes.c_void_p(), {}
-    source = f"#define SPLIT {KV_FORM}\n#define FORM 1\n" + _SOURCE
+    source = f"#define SPLIT {form}\n#define FORM 1\n" + _SOURCE
     _check(
         hip.hipModuleLoadData(ctypes.byref(module), compile_hip(source)), "module load"
     )
-    for name in ("long_plan", "attention_long"):
+    for name in ("long_plan", "long_parts", "long_merge"):
         fn = found[name] = ctypes.c_void_p()
         _check(hip.hipModuleGetFunction(ctypes.byref(fn), module, name.encode()), name)
     return found
 
 
 def groups_for(rows: int) -> int:
-    """Workgroups of the launches of a step with so many rows."""
+    """Workgroups of ``long_parts`` in a step with so many rows."""
     return FEWER_GROUPS if rows in WIDE_ROWS else GROUPS
+
+
+def merging_groups(rows: int) -> int:
+    """Workgroups of ``long_merge``: those to which ``share_of`` deals one of the rows' 8 queries in each half of the heads."""
+    queries = min(rows * 8, groups_for(rows) // 2)
+    return -(-queries // 4) * 8
 
 
 def blocker(device: torch.device) -> str | None:
@@ -716,9 +685,8 @@ def long_plan(
         *(block, 2 * head, token, page, page.bit_length() - 1, block_table.stride(0)),
         *(requests, rows, groups_for(rows) // 2, eps, scale * 1.4426950408889634),
     )
-    windows.launch(
-        _functions(plan.device.index)["long_plan"], args, 128, 256, 0, beside
-    )
+    fn = _functions(plan.device.index, kv_cache.form)["long_plan"]
+    windows.launch(fn, args, 128, 256, 0, beside)
 
 
 def long_attention(
@@ -743,6 +711,6 @@ def long_attention(
     args += struct.pack("<3Q", 0 if out is None else out.data_ptr(), codes_at, ones_at)
     groups = groups_for(rows)
     args += struct.pack("<3i4xq", lines, rows, groups, far_of(kv_cache))
-    windows.launch(
-        _functions(qkvg.device.index)["attention_long"], args, groups, 256, 0, beside
-    )
+    functions = _functions(qkvg.device.index, kv_cache.form)
+    windows.launch(functions["long_parts"], args, groups, 256, 0, beside)
+    windows.launch(functions["long_merge"], args, merging_groups(rows), 256, 0, True)

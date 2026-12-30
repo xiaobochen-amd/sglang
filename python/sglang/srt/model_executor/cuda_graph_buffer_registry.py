@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.utils.muse_glue import GLUE_CONST, note_slot, slot_holds
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
@@ -39,6 +38,7 @@ from sglang.srt.model_executor.input_buffers import (
     share_input_buffer,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.muse_glue import GLUE_CONST, note_slot, slot_holds
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -474,7 +474,7 @@ class CudaGraphBufferRegistry:
         ``FillContext.pp_proxy_tensors``.
 
         `defer` takes the phase 2 device copies, as (slot, source) pairs, instead of launching them: the caller's
-        metadata launch makes them (SGLANG_MUSE_GLUE_FOLD & 8).
+        metadata launch makes them (GLUE_VERIFY).
 
         Slots whose FB attribute (or ``source_fn`` result) is ``None`` are
         silently skipped (the FB doesn't carry that field for the current
@@ -769,7 +769,7 @@ def build_decode_registry(
                 # registry's skip-missing-field behavior for that path.
                 src = fb.num_token_non_padded
                 if src is not None:
-                    # (a cached scalar carries its value: SGLANG_MUSE_GLUE_FOLD & 2)
+                    # (a cached scalar carries its value: GLUE_CONST)
                     value = getattr(src, "muse_value", None) if GLUE_CONST else None
                     if value is not None and slot_holds(buf, value):
                         return
