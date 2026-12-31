@@ -1348,7 +1348,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         reasons = self._overlap_verify_reasons()
         if not reasons:
             rows = head.weight.data[: int(head.shard_indices.num_org_elements)]
-            why = overlap.add_verify(self.draft_model, rows, float(lp.logit_scale or 1.0), float(lp.final_logit_softcapping))
+            scale, cap = float(lp.logit_scale or 1.0), float(lp.final_logit_softcapping)
+            why = overlap.add_verify(self.draft_model, rows, scale, cap, self._block_verification)
             reasons = [why] if why else []
         if get_parallel().tp_rank == 0:
             logger.info("Muse overlap, head, check and context of verify steps: %s", "; ".join(reasons) or "on")
@@ -1357,7 +1358,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._overlap_verify = overlap.verify
         # The rule of the sparse verify, whatever SGLANG_OPT_DFLASH_SPARSE_VERIFY says about its own path.
         self._overlap_verify_rule = DFlashSparseVerify(
-            softcap=lp.final_logit_softcapping, vocab_size=lp.vocab_size, tp_size=get_parallel().tp_size
+            softcap=lp.final_logit_softcapping,
+            vocab_size=lp.vocab_size,
+            tp_size=get_parallel().tp_size,
+            block_verification=self._block_verification,
         )
         self._overlap_verify_left_out = False
         lp.verify_head_elsewhere_rows = overlap.verify.MOST * int(self.block_size)
@@ -1388,8 +1392,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             reasons.append("the target's verify logits are not a deferred, softcapped shard")
         if self.selector is None or not self._selector_sampling_enabled:
             reasons.append("no sampling DFlash2 selector")
-        if self.corrector is not None or self.lilicorr is not None or self._block_verification:
-            reasons.append("a corrector, LiLiCorr or block verification")
+        if self.corrector is not None or self.lilicorr is not None:
+            reasons.append("a corrector or LiLiCorr")
         if self._verify_planner is not None or self._use_aux_graph or self.draft_kv_ring is not None:
             reasons.append("a verify planner, an aux graph or a draft KV ring")
         if parallel.attn_dp_enabled or parallel.pp_size > 1:
@@ -4210,6 +4214,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             _MUSE_R6K_PA1
             and is_gfx1250_supported()
             and self._sparse_verify is not None
+            and not self._block_verification
             and self._use_triton_accept_bonus
             and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_SELECTOR)
         )

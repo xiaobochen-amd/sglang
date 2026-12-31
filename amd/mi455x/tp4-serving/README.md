@@ -14,9 +14,10 @@ python3 -m sglang.launch_server \
   --tensor-parallel-size 4 --expert-parallel-size 4 --attention-backend aiter \
   --page-size 128 --kv-cache-dtype fp8_e4m3 --mem-fraction-static 0.88 --swa-full-tokens-ratio 0.2 \
   --max-running-requests 64 --cuda-graph-max-bs-decode 64 --cuda-graph-backend-prefill disabled \
-  --chunked-prefill-size 8192 --max-prefill-tokens 8192 --prefill-decode-interval 24 \
+  --chunked-prefill-size 8192 --max-prefill-tokens 8192 --prefill-decode-interval 96 \
   --speculative-algorithm DFLASH --speculative-draft-model-path /models/Muse-Spark-Open-DFlash2 \
   --speculative-draft-attention-backend triton --speculative-num-draft-tokens 8 --speculative-draft-window-size 2048 \
+  --speculative-use-block-verification \
   --reasoning-parser muse --tool-call-parser muse
 ```
 
@@ -25,7 +26,16 @@ Two settings differ by the number of sessions:
 | | 1 to 32 sessions | 64 sessions |
 | --- | --- | --- |
 | `SGLANG_ROCM_MUSE_OVERLAP_EXPERT_COPIES` | 32: a step's experts are dealt out evenly, 51 GB a card | 0: that memory goes to the KV cache |
-| `--prefill-decode-interval` | 24 | 8 |
+| `--prefill-decode-interval` | 96 | 8 |
+
+`--speculative-use-block-verification` accepts more drafted tokens a step and leaves the distribution of the answers as it
+is. A longer `--prefill-decode-interval` interrupts the requests that decode less often, and new requests wait longer for
+their first token; use 24 where that matters more.
+
+When the contexts of all sessions together do not fit into the KV cache (about 12 million tokens with 32 expert copies), add
+HiCache, or prompts are computed again: `--enable-hierarchical-cache --hicache-write-policy write_back
+--hicache-io-backend kernel --hicache-mem-layout page_first --hicache-size <GB a card>`. Its memory comes from the GPU
+driver's pool (`mem_info_gtt_total`), by default half of the host's memory for all cards together.
 
 | Switch | What | Default |
 | --- | --- | --- |

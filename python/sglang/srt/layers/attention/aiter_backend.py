@@ -6868,11 +6868,12 @@ class AiterIndicesUpdaterPrefill:
             )
 
             # Pad past the real total kv_indptr[bs] (seq_lens_sum may be an upper bound)
-            # without reading it on the host.
-            kv_indices.masked_fill_(
+            # without reading it on the host; masked_fill_ would call item() on its value.
+            kv_indices = torch.where(
                 torch.arange(kv_indices.numel(), device=kv_indices.device)
                 >= kv_indptr[bs],
-                kv_indices[0].clone(),
+                kv_indices[0],
+                kv_indices,
             )
 
             extend_lens = seq_lens - prefix_lens

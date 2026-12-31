@@ -321,12 +321,18 @@ class VerifySteps:
     MOST = 64
 
     def __init__(
-        self, head: torch.Tensor, context: DraftContext, tp_group, scale, cap
+        self,
+        head: torch.Tensor,
+        context: DraftContext,
+        tp_group,
+        scale,
+        cap,
+        block: bool,
     ) -> None:
         from .kernels.verify_topk_gfx1250 import TopKVerify
 
         self.head, self.context = head, context
-        self.check = TopKVerify(tp_group.cpu_group, head.device, scale, cap)
+        self.check = TopKVerify(tp_group.cpu_group, head.device, scale, cap, block)
 
     def bind(self, pool) -> None:
         self.context.bind(pool)
@@ -386,9 +392,10 @@ class DraftBlocks:
         self.tp_group = tp_group
 
     def add_verify(
-        self, model, head: torch.Tensor, scale: float, cap: float
+        self, model, head: torch.Tensor, scale: float, cap: float, block: bool
     ) -> str | None:
-        """Collective: ``verify`` for a target with this head, logit scale and cap; or why there is none."""
+        """Collective: ``verify`` for a target with this head, logit scale and cap, with block verification or token by
+        token; or why there is none."""
         from .kernels.best_tokens_gfx1250 import SHARD
         from .kernels.verify_topk_gfx1250 import CANDIDATES
 
@@ -407,7 +414,7 @@ class DraftBlocks:
         context = DraftContext(
             model, fc, self.comm, self.wide, self.tp_group, self.blocks[0].turn
         )
-        self.verify = VerifySteps(head, context, self.tp_group, scale, cap)
+        self.verify = VerifySteps(head, context, self.tp_group, scale, cap, block)
         return None
 
     @staticmethod

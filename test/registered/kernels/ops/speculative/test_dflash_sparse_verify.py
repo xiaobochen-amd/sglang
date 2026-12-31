@@ -47,8 +47,13 @@ class _SimulatedTpGroup:
             output.zero_()
 
 
-def _sparse_verify(world):
-    return DFlashSparseVerify(softcap=SOFTCAP, vocab_size=VOCAB, tp_size=world)
+def _sparse_verify(world, block_verification=False):
+    return DFlashSparseVerify(
+        softcap=SOFTCAP,
+        vocab_size=VOCAB,
+        tp_size=world,
+        block_verification=block_verification,
+    )
 
 
 def _make_case(*, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0):
@@ -148,7 +153,7 @@ def _dense_full_logits(raw, world):
 
 
 def _dense_selector_accept(
-    *, candidates, full, q_ids, q_rows, sampling_info, draft_input
+    *, candidates, full, q_ids, q_rows, sampling_info, draft_input, block_verification
 ):
     """The worker's dense selector accept: q scattered over the vocabulary."""
     bs, block = candidates.shape
@@ -162,6 +167,7 @@ def _dense_selector_accept(
         draft_input=draft_input,
         gamma=block - 1,
         verify_num_draft_tokens=block,
+        block_verification=block_verification,
     )
     return accept_len.to(torch.int32), bonus.to(torch.int64)
 
@@ -173,7 +179,17 @@ def _topk_lowest_id_ties(scores, k):
     return vals[:, :k], ids[:, :k]
 
 
-def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
+def _check_parity(
+    *,
+    world,
+    bs,
+    top_ks,
+    temperature,
+    trials,
+    seed,
+    block_verification=False,
+    **case_kw,
+):
     stats = dict(all_accepted=0, rejected=0)
     for t in range(trials):
         raw, cands, q_ids, q_rows, sampling_info, draft_input = _make_case(
@@ -202,10 +218,11 @@ def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
                 q_rows=q_rows,
                 sampling_info=sampling_info,
                 draft_input=draft_input,
+                block_verification=block_verification,
             )
         dense_probe = torch.rand(4, device="cuda")
         torch.cuda.manual_seed(1000 + t)
-        sparse_verify = _sparse_verify(world)
+        sparse_verify = _sparse_verify(world, block_verification)
         sparse = sparse_verify.accept(
             candidates=cands,
             support=supports[0],
@@ -230,7 +247,8 @@ def _check_parity(*, world, bs, top_ks, temperature, trials, seed, **case_kw):
 @pytest.mark.parametrize("world", [1, 2, 4, 8])
 @pytest.mark.parametrize("bs", [1, 2, 3, 4])
 @pytest.mark.parametrize("temperature", [0.6, 1.0, 1.3])
-def test_top_k_64_matches_the_dense_verify(world, bs, temperature):
+@pytest.mark.parametrize("block_verification", [False, True])
+def test_top_k_64_matches_the_dense_verify(world, bs, temperature, block_verification):
     stats = _check_parity(
         world=world,
         bs=bs,
@@ -238,11 +256,13 @@ def test_top_k_64_matches_the_dense_verify(world, bs, temperature):
         temperature=temperature,
         trials=6,
         seed=17 * world + 101 * bs,
+        block_verification=block_verification,
     )
     assert stats["rejected"] > 0
 
 
-def test_long_accepts_sample_the_bonus_from_the_last_row():
+@pytest.mark.parametrize("block_verification", [False, True])
+def test_long_accepts_sample_the_bonus_from_the_last_row(block_verification):
     stats = _check_parity(
         world=8,
         bs=4,
@@ -253,11 +273,13 @@ def test_long_accepts_sample_the_bonus_from_the_last_row():
         scale=1.0,
         noise=0.01,
         peak=10.0,
+        block_verification=block_verification,
     )
     assert stats["all_accepted"] > 0 and stats["rejected"] > 0
 
 
-def test_mixed_top_k_and_greedy_rows_match_the_dense_verify():
+@pytest.mark.parametrize("block_verification", [False, True])
+def test_mixed_top_k_and_greedy_rows_match_the_dense_verify(block_verification):
     # Non-uniform top_k masks ranks per row; top_k 1 is a greedy row.
     _check_parity(
         world=8,
@@ -269,6 +291,7 @@ def test_mixed_top_k_and_greedy_rows_match_the_dense_verify():
         scale=2.0,
         noise=0.02,
         peak=6.0,
+        block_verification=block_verification,
     )
 
 
