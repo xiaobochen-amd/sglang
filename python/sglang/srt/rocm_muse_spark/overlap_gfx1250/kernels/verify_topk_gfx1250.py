@@ -4,7 +4,8 @@
 """Check of drafted tokens for requests with top-k up to 64 in one launch: the 64 best tokens of
 each row from all shards, top-k cut, acceptance, next token. sglang: the logits are FP32; every request has eight rows; the draft's
 probabilities, the coins and the rule of acceptance are SGLang's (a draft is taken when coin x q < p; what is drawn behind
-the last one taken comes from max(p - q, 0)), and so are the outputs, those of its fused commit."""
+the last one taken comes from max(p - q, 0); with ``block`` its block verification), and so are the outputs, those of its
+fused commit."""
 
 import struct
 
@@ -34,7 +35,7 @@ struct Args {
   const float *temp; const int *top_k; const int *prefix;
   int *correct, *taken; long long *next, *out, *new_len, *relay_len, *relay_token; const long long *relay_at;
   char *const *boxes;
-  int rank, reqs, rows, top_k_words, prefix_words, forced; float mul, cap;
+  int rank, reqs, rows, top_k_words, prefix_words, forced, block, unused; float mul, cap;
 };
 __device__ inline float lane_value(float v, int lane) { return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), lane)); }
 __device__ inline void row_group(const Args &a, int row) {
@@ -49,13 +50,14 @@ __device__ inline void row_group(const Args &a, int row) {
 }
 __device__ inline void request_group(const Args &a, int me) {
   __shared__ int taken[S + 1], drawn[S + 1], tops[S + 1];
+  __shared__ float ratio[S + 1];
   const int t = threadIdx.x, l = t % 32, i = uni(t / 32);
   if (i > S) return;
   const bool drafted = i < S;
   const int row = me * (S + 1) + i;
   int each = 0;
   asm volatile("" : "+v"(each));
-  const float temp_ = a.temp[me + each], coin = a.coins[row + each], last_coin = a.coins[me * (S + 1) + S + each];
+  const float temp_ = a.temp[me + each], coin = a.coins[row + each], coin_before = a.coins[row - (i ? 1 : 0) + each], last_coin = a.coins[me * (S + 1) + S + each];
   const int top_k = uni(a.top_k[(size_t)me * a.top_k_words + each]);
   const int draft = uni((int)a.tokens[(size_t)me * (S + 1) + min(i + 1, S) + each]);
   const size_t from = ((size_t)me * S + min(i, S - 1)) * D + l % D;
@@ -191,17 +193,32 @@ __device__ inline void request_group(const Args &a, int me) {
     for (int k = 7; k >= 0; k--) its = code[k] == top ? token[k] : its;
     return (int)__builtin_amdgcn_readlane(its, __builtin_ctz(__ballot(mine == top)));
   }();
-  const bool fine = drafted && (greedy ? arg == draft : qd > 0.f && qd <= 1.f && coin * qd < pd);
+  const bool likely = drafted && qd > 0.f && qd <= 1.f, block = a.block && !greedy;
+  float scale = 1.f;  // block verification: the clipped likelihood ratio of the i drafts before this row
+  if (block) {
+    if (!l) ratio[i] = likely ? pd / qd : 0.f;
+    meet();
+    const float ratio_ = l < S ? ratio[l] : 0.f;
+#pragma unroll
+    for (int j = 0; j < S; j++)
+      if (j < i) scale = fminf(scale * lane_value(ratio_, j), 1.f);
+  }
+  float left = 0;
+#pragma unroll
+  for (int k = 0; k < 8; k++) left += fmaxf(scale * x[k] - qx[k], 0.f);
+  left = wave_sum(left);
+  bool fine = drafted && (greedy ? arg == draft : likely && coin * qd < pd);
+  if (block) {  // whether the i drafts before this row may be taken together
+    const float all = drafted && scale > 0.f && scale < 1.f ? left / (left + 1.f - scale) : scale;
+    fine = i && coin_before < scale && coin_before < all;
+  }
   int token_ = arg;
   if (!greedy) {
     // The draw: every GPU adds the same values in the same order.
-    float left = 0;
-#pragma unroll
-    for (int k = 0; k < 8; k++) left += fmaxf(x[k] - qx[k], 0.f);
-    const bool rest = drafted && wave_sum(left) > 0.f;
+    const bool rest = drafted && left > 0.f;
     float part = 0, run[8];
 #pragma unroll
-    for (int k = 0; k < 8; k++) x[k] = rest ? fmaxf(x[k] - qx[k], 0.f) : x[k], part += x[k], run[k] = part;
+    for (int k = 0; k < 8; k++) x[k] = rest ? fmaxf(scale * x[k] - qx[k], 0.f) : x[k], part += x[k], run[k] = part;
     float before = 0, all = 0;
 #pragma unroll
     for (int j = 0; j < 32; j++) {
@@ -221,7 +238,7 @@ __device__ inline void request_group(const Args &a, int me) {
   if (t > S) return;
   int stop = 0;
 #pragma unroll
-  for (int j = 0; j < S; j++) stop += stop == j && taken[j];
+  for (int j = 0; j < S; j++) stop = block ? (taken[j + 1] ? j + 1 : stop) : stop + (stop == j && taken[j]);
   if (a.forced > 0) stop = a.forced - 1;  // SGLANG_SIMULATE_ACC_LEN: the length the host drew, and the row's best token
   const int bonus = a.forced > 0 ? tops[stop] : drawn[stop];
   const long long *const mine = a.tokens + (size_t)me * (S + 1);
@@ -269,8 +286,16 @@ class Packets:
 class TopKVerify:
     """One rank's side, created collectively."""
 
-    def __init__(self, cpu_group, device: torch.device, mul: float, cap: float) -> None:
+    def __init__(
+        self,
+        cpu_group,
+        device: torch.device,
+        mul: float,
+        cap: float,
+        block: bool = False,
+    ) -> None:
         self.rank, self.device = dist.get_rank(cpu_group), device
+        self.block = block  # block verification instead of token by token
         assert dist.get_world_size(cpu_group) == WORLD
         self.mul, self.cap = mul, cap
         self.boxes = Packets(MAX_ROWS, 2 * KEPT, cpu_group, device)
@@ -309,7 +334,7 @@ class TopKVerify:
         relays = [x[k] for k in ("relay_len", "relay_token", "relay_at")]
         assert all(v is None or v.dtype == i64 for v in relays)
         args = struct.pack(
-            "<17Q6i2f",
+            "<17Q8i2f",
             logits.data_ptr(),
             *(x[k].data_ptr() for k in sizes),
             *(0 if v is None else v.data_ptr() for v in relays),
@@ -319,6 +344,8 @@ class TopKVerify:
             rows,
             *(x[k].element_size() // 4 for k in ("top_k", "prefix_len")),
             forced,
+            self.block,
+            0,
             self.mul,
             self.cap,
         )

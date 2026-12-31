@@ -12,8 +12,8 @@ scans the vocabulary in the chain sampler. Here instead:
    ``gathered_softcap_logits`` does, sort by (value desc, id asc) and keep the
    first ``max_top_k``;
 3. ``sparse_chain_speculative_sampling``: the accept rule and residual resample of
-   ``chain_speculative_sampling_triton`` with p the softmax over the row's kept
-   top-k and q looked up in the selector's candidates.
+   ``chain_speculative_sampling_triton`` (token by token, or block verification) with
+   p the softmax over the row's kept top-k and q looked up in the selector's candidates.
 
 Off the support p = 0, so the support holds the whole residual. The final CDF is
 walked in token-id order, the order the dense kernel scans the vocabulary, so both
@@ -56,10 +56,14 @@ _pack_hip_misfit_logged = False
 
 
 class _PackHipArgs(ctypes.Structure):
-    _fields_ = [("logits", ctypes.c_void_p), ("out", ctypes.c_void_p)] + [
-        (n, ctypes.c_int32)
-        for n in ("n_cols", "row_stride", "col_offset", "w", "cpt")
-    ] + [("scale", ctypes.c_float)]
+    _fields_ = (
+        [("logits", ctypes.c_void_p), ("out", ctypes.c_void_p)]
+        + [
+            (n, ctypes.c_int32)
+            for n in ("n_cols", "row_stride", "col_offset", "w", "cpt")
+        ]
+        + [("scale", ctypes.c_float)]
+    )
 
 
 # Bit 31 of every packed id: a push-plane all-gather rewrites 32-bit words of zero (id 0), so none is one.
@@ -71,7 +75,9 @@ def shard_topk_width(max_top_k: int) -> int:
     common with bf16 logits; the merge keeps the lowest ids among ties, a valid
     exactly-k truncation whose tied ids may differ from torch.topk's.
     SGLANG_MUSE_GLUE_FOLD & 64 (the HIP pack only: it takes the lowest ids among ties itself): no extra slots."""
-    return triton.next_power_of_2(max_top_k + (0 if _EXACT_WIDTH and _SPARSE_PACK_HIP else 16))
+    return triton.next_power_of_2(
+        max_top_k + (0 if _EXACT_WIDTH and _SPARSE_PACK_HIP else 16)
+    )
 
 
 @triton.jit
@@ -156,6 +162,88 @@ def _support_probs(
 
 
 @triton.jit
+def _draft_probs_on_support(
+    ids,
+    q_ids_ptr,
+    q_vals_ptr,
+    ks,
+    ks_mask,
+):
+    # q at each support id: the selector's candidate ids are distinct per
+    # row, so the matching entry is the scattered dense q.
+    qi = tl.load(q_ids_ptr + ks, mask=ks_mask, other=-1).to(tl.int32)
+    qv = tl.load(q_vals_ptr + ks, mask=ks_mask, other=0.0).to(tl.float32)
+    q_sup = tl.sum(tl.where(ids[:, None] == qi[None, :], qv[None, :], 0.0), axis=1)
+    return tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
+
+
+@triton.jit
+def _block_accept_on_support(
+    sup_vals_ptr,
+    sup_ids_ptr,
+    candidates_ptr,  # this request's, as all that follow
+    q_ids_ptr,
+    q_ids_stride_s,
+    q_vals_ptr,
+    q_vals_stride_s,
+    uni_ptr,
+    first_row,
+    offs,
+    kept,
+    ks,
+    ks_mask,
+    temperature,
+    NUM_SLOTS: tl.constexpr,
+    K_BLOCK: tl.constexpr,
+):
+    """The rule of ``reject_sampling._block_accept``: ``prefix_prob`` is the clipped likelihood
+    ratio of the first ``step`` drafts, and the longest prefix whose coin falls below its accept
+    probability wins. Off the support ``prefix_prob * p - q`` is not positive. Returns the accepted
+    length and the scale of p in the residual."""
+    num_correct = 0
+    residual_scale = 1.0
+    prefix_prob = 1.0
+    ids = tl.load(sup_ids_ptr + first_row * K_BLOCK + offs)
+    probs = _support_probs(sup_vals_ptr, first_row, offs, kept, temperature, K_BLOCK)
+    for step in tl.static_range(1, NUM_SLOTS):
+        draft_token = tl.load(candidates_ptr + step).to(tl.int32)
+        p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
+        qi = tl.load(
+            q_ids_ptr + (step - 1) * q_ids_stride_s + ks, mask=ks_mask, other=-1
+        )
+        qv = tl.load(
+            q_vals_ptr + (step - 1) * q_vals_stride_s + ks, mask=ks_mask, other=0.0
+        )
+        q = tl.sum(
+            tl.where(qi.to(tl.int32) == draft_token, qv.to(tl.float32), 0.0), axis=0
+        )
+        q_is_prob = (q > 0.0) & (q <= 1.0)
+        prefix_prob = tl.where(q_is_prob, tl.minimum(prefix_prob * p / q, 1.0), 0.0)
+        accept_prob = prefix_prob
+        if step < NUM_SLOTS - 1:
+            ids = tl.load(sup_ids_ptr + (first_row + step) * K_BLOCK + offs)
+            probs = _support_probs(
+                sup_vals_ptr, first_row + step, offs, kept, temperature, K_BLOCK
+            )
+            q_sup = _draft_probs_on_support(
+                ids,
+                q_ids_ptr + step * q_ids_stride_s,
+                q_vals_ptr + step * q_vals_stride_s,
+                ks,
+                ks_mask,
+            )
+            if (prefix_prob > 0.0) & (prefix_prob < 1.0):
+                rest = tl.maximum(prefix_prob * probs - q_sup, 0.0)
+                mass = tl.sum(tl.where(kept, rest, 0.0), axis=0)
+                accept_prob = mass / (mass + 1.0 - prefix_prob)
+        coin = tl.load(uni_ptr + (step - 1))
+        if coin < accept_prob:
+            num_correct = step
+            residual_scale = prefix_prob
+    return num_correct, residual_scale
+
+
+@triton.jit
 def _sparse_chain_accept_kernel(
     sup_vals_ptr,  # [bs * NUM_SLOTS, K_BLOCK] fp32
     sup_ids_ptr,  # [bs * NUM_SLOTS, K_BLOCK] int32
@@ -181,6 +269,7 @@ def _sparse_chain_accept_kernel(
     K_BLOCK: tl.constexpr,
     KS: tl.constexpr,
     KS_BLOCK: tl.constexpr,
+    BLOCK_VERIFICATION: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, K_BLOCK)
@@ -192,35 +281,60 @@ def _sparse_chain_accept_kernel(
     top_k = tl.minimum(top_k, max_top_k)
     kept = offs < top_k
 
-    num_correct = 0
-    cur_row = 0
-    step = 1
-    go = 1
-    while (step < NUM_SLOTS) and (go == 1):
-        draft_token = tl.load(candidates_ptr + pid * cand_stride + step).to(tl.int32)
-        row = pid * NUM_SLOTS + cur_row
-        ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
-        probs = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
-        p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
-        q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
-        coin = tl.load(uni_ptr + pid * uni_stride + (step - 1))
-        q_is_prob = (q > 0.0) & (q <= 1.0)
-        if q_is_prob & (coin * q < p):
-            num_correct += 1
-            cur_row = step
-            step += 1
-        else:
-            go = 0
+    residual_scale = 1.0
+    if BLOCK_VERIFICATION:
+        num_correct, residual_scale = _block_accept_on_support(
+            sup_vals_ptr,
+            sup_ids_ptr,
+            candidates_ptr + pid * cand_stride,
+            q_ids_ptr + pid * q_ids_stride_b,
+            q_ids_stride_s,
+            q_vals_ptr + pid * q_vals_stride_b,
+            q_vals_stride_s,
+            uni_ptr + pid * uni_stride,
+            pid * NUM_SLOTS,
+            offs,
+            kept,
+            ks,
+            ks_mask,
+            temperature,
+            NUM_SLOTS,
+            K_BLOCK,
+        )
+        cur_row = num_correct
+        go = tl.where(num_correct == NUM_SLOTS - 1, 1, 0)
+    else:
+        num_correct = 0
+        cur_row = 0
+        step = 1
+        go = 1
+        while (step < NUM_SLOTS) and (go == 1):
+            draft_token = tl.load(candidates_ptr + pid * cand_stride + step).to(
+                tl.int32
+            )
+            row = pid * NUM_SLOTS + cur_row
+            ids = tl.load(sup_ids_ptr + row * K_BLOCK + offs)
+            probs = _support_probs(sup_vals_ptr, row, offs, kept, temperature, K_BLOCK)
+            p = tl.sum(tl.where(kept & (ids == draft_token), probs, 0.0), axis=0)
+            qi = tl.load(
+                q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
+                mask=ks_mask,
+                other=-1,
+            ).to(tl.int32)
+            qv = tl.load(
+                q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
+                mask=ks_mask,
+                other=0.0,
+            ).to(tl.float32)
+            q = tl.sum(tl.where(qi == draft_token, qv, 0.0), axis=0)
+            coin = tl.load(uni_ptr + pid * uni_stride + (step - 1))
+            q_is_prob = (q > 0.0) & (q <= 1.0)
+            if q_is_prob & (coin * q < p):
+                num_correct += 1
+                cur_row = step
+                step += 1
+            else:
+                go = 0
 
     tl.store(correct_len_ptr + pid, num_correct.to(tl.int32))
 
@@ -231,21 +345,15 @@ def _sparse_chain_accept_kernel(
         # Every draft accepted: sample the bonus from p of the last row.
         val = p_val
     else:
-        # q at each support id: the selector's candidate ids are distinct per
-        # row, so the matching entry is the scattered dense q.
-        qi = tl.load(
-            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s + ks,
-            mask=ks_mask,
-            other=-1,
-        ).to(tl.int32)
-        qv = tl.load(
-            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s + ks,
-            mask=ks_mask,
-            other=0.0,
-        ).to(tl.float32)
-        match = ids[:, None] == qi[None, :]
-        q_sup = tl.sum(tl.where(match, qv[None, :], 0.0), axis=1)
-        q_sup = tl.where((q_sup >= 0.0) & (q_sup <= 1.0), q_sup, 0.0)
+        q_sup = _draft_probs_on_support(
+            ids,
+            q_ids_ptr + pid * q_ids_stride_b + cur_row * q_ids_stride_s,
+            q_vals_ptr + pid * q_vals_stride_b + cur_row * q_vals_stride_s,
+            ks,
+            ks_mask,
+        )
+        if BLOCK_VERIFICATION:
+            p_val = residual_scale * p_val
         diff = p_val - q_sup
         val = tl.where(diff > 0.0, diff, 0.0)
     val = tl.where(kept, val, 0.0)
@@ -425,8 +533,9 @@ def sparse_chain_speculative_sampling(
     vocab_size: int,
     uniform_samples: torch.Tensor,
     uniform_samples_final: torch.Tensor,
+    block_verification: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Chain rejection sample on the support: ``(correct_len int32 [bs], bonus int64 [bs])``."""
+    """Chain rejection sample, or block verification, on the support: ``(correct_len int32 [bs], bonus int64 [bs])``."""
     bs, num_slots = candidates.shape
     k_block = sup_vals.shape[-1]
     ks = q_ids.shape[-1]
@@ -461,5 +570,6 @@ def sparse_chain_speculative_sampling(
         K_BLOCK=k_block,
         KS=ks,
         KS_BLOCK=triton.next_power_of_2(ks),
+        BLOCK_VERIFICATION=block_verification,
     )
     return correct_len, bonus
