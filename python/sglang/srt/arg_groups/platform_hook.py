@@ -201,6 +201,13 @@ def handle_amd_specifics(server_args: Any):
                     "gfx1250: HSA_USERPTR_FOR_PAGED_MEM=%s",
                     os.environ["HSA_USERPTR_FOR_PAGED_MEM"],
                 )
+                # The area each GPU queue saves its waves to is ordinary memory of the
+                # process as well, registered through the driver's SVM interface, which
+                # the variable above does not cover: NUMA balancing scans it and stops
+                # every queue of the process each time (kernel.numa_balancing=1, seen
+                # twice a second in a new process). With 0 it is driver memory too.
+                os.environ.setdefault("HSA_USE_SVM", "0")
+                logger.info("gfx1250: HSA_USE_SVM=%s", os.environ["HSA_USE_SVM"])
 
 
 def handle_nccl_pre_warm(server_args: Any):
